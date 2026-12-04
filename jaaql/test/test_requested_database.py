@@ -76,6 +76,9 @@ class FakePool:
     def getconn(self, timeout=None):
         return None
 
+    def putconn(self, conn):
+        pass
+
     def close(self):
         pass
 

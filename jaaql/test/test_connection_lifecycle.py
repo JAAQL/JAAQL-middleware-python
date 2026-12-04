@@ -319,9 +319,8 @@ def outcome(result_or_error):
 @unittest.skipUnless(os.environ.get(ENVIRON__test_postgres_uri), "set " + ENVIRON__test_postgres_uri + " to run against a scratch Postgres")
 class TestConnectionLifecycleAgainstPostgres(unittest.TestCase):
     """
-    Each test starts on a fresh pool of four (DBPGInterface.__init__ keeps one checked out, so three serve requests) with every backend
-    of the test database terminated. A leaked connection is one the pool counts but never gets back: pool_size - pool_available stays
-    above the one __init__ keeps
+    Each test starts on a fresh pool of three with every backend of the test database terminated. A leaked connection is one the pool
+    counts but never gets back: pool_size - pool_available stays above zero
     """
 
     @classmethod
@@ -382,8 +381,9 @@ class TestConnectionLifecycleAgainstPostgres(unittest.TestCase):
                 GRANT USAGE ON SEQUENCE runs TO """ + TEST_ROLE + ", " + OTHER_ROLE + """;
             """)
         cls.saved_pool_sizes = (db_pg_interface.PGCONN__min_conns, db_pg_interface.PGCONN__max_conns)
-        db_pg_interface.PGCONN__min_conns = 4
-        db_pg_interface.PGCONN__max_conns = 4
+        # Three free connections, as before the pool gave back the connection it takes to prove its database exists
+        db_pg_interface.PGCONN__min_conns = 3
+        db_pg_interface.PGCONN__max_conns = 3
         cls.vault = StubVault(uri)
 
     @classmethod
@@ -450,10 +450,10 @@ class TestConnectionLifecycleAgainstPostgres(unittest.TestCase):
             stats = self.pool().get_stats()
             checked_out = stats.get("pool_size", 0) - stats.get("pool_available", 0)
             open_transactions = self.backends("idle in transaction%")
-            if (checked_out, open_transactions) == (1, 0) or time.time() > deadline:
+            if (checked_out, open_transactions) == (0, 0) or time.time() > deadline:
                 break
             time.sleep(0.2)
-        self.assertEqual((1, 0), (checked_out, open_transactions), "connections kept from the pool, backends left in a transaction")
+        self.assertEqual((0, 0), (checked_out, open_transactions), "connections kept from the pool, backends left in a transaction")
 
     def request(self, inputs, account=TEST_ROLE, verified=True):
         return outcome(self.answer(inputs, account, verified))

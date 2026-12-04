@@ -252,8 +252,10 @@ class TestTimelinesAgainstPostgres(unittest.TestCase):
                 GRANT EXECUTE ON FUNCTION "person.name"(int) TO """ + TEST_ROLE + """;
             """)
         cls.saved_pool_sizes = (db_pg_interface.PGCONN__min_conns, db_pg_interface.PGCONN__max_conns)
-        db_pg_interface.PGCONN__min_conns = 2
-        db_pg_interface.PGCONN__max_conns = 2
+        # One connection, so that every request of a test runs on the same backend (the pool's first connection used to be kept
+        # checked out, which left one of two free)
+        db_pg_interface.PGCONN__min_conns = 1
+        db_pg_interface.PGCONN__max_conns = 1
         cls.vault = StubVault(uri)
 
     @classmethod
