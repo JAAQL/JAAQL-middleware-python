@@ -24,7 +24,9 @@ from jaaql.utilities import server_errors
 ERR__connect_db = "Could not create connection to database!"
 ERR__commit_outcome_unknown = "The connection was lost during COMMIT, so whether the transaction was persisted is unknown: "
 
-PGCONN__min_conns = 5
+# Per (user, database) pool, and each gunicorn worker keeps one pool for every pair it has served: an idle pool holds
+# min_conns, so the floor is workers x pairs x min_conns. It grows to max_conns under load and shrinks back when idle
+PGCONN__min_conns = 1
 PGCONN__max_conns = 10
 
 TIMEOUT = 2.5
@@ -331,7 +333,8 @@ class DBPGInterface(DBInterface):
                 if self.db_name not in user_pool:
                     the_pool = ConnectionPool(conn_str, min_size=PGCONN__min_conns, max_size=PGCONN__max_conns, max_lifetime=60 * 30,
                                               connection_class=JaaqlPGConnection)
-                    the_pool.getconn(timeout=TIMEOUT)
+                    # Proves the database can be reached, then gives the connection back (it was kept checked out for good)
+                    the_pool.putconn(the_pool.getconn(timeout=TIMEOUT))
                     user_pool[self.db_name] = the_pool
                     the_queue = queue.Queue()
                     DBPGInterface.HOST_POOLS_QUEUES[self.username][self.db_name] = the_queue
