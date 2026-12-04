@@ -636,6 +636,10 @@ grep -q '^[[:space:]]*server_tokens' /etc/nginx/nginx.conf || sed -i 's/http {/h
 # At most 100 header lines per request over HTTP/1.1, /2 and /3 (nginx allows 1000): browsers send about 30, and
 # every line a client sends is held in worker memory, which HTTP/3's QPACK makes cheap to multiply per stream
 grep -q '^[[:space:]]*max_headers' /etc/nginx/nginx.conf || sed -i 's/http {/http {\n        max_headers 100;/' /etc/nginx/nginx.conf
+# Text answers are sent gzipped to a client that accepts it, the static files and the API's JSON alike: nginx.org's nginx.conf ships
+# `#gzip on;` commented out, so BATON's scripts (about 2 MB) went out uncompressed. text/html is always compressed once gzip is on;
+# woff2, images and archives are compressed already and are left out. Vary: Accept-Encoding keeps caches from mixing the two forms
+grep -q '^[[:space:]]*gzip[[:space:]]' /etc/nginx/nginx.conf || sed -i 's/http {/http {\n        gzip on;\n        gzip_vary on;\n        gzip_proxied any;\n        gzip_comp_level 5;\n        gzip_min_length 1024;\n        gzip_types text\/css text\/plain text\/xml text\/javascript application\/javascript application\/json application\/xml application\/manifest+json image\/svg+xml;/' /etc/nginx/nginx.conf
 sed 's/\\n/\
 /g' -i /etc/nginx/nginx.conf
 service nginx restart || { echo "Failed to restart nginx. Reason: $(nginx -t 2>&1)"; exit 1; }
