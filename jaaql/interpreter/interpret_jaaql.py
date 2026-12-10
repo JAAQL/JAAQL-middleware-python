@@ -134,14 +134,104 @@ class MarkerPrepare:
 # memory the cache can hold (canned/compiled queries are far below this)
 TOKEN_CACHE__max_statement_len = 16384
 
+# The two argument markers, :name and the encrypted #name, are found by one left-to-right scan of the statement, as PostgreSQL's
+# own lexer reads it, which skips -- and /* */ comments (nested), '...' literals ('' inside, and \' too in an E'...' literal),
+# "..." identifiers and $$...$$ or $tag$...$tag$ bodies. A marker straight after a ':' is no argument (a '::' cast), nor is one
+# followed by no name character (':=' and the like). The regexes stay the names by which callers choose the marker; any other
+# match_regex is tokenized by the regex itself, as before
+SCAN__name = re.compile(r"[a-zA-Z0-9_.\-]+")
+SCAN__next = {sigil: re.compile("[" + sigil + r"""'"$]|--|/\*""") for sigil in (":", "#")}
+SCAN__line_end = re.compile(r"[\r\n]")
+SCAN__comment_edge = re.compile(r"/\*|\*/")
+SCAN__escape_literal_body = re.compile(r"(?:[^'\\]|\\.|'')*'", re.DOTALL)
+SCAN__dollar_tag = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z_0-9\x80-\U0010ffff]*)?\$")
+SCAN__sigils = {REGEX_query_argument: ":", REGEX_enc_query_argument: "#"}
 
-def _tokenize_statement_uncached(query: str, match_regex: str):
+
+def _continues_identifier(char: str):
+    # What PostgreSQL lets follow the first character of an unquoted name. A '$' or a quote after one of these belongs to that
+    # name (foo$bar$, time'12:00'), so it opens no dollar body and no E'...' literal
+    return char.isalnum() or char in "_$" or char >= "\x80"
+
+
+def _scan_statement(query: str, sigil: str):
+    literals = []
+    names = []
+    last_index = 0
+    pos = 0
+    length = len(query)
+    search_next = SCAN__next[sigil].search
+    while True:
+        found = search_next(query, pos)
+        if found is None:
+            break
+        start = found.start()
+        token = found.group()
+        if token == sigil:
+            name = None if start != 0 and query[start - 1] == ":" else SCAN__name.match(query, start + 1)
+            if name is None:
+                pos = start + 1
+            else:
+                literals.append(query[last_index:start])
+                names.append(name.group())
+                last_index = pos = name.end()
+        elif token == "'":
+            if start >= 1 and query[start - 1] in "eE" and (start == 1 or not _continues_identifier(query[start - 2])):
+                body = SCAN__escape_literal_body.match(query, start + 1)
+                pos = length if body is None else body.end()
+            else:
+                pos = start + 1
+                while True:
+                    close = query.find("'", pos)
+                    if close == -1:
+                        pos = length
+                        break
+                    pos = close + 1
+                    if not query.startswith("'", pos):
+                        break
+                    pos += 1
+        elif token == '"':
+            pos = start + 1
+            while True:
+                close = query.find('"', pos)
+                if close == -1:
+                    pos = length
+                    break
+                pos = close + 1
+                if not query.startswith('"', pos):
+                    break
+                pos += 1
+        elif token == "--":
+            line_end = SCAN__line_end.search(query, start + 2)
+            pos = length if line_end is None else line_end.end()
+        elif token == "/*":
+            depth = 1
+            pos = start + 2
+            while depth != 0:
+                edge = SCAN__comment_edge.search(query, pos)
+                if edge is None:
+                    pos = length
+                    break
+                depth += 1 if edge.group() == "/*" else -1
+                pos = edge.end()
+        else:
+            tag = None if start != 0 and _continues_identifier(query[start - 1]) else SCAN__dollar_tag.match(query, start)
+            if tag is None:
+                pos = start + 1
+            else:
+                close = query.find(tag.group(), tag.end())
+                pos = length if close == -1 else close + len(tag.group())
+    literals.append(query[last_index:])
+    return tuple(literals), tuple(names)
+
+
+def _tokenize_statement_by_regex(query: str, match_regex: str):
     literals = []
     names = []
     last_index = 0
     for match in re.finditer(match_regex, query):
         start_pos = match.regs[0][0]
-        if start_pos != 0 and query[start_pos - 1] == REGEX_query_argument[0]:
+        if start_pos != 0 and query[start_pos - 1] == ":":
             continue
         end_pos = match.regs[0][1]
         literals.append(query[last_index:start_pos])
@@ -151,15 +241,22 @@ def _tokenize_statement_uncached(query: str, match_regex: str):
     return tuple(literals), tuple(names)
 
 
+def _tokenize_statement_uncached(query: str, match_regex: str):
+    sigil = SCAN__sigils.get(match_regex)
+    if sigil is None:
+        return _tokenize_statement_by_regex(query, match_regex)
+    return _scan_statement(query, sigil)
+
+
 _tokenize_statement_cached = lru_cache(maxsize=1024)(_tokenize_statement_uncached)
 
 
 def tokenize_statement(query: str, match_regex: str):
     """
-    Splits a statement into literal SQL fragments and the argument names found between them, so the
-    (backtracking-heavy) not-in-quotes argument regex runs once per distinct statement text instead
-    of on every request. The skip of matches directly preceded by ':' (postgres '::' casts) is part
-    of tokenization, mirroring the previous inline check in pre_prepare_statement.
+    Splits a statement into literal SQL fragments and the argument names found between them: literals[i] comes before
+    names[i] and the last literal after the last name, so joining them back with the marker before each name gives the
+    statement again. The scan (see _scan_statement) runs once per distinct statement text instead of on every request;
+    a statement over TOKEN_CACHE__max_statement_len is scanned on every call, in time linear in its length.
     """
     if len(query) <= TOKEN_CACHE__max_statement_len:
         return _tokenize_statement_cached(query, match_regex)
