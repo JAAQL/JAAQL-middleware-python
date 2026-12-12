@@ -97,7 +97,7 @@ ASSERT_allowed = [ASSERT_zero, ASSERT_one, ASSERT_one_plus, ASSERT_zero_or_one]
 
 REGEX_query_argument = r':([a-zA-Z0-9_.\-])+(?=[^\']*(?:\'[^\']*\'[^\']*)*$)'  # Match all :blah not in quotes
 REGEX_enc_query_argument = r'#([a-zA-Z0-9_.\-])+(?=[^\']*(?:\'[^\']*\'[^\']*)*$)'  # Match all #blah not in quotes
-REGEX_enc_literals = r'#\'(([^\']*)(\'\')*)+\''
+REGEX_enc_literals = r"#'(?:[^']|'')*'"
 
 PYFORMAT_str = "s"
 
@@ -146,12 +146,62 @@ SCAN__comment_edge = re.compile(r"/\*|\*/")
 SCAN__escape_literal_body = re.compile(r"(?:[^'\\]|\\.|'')*'", re.DOTALL)
 SCAN__dollar_tag = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z_0-9\x80-\U0010ffff]*)?\$")
 SCAN__sigils = {REGEX_query_argument: ":", REGEX_enc_query_argument: "#"}
+# The encrypted literals, #'...' with '' inside for a quote, are found by the same scan: one inside a comment, a literal, a "..."
+# identifier or a dollar-quoted body is none, and the text after a #' is read once, in time linear in its length. The nested
+# repetition of the expression this replaced, #'(([^']*)('')*)+', tried every way of splitting the text after a #' that was never
+# closed, so its time grew fourfold with every two characters (24 took 4.5 s, about 40 would take days)
+SCAN__next_encrypted_literal = re.compile(r"""#'|['"$]|--|/\*""")
 
 
 def _continues_identifier(char: str):
     # What PostgreSQL lets follow the first character of an unquoted name. A '$' or a quote after one of these belongs to that
     # name (foo$bar$, time'12:00'), so it opens no dollar body and no E'...' literal
     return char.isalnum() or char in "_$" or char >= "\x80"
+
+
+def _quoted_end(query: str, pos: int, quote: str):
+    # Just after the quote that closes a '...' literal or a "..." identifier whose text starts at pos, two quotes inside standing
+    # for one; -1 when it is never closed
+    while True:
+        close = query.find(quote, pos)
+        if close == -1:
+            return -1
+        pos = close + 1
+        if not query.startswith(quote, pos):
+            return pos
+        pos += 1
+
+
+def _skipped_end(query: str, start: int, token: str, length: int):
+    # Where the literal, "..." identifier, comment or dollar-quoted body that token opens at start ends, as PostgreSQL's lexer
+    # reads it: the end of the text when it is never closed, and start + 1 when token opens none ($1, a$b$)
+    if token == "'":
+        if start >= 1 and query[start - 1] in "eE" and (start == 1 or not _continues_identifier(query[start - 2])):
+            body = SCAN__escape_literal_body.match(query, start + 1)
+            return length if body is None else body.end()
+        end = _quoted_end(query, start + 1, "'")
+        return length if end == -1 else end
+    if token == '"':
+        end = _quoted_end(query, start + 1, '"')
+        return length if end == -1 else end
+    if token == "--":
+        line_end = SCAN__line_end.search(query, start + 2)
+        return length if line_end is None else line_end.end()
+    if token == "/*":
+        depth = 1
+        pos = start + 2
+        while depth != 0:
+            edge = SCAN__comment_edge.search(query, pos)
+            if edge is None:
+                return length
+            depth += 1 if edge.group() == "/*" else -1
+            pos = edge.end()
+        return pos
+    tag = None if start != 0 and _continues_identifier(query[start - 1]) else SCAN__dollar_tag.match(query, start)
+    if tag is None:
+        return start + 1
+    close = query.find(tag.group(), tag.end())
+    return length if close == -1 else close + len(tag.group())
 
 
 def _scan_statement(query: str, sigil: str):
@@ -175,54 +225,41 @@ def _scan_statement(query: str, sigil: str):
                 literals.append(query[last_index:start])
                 names.append(name.group())
                 last_index = pos = name.end()
-        elif token == "'":
-            if start >= 1 and query[start - 1] in "eE" and (start == 1 or not _continues_identifier(query[start - 2])):
-                body = SCAN__escape_literal_body.match(query, start + 1)
-                pos = length if body is None else body.end()
-            else:
-                pos = start + 1
-                while True:
-                    close = query.find("'", pos)
-                    if close == -1:
-                        pos = length
-                        break
-                    pos = close + 1
-                    if not query.startswith("'", pos):
-                        break
-                    pos += 1
-        elif token == '"':
-            pos = start + 1
-            while True:
-                close = query.find('"', pos)
-                if close == -1:
-                    pos = length
-                    break
-                pos = close + 1
-                if not query.startswith('"', pos):
-                    break
-                pos += 1
-        elif token == "--":
-            line_end = SCAN__line_end.search(query, start + 2)
-            pos = length if line_end is None else line_end.end()
-        elif token == "/*":
-            depth = 1
-            pos = start + 2
-            while depth != 0:
-                edge = SCAN__comment_edge.search(query, pos)
-                if edge is None:
-                    pos = length
-                    break
-                depth += 1 if edge.group() == "/*" else -1
-                pos = edge.end()
         else:
-            tag = None if start != 0 and _continues_identifier(query[start - 1]) else SCAN__dollar_tag.match(query, start)
-            if tag is None:
-                pos = start + 1
-            else:
-                close = query.find(tag.group(), tag.end())
-                pos = length if close == -1 else close + len(tag.group())
+            pos = _skipped_end(query, start, token, length)
     literals.append(query[last_index:])
     return tuple(literals), tuple(names)
+
+
+def _scan_encrypted_literals(query: str):
+    """
+    Splits a statement around its encrypted literals: literals[i] comes before the encrypted literal whose text (between #' and
+    the closing quote, '' left as written) is texts[i], and the last literal after the last one. A #' that is never closed is
+    no encrypted literal: the text from it on stays as it is, and the database refuses the statement as an unterminated literal
+    """
+    literals = []
+    texts = []
+    last_index = 0
+    pos = 0
+    length = len(query)
+    search_next = SCAN__next_encrypted_literal.search
+    while True:
+        found = search_next(query, pos)
+        if found is None:
+            break
+        start = found.start()
+        token = found.group()
+        if token == "#'":
+            end = _quoted_end(query, start + 2, "'")
+            if end == -1:
+                break
+            literals.append(query[last_index:start])
+            texts.append(query[start + 2:end - 1])
+            last_index = pos = end
+        else:
+            pos = _skipped_end(query, start, token, length)
+    literals.append(query[last_index:])
+    return literals, texts
 
 
 def _tokenize_statement_by_regex(query: str, match_regex: str):
@@ -992,10 +1029,19 @@ ORDER BY d.column_name;
             return [element]
 
     def encrypt_literals(self, query, encryption_key: bytes = None, match_regex: str = REGEX_enc_literals):
-        # The default pattern can only match if the literal prefix #' is present; the substring
-        # check is C-speed and skips the regex scan for the common case of no encrypted literals
-        if match_regex is REGEX_enc_literals and "#'" not in query:
-            return query
+        # Every encrypted literal #'...' of the statement becomes '<its text encrypted>', found by _scan_encrypted_literals; any
+        # other match_regex is still used as the expression for the literals, as before
+        if match_regex == REGEX_enc_literals:
+            # The substring check is C-speed and skips the scan for the common case of no encrypted literals
+            if "#'" not in query:
+                return query
+            literals, texts = _scan_encrypted_literals(query)
+            parts = []
+            for literal, text in zip(literals, texts):
+                parts.append(literal)
+                parts.append("'" + encrypt_raw(encryption_key, text) + "'")
+            parts.append(literals[-1])
+            return STATEMENT_empty.join(parts)
 
         new_query = ""
         last_end_match = 0
