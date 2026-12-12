@@ -1395,6 +1395,27 @@ class TestRedaction(ServerErrorCase):
         self.assertEqual(1, len(reports))
         self.assertNotIn("jan.jansen", json.dumps(reports[0]))
 
+    def test_an_encrypted_literal_after_a_literal_ending_in_a_hash_is_masked(self):
+        # The #' that ends '#' opens no encrypted literal: in the statement and the inputs the real one after it is masked, and nothing else;
+        # a message quoting the SQL masks from every #', the one ending '#' too
+        query = "SELECT colour FROM t WHERE colour = '#' OR email = #'jan.jansen@example.com'"
+        interface = RaisingInterface(lambda: pg.DiskFull("could not extend file: No space left on device"), role=ACCOUNT)
+        with self.interface(interface):
+            (status, _, _), reports = self.answers(lambda: self.submit(query))
+        self.assertEqual(422, status)
+        self.assertEqual(1, len(reports))
+        # The database received it encrypted
+        self.assertTrue(interface.statements)
+        for statement in interface.statements:
+            self.assertNotIn("jan.jansen", statement)
+            self.assertRegex(statement, r"colour = '#' OR email = '[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+'$")
+        self.assertNotIn("jan.jansen", json.dumps(reports[0]))
+        trace = reports[0]["stacktrace"]
+        self.assertIn("\n\tSELECT colour FROM t WHERE colour = '#' OR email = #'<encrypted>'\n", trace)
+        self.assertIn('"query": "SELECT colour FROM t WHERE colour = \'#\' OR email = #\'<encrypted>\'"', trace)
+        self.assertEqual("ValueError: cannot run SELECT '#'<encrypted>'<encrypted>' AS e",
+                         server_errors.scrub("ValueError: cannot run SELECT '#', #'jan.jansen@example.com' AS e", set()))
+
     def test_a_report_is_one_line_in_the_log_whatever_the_request_names(self):
         sentinel.configure(None, None)
         try:

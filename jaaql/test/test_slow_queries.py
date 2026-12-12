@@ -476,6 +476,16 @@ class TestReports(SlowQueryCase):
         self.assertTrue(body["error_condensed"].endswith(" SELECT slow(:t), #'<encrypted>' AS x"), body["error_condensed"])
         self.assertEqual(self.label("SELECT slow(:t), #'one'"), self.label("SELECT slow(:t), #'other'"))
 
+    def test_an_encrypted_literal_after_a_literal_ending_in_a_hash_is_masked(self):
+        # The #' that ends '#' opens no encrypted literal: the real one after it is masked, and nothing else
+        with slow_queries.request_scope("/submit", "POST", "/submit"), contextlib.redirect_stdout(io.StringIO()):
+            run("SELECT slow(:t), '#' AS colour, #'jan.jansen@example.com' AS email", {"t": SLOW})
+        body = self.report()
+        self.assertNotIn("jan.jansen", json.dumps(body))
+        self.assertIn("\tSELECT slow(:t), '#' AS colour, #'<encrypted>' AS email\n", body["stacktrace"])
+        self.assertTrue(body["error_condensed"].endswith(" SELECT slow(:t), '#' AS colour, #'<encrypted>' AS email"), body["error_condensed"])
+        self.assertEqual(self.label("SELECT slow(:t), '#', #'one'"), self.label("SELECT slow(:t), '#', #'other'"))
+
     @staticmethod
     def label(text="SELECT 1", label=None):
         measurement = slow_queries.Measurement(slow_queries.Scope(), label, None, None)
@@ -963,6 +973,20 @@ class TestSlowQueriesAgainstPostgres(SlowQueryCase):
         trace = self.report()["stacktrace"]
         self.assertIn("\nOutcome: failed - UnhandledQueryError: ", trace)
         self.assertIn("+ ROLLBACK ", trace)
+
+    def test_an_encrypted_literal_after_a_literal_ending_in_a_hash(self):
+        # The database receives the literal encrypted, and the report shows neither its text nor its ciphertext
+        res = self.post("/submit", {"query": "SELECT slow(:t) AS slept, '#' AS colour, #'jan.jansen@example.com' AS email",
+                                    "parameters": {"t": 0.6}})
+        self.assertEqual(200, res.status_code, res.data)
+        self.assertEqual(["slept", "colour", "email"], res.json["columns"])
+        slept, colour, email = res.json["rows"][0]
+        self.assertEqual("#", colour)
+        self.assertRegex(email, r"^[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+$")
+        body = self.report()
+        self.assertNotIn("jan.jansen", json.dumps(body))
+        self.assertNotIn(email, json.dumps(body))
+        self.assertIn("\tSELECT slow(:t) AS slept, '#' AS colour, #'<encrypted>' AS email\n", body["stacktrace"])
 
     def test_the_security_event_procedure(self):
         with slow_queries.request_scope("/security-event", "POST", "/security-event"):

@@ -604,18 +604,20 @@ def condensed_of(ex) -> str:
     return type(ex).__name__ + (" " + sqlstate if sqlstate else "") + ": " + message_of(ex)
 
 
-def scrub(text: str, secrets) -> str:
+def scrub(text: str, secrets, masked: bool = False) -> str:
     """
     text without the query string of any URL (Keycloak's and requests' errors put the email there) and, on the lines that are not a
     traceback's file and code lines, without any redacted value or the value of an encrypted literal (#'...', which the database only ever
-    sees encrypted, as the request's inputs and a message quoting its SQL hold it)
+    sees encrypted, as a message quoting the request's SQL holds it). masked: the encrypted literals of text, a statement or a request's
+    inputs, are masked already by the scan that finds them, which the free-text masking, masking more than the literals, would undo in part
     """
     text = REGEX__url_query.sub(r"\1?" + VALUE__redacted, text)
     secrets = sorted([secret for secret in secrets if len(secret) >= SECRET__min_length], key=len, reverse=True)
     lines = text.split("\n")
     for idx, line in enumerate(lines):
         if not line.startswith("  "):
-            line = slow_queries._masked(line)
+            if not masked:
+                line = slow_queries._masked(line)
             for secret in secrets:
                 line = line.replace(secret, VALUE__redacted)
             lines[idx] = line
@@ -679,12 +681,14 @@ def _inputs_text(scope, secrets: set) -> (str, str):
         for name in _encrypted_names(inputs) & set(parameters):
             if parameters[name] is not None:
                 parameters[name] = VALUE__encrypted
+    # The encrypted literals masked before the text is cut, which could leave one without its closing quote: in the request's SQL as the scan
+    # finds them, in its other inputs as free text
+    shown = {key: slow_queries._masked_strings(value, slow_queries._masked_statement if key == KEY__query else slow_queries._masked)
+             for key, value in shown.items()}
     try:
         text = json.dumps(shown, default=str, ensure_ascii=False)
     except Exception:
         text = str(shown)
-    # The encrypted literals of the request's SQL masked before it is cut, which could leave one without its closing quote
-    text = slow_queries._masked(text)
     if len(text) > INPUTS__max_length:
         text = text[:INPUTS__max_length] + "..."
     return "Request inputs", text
@@ -700,7 +704,7 @@ def _parameter_names(statement: str) -> list:
 
 
 def _statement_text(fault: Fault) -> str:
-    statement = slow_queries._masked(fault.statement)
+    statement = slow_queries._masked_statement(fault.statement)
     if len(statement) > STATEMENT__max_length:
         statement = statement[:STATEMENT__max_length] + "\n[statement truncated]"
     names = _parameter_names(fault.statement)
@@ -786,17 +790,19 @@ def stacktrace_of(scope, primary, fault, earlier, answered, frame, path, applica
     ]
     if repeats is not None and repeats[0] > 0:
         lines.append("Repeats: %d more in this worker since its last report" % repeats[0])
-    text = "\n".join(lines) + "\n"
+    # Scrubbed part by part, whole lines each: the statement and the inputs have their encrypted literals masked already
+    text = scrub("\n".join(lines) + "\n", secrets)
     if fault is not None and fault.statement is not None:
-        text += "\nStatement (%s%s):\n" % ("the request's" if fault.clients else "JAAQL's own",
-                                           "" if fault.query_key is None else ", query key " + str(fault.query_key)) + _statement_text(fault)
+        text += scrub("\nStatement (%s%s):\n" % ("the request's" if fault.clients else "JAAQL's own",
+                                                 "" if fault.query_key is None else ", query key " + str(fault.query_key)), secrets) + \
+            scrub(_statement_text(fault), secrets, masked=True)
     if earlier:
-        text += "\nAlso noted in this request:\n" + "".join(
-            "\t%s, %s: %s\n" % (noted.kind, _where_of(*_frame_of(noted.frames(), True)), condensed_of(noted.exception)) for noted in earlier)
+        text += scrub("\nAlso noted in this request:\n" + "".join(
+            "\t%s, %s: %s\n" % (noted.kind, _where_of(*_frame_of(noted.frames(), True)), condensed_of(noted.exception)) for noted in earlier),
+            secrets)
     if inputs:
-        text += "\n" + inputs_heading + ":\n\t" + inputs + "\n"
-    text += "\n" + _traceback_text(primary, fault.outer if fault is not None else None)
-    text = scrub(text, secrets)
+        text += "\n" + inputs_heading + ":\n\t" + scrub(inputs, secrets, masked=True) + "\n"
+    text += scrub("\n" + _traceback_text(primary, fault.outer if fault is not None else None), secrets)
     if len(text) > STACKTRACE__max_length:
         # The head (what failed, where, the statement, the inputs) and the tail (the exception itself), without the middle of the traceback
         head = STACKTRACE__max_length // 2

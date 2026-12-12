@@ -71,7 +71,7 @@ LITERAL__encrypted = "#'<encrypted>'"
 REGEX__procedure_call = re.compile(r'\s*SELECT\s+\*\s+FROM\s+"([^"]+)"\s*\(', re.IGNORECASE)
 REGEX__procedure_name = re.compile(REGEX__dmbs_procedure_name)
 REGEX__source_system_unsafe = re.compile(r"[^a-z0-9-]+")
-# An encrypted literal, #'...' with '' for a quote, as InterpretJAAQL.encrypt_literals finds it, without its nested repetition
+# An encrypted literal, #'...' with '' for a quote, read from a #' in free text, where there is no SQL around it to tell which #' opens one
 REGEX__encrypted_literal = re.compile(r"#'(?:[^']|'')*'")
 
 
@@ -342,9 +342,59 @@ def _collapse(text: str) -> str:
     return " ".join(str(text).split())
 
 
+def _masked_statement(text: str) -> str:
+    """
+    A statement as the request wrote it, with the text of each encrypted literal (#'...', which the database only ever sees encrypted) replaced
+    by <encrypted>: the literals InterpretJAAQL.encrypt_literals encrypts, found by the same scan, so a #' in a comment, an ordinary literal
+    such as '#', a "..." identifier or a dollar-quoted body opens none. A #' that is never closed is none either: JAAQL sends it as written
+    """
+    if "#'" not in text:
+        return text
+    # Imported here, as interpret_jaaql imports this module
+    from jaaql.interpreter.interpret_jaaql import _scan_encrypted_literals
+    return LITERAL__encrypted.join(_scan_encrypted_literals(text)[0])
+
+
 def _masked(text: str) -> str:
-    # An encrypted literal is in the statement as the request wrote it; the database only ever saw it encrypted
-    return REGEX__encrypted_literal.sub(LITERAL__encrypted, text) if "#'" in text else text
+    """
+    Free text (a message quoting a statement, a request's inputs other than its SQL) with the text of every encrypted literal replaced by
+    <encrypted>. Without the SQL around it there is no telling which #' opens one: the #' that ends an ordinary literal such as '#' reads as
+    one that runs to the next quote, which may open the real one. So every #' is taken to open one, also inside another's text, and all the
+    text they cover is masked: more than the literals, never less
+    """
+    if "#'" not in text:
+        return text
+    spans = []
+    start = text.find("#'")
+    while start != -1:
+        literal = REGEX__encrypted_literal.match(text, start)
+        if literal is not None:
+            if spans and start + 2 <= spans[-1][1]:
+                spans[-1][1] = max(spans[-1][1], literal.end() - 1)
+            else:
+                spans.append([start + 2, literal.end() - 1])
+        start = text.find("#'", start + 1)
+    parts = []
+    last = 0
+    for begin, end in spans:
+        parts.append(text[last:begin])
+        parts.append(VALUE__encrypted)
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def _masked_strings(value, mask, depth: int = 0):
+    # value with mask applied to every string in it, at any depth
+    if depth > VALUE__max_depth:
+        return VALUE__redacted
+    if isinstance(value, str):
+        return mask(value)
+    if isinstance(value, dict):
+        return {key: _masked_strings(inner, mask, depth + 1) for key, inner in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_masked_strings(inner, mask, depth + 1) for inner in value]
+    return value
 
 
 def _printable(text: str) -> str:
@@ -373,7 +423,7 @@ def _label_of(measurement: Measurement) -> str:
         return label.kind + ":" + (slowest[0] if slowest is not None else next(iter(label.refs.values())))
     if label is not None and label.name is not None:
         return label.kind + ":" + str(label.name)
-    texts = [_masked(str(statement[1])) for statement in measurement.statements]
+    texts = [_masked_statement(str(statement[1])) for statement in measurement.statements]
     if len(texts) == 1:
         match = REGEX__procedure_call.match(texts[0])
         if match is not None and REGEX__procedure_name.fullmatch(match.group(1)) is not None:
@@ -474,7 +524,8 @@ def _outcome(failure, secrets: set) -> str:
     elif not isinstance(message, str):
         message = json.dumps(message, default=str)
     lines = str(message).strip().splitlines()
-    first = lines[0] if lines else ""
+    # An error can quote the statement as the request wrote it, encrypted literals and all
+    first = _masked(lines[0]) if lines else ""
     # A database error can quote the value it refused, which may be one the parameters show as <redacted>
     for secret in sorted(secrets, key=len, reverse=True):
         first = first.replace(secret, VALUE__redacted)
@@ -504,7 +555,7 @@ def _parameters(parameters: dict, encrypted_names) -> str:
 
 
 def _statement_text(text) -> str:
-    text = _masked(str(text))
+    text = _masked_statement(str(text))
     if len(text) > STATEMENT__max_length:
         text = text[:STATEMENT__max_length] + "\n[statement truncated]"
     return "".join("\t" + line + "\n" for line in text.strip("\r\n").splitlines())
@@ -554,7 +605,7 @@ def stacktrace_of(measurement: Measurement, total: float, label: str, applicatio
 def condensed_of(total: float, label: str, measurement: Measurement) -> str:
     condensed = "Slow query: " + _seconds(total) + " " + label
     if label.startswith("sql:") and measurement.statements:
-        condensed += " " + _printable(_masked(str(measurement.statements[0][1])))[:SQL_PREVIEW__length]
+        condensed += " " + _printable(_masked_statement(str(measurement.statements[0][1])))[:SQL_PREVIEW__length]
     return condensed[:ERROR_CONDENSED__max_length]
 
 
