@@ -414,7 +414,9 @@ DOCUMENTATION__oidc_exchange_code = SwaggerDocumentation(
     security=False,
     methods=SwaggerMethod(
         name="Fetch OIDC code",
-        description="Exchanges OIDC auth code for auth token, returns the token" + DESCRIPTION__head_refused,
+        description="Exchanges OIDC auth code for auth token, returns the token. The verified ID token is kept for the sign-out in the "
+                    "oidc_id_token cookie, HttpOnly, sent only to /oidc/logout and kept as long as the login can be refreshed" +
+                    DESCRIPTION__head_refused,
         method=REST__GET,
         arguments=[
             SwaggerArgumentResponse(
@@ -595,7 +597,8 @@ DOCUMENTATION__procedures = SwaggerDocumentation(
 
 ARG_RES__id_token_hint = SwaggerArgumentResponse(
 	name="id_token_hint",
-	description="Optional ID Token previously issued to the user; recommended for OIDC RP-initiated logout.",
+	description="Optional ID Token previously issued to the user; recommended for OIDC RP-initiated logout. Without it, the ID token that "
+	            "the code exchange kept in the oidc_id_token cookie is sent as the hint.",
 	arg_type=str,
 	required=False,
     condition="Recommended",
@@ -607,7 +610,11 @@ DOCUMENTATION__oidc_begin_logout = SwaggerDocumentation(
 	security=False,
 	methods=SwaggerMethod(
 		name="Begin OIDC logout",
-		description="Clears the app session, sets a logout state cookie, and redirects the browser to the OP end-session endpoint. After logout, the OP redirects to /api/oidc/post-logout" + DESCRIPTION__head_refused,
+		description="Clears the app session, sets a logout state cookie, and redirects the browser to the OP end-session endpoint. After logout, the OP redirects to /api/oidc/post-logout. "
+		            "The end-session request carries the ID token of the login as id_token_hint (the id_token_hint argument, or else the "
+		            "oidc_id_token cookie that the code exchange set, which this route deletes), so the OP ends that session without asking "
+		            "whether to log out; without either, or with a kept token that does not verify against the realm's keys or was issued to "
+		            "another client, it carries the client_id and the OP asks" + DESCRIPTION__head_refused,
 		method=REST__GET,
 		arguments=[
 			ARG_RES__tenant,

@@ -1,6 +1,6 @@
 from http import HTTPStatus
 from wsgiref.handlers import format_date_time
-from jaaql.utilities.utils_no_project_imports import format_cookie, COOKIE_ATTR_EXPIRES
+from jaaql.utilities.utils_no_project_imports import format_cookie, COOKIE_ATTR_EXPIRES, COOKIE_ATTR_PATH
 
 
 class JAAQLResponse:
@@ -20,5 +20,9 @@ class JAAQLResponse:
             raise Exception("Cookie '%s' already exists" % name)
         self.cookies[name] = format_cookie(name, value, attributes, is_https)
 
-    def delete_cookie(self, cookie, is_https):
-        self.set_cookie(cookie, "", attributes={COOKIE_ATTR_EXPIRES: format_date_time(0)}, is_https=is_https)
+    def delete_cookie(self, cookie, is_https, path=None):
+        # A cookie set with a Path is deleted only by a deletion with the same Path; without one the browser takes the request's folder
+        attributes = {COOKIE_ATTR_EXPIRES: format_date_time(0)}
+        if path is not None:
+            attributes[COOKIE_ATTR_PATH] = path
+        self.set_cookie(cookie, "", attributes=attributes, is_https=is_https)

@@ -12,7 +12,7 @@ from jaaql.db.db_interface import DBInterface
 from flask import request
 import queue
 
-from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN
+from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN
 from jaaql.interpreter.interpret_jaaql import KEY_query, KEY_parameters
 from jaaql.utilities import server_errors, sentinel_ingest
 from jaaql.utilities.server_errors import ANSWERED__oidc_exchange
@@ -239,10 +239,10 @@ class JAAQLController(BaseJAAQLController):
             # A HEAD is answered as the GET is but leaves the document, which the GET downloads and deletes, to the GET
             return self.model.fetch_document_stream(http_inputs, purge=not self.is_head())
 
-        @self.publish_route('/oidc/logout', DOCUMENTATION__oidc_begin_logout, answers_head=False)
+        @self.publish_route(ENDPOINT__oidc_logout, DOCUMENTATION__oidc_begin_logout, answers_head=False)
         def begin_oidc_logout(http_inputs: dict, response: JAAQLResponse):
             # inputs: application, tenant, provider, optional schema, redirect_uri, optional id_token_hint
-            self.model.begin_oidc_logout(http_inputs, response)
+            self.model.begin_oidc_logout(http_inputs, response, request.cookies.get(COOKIE_OIDC_ID_TOKEN))
 
         @self.publish_route('/oidc/post-logout', DOCUMENTATION__oidc_post_logout, answers_head=False)
         def finish_oidc_logout(http_inputs: dict, response: JAAQLResponse):

@@ -3,25 +3,48 @@ The oidc and oidc_return cookies that /oidc-redirect-url (fetch_redirect_uri) se
 long as the OIDC session token they carry (oidc_login_expiry_ms, 1800 s with the shipped configuration), not the 900 s of an inactivity
 cookie; their other attributes are unchanged.
 
+The code exchange (/exchange-auth-code, exchange_auth_code) keeps the verified ID token of the login in the oidc_id_token cookie: HttpOnly,
+sent only to the logout route (/api/oidc/logout behind the container's nginx), with the SameSite and Secure of the other OIDC cookies and
+for as long as the login can be refreshed (token_refresh_expiry_ms). The sign-out (/oidc/logout, begin_oidc_logout) sends it to the identity
+provider as id_token_hint, so Keycloak ends the session without asking "Do you want to log out?", and deletes it. Without the cookie, or
+with one Keycloak would refuse (signed with a key the realm does not have, issued to another client, no JWT), it sends the client_id
+instead and Keycloak asks, as it always did. An ID token past its expiry is still sent: Keycloak takes it. The sign-out also deletes the
+application's own session cookie, jaaql_auth, under the Path it was set with (/api in the container), and the return from Keycloak
+(/oidc/post-logout, finish_oidc_logout) deletes the logout state cookie the same way.
+
     python -m unittest jaaql.test.test_oidc_cookies
 
-Needs only the package's requirements: the jaaql lookups and the discovery document are replaced, so no database or identity provider
-is reached
+Needs only the package's requirements: the jaaql lookups, the discovery document, the realm's keys and the identity provider are replaced,
+so no database or identity provider is reached
 """
+import os
+import time
 import unittest
+import urllib.parse
 from types import SimpleNamespace
 from unittest import mock
 
 import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
 
+from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized
 from jaaql.mvc import model
 from jaaql.mvc.model import JAAQLModel
 from jaaql.mvc.response import JAAQLResponse
 from jaaql.utilities import crypt_utils
-from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN
+from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_JAAQL_AUTH
 
-JWT_KEY = "jwt-secret"
+JWT_KEY = "jwt-secret-of-thirty-two-bytes!!"
 BASE_URL = "http://localhost"
+ISSUER = BASE_URL + "/realms/MfaTest"
+END_SESSION = ISSUER + "/protocol/openid-connect/logout"
+CLIENT_ID = "mfatest"
+REFRESH_EXPIRY_MS = 604800000
+REALM_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+DISCOVERY = {"issuer": ISSUER, "token_endpoint": ISSUER + "/protocol/openid-connect/token", "end_session_endpoint": END_SESSION,
+             "jwks_uri": ISSUER + "/protocol/openid-connect/certs", "id_token_signing_alg_values_supported": ["PS256", "RS256"],
+             "authorization_endpoint": "http://localhost:8080/realms/MfaTest/protocol/openid-connect/auth"}
 
 
 def attributes(cookie):
@@ -29,27 +52,78 @@ def attributes(cookie):
     return name_value.split("=", 1), rest
 
 
+def id_token(key=REALM_KEY, kid="realm-key", audience=CLIENT_ID, expires_in=300, nonce="n1"):
+    now = int(time.time())
+    return jwt.encode({"iss": ISSUER, "aud": audience, "sub": "a-sub", "typ": "ID", "azp": audience, "nonce": nonce, "sid": "a-session",
+                       "iat": now + min(expires_in, 0) - 300, "exp": now + expires_in}, key, algorithm="RS256", headers={"kid": kid})
+
+
+class RealmKeys:
+    # The realm's JWKS as PyJWKClient serves it: a token signed under a kid the realm does not publish is refused
+    def get_signing_key_from_jwt(self, token):
+        kid = jwt.get_unverified_header(token).get("kid")
+        if kid != "realm-key":
+            raise jwt.PyJWKClientError('Unable to find a signing key that matches: "%s"' % kid)
+        return SimpleNamespace(key=REALM_KEY.public_key())
+
+
+def a_model(is_container=True, is_https=False):
+    jaaql_model = JAAQLModel.__new__(JAAQLModel)
+    jaaql_model.use_easyauth = False
+    jaaql_model.use_oidc_basic = True
+    jaaql_model.use_fapi_advanced = False
+    jaaql_model.jaaql_lookup_connection = None
+    jaaql_model.vault = SimpleNamespace(get_obj=lambda key: JWT_KEY if key == model.VAULT_KEY__jwt_crypt_key else "k" * 32)
+    jaaql_model.get_db_crypt_key = lambda: b"k" * 32
+    jaaql_model.oidc_login_expiry_ms = 1800000
+    jaaql_model.refresh_expiry_ms = REFRESH_EXPIRY_MS
+    jaaql_model.is_container = is_container
+    jaaql_model.is_https = is_https
+    jaaql_model.vigilant_sessions = False
+    jaaql_model.fetch_discovery_content = lambda *args: DISCOVERY
+    jaaql_model.fetch_jwks_client = lambda *args: RealmKeys()
+    return jaaql_model
+
+
+def registry_lookups():
+    return [mock.patch.object(model, "application__select", return_value={"default_schema": "default", "base_url": BASE_URL}),
+            mock.patch.object(model, "application_schema__select", return_value={"database": "mfatest_db"}),
+            mock.patch.object(model, "user_registry__select", return_value={"discovery_url": "http://localhost:8080/realms/MfaTest"}),
+            mock.patch.object(model, "database_user_registry__select", return_value={"client_id": CLIENT_ID, "federation_procedure": "_system.federate"}),
+            mock.patch.object(model, "fetch_parameters_for_federation_procedure", return_value=[])]
+
+
+class Patched:
+    def __init__(self, patches):
+        self.patches = patches
+
+    def __enter__(self):
+        for patch in self.patches:
+            patch.start()
+
+    def __exit__(self, *args):
+        for patch in reversed(self.patches):
+            patch.stop()
+
+
+def redirect(oidc_login_expiry_ms=1800000, is_container=True, is_https=False):
+    jaaql_model = a_model(is_container, is_https)
+    jaaql_model.oidc_login_expiry_ms = oidc_login_expiry_ms
+    response = JAAQLResponse()
+    with Patched(registry_lookups()):
+        jaaql_model.fetch_redirect_uri({"application": "mfatest", "provider": "Relay Systems", "tenant": "default", "redirect_uri": "person__browse.html"},
+                                       response)
+    return response
+
+
+class FederationRefused(Exception):
+    pass
+
+
 class TestOidcCookies(unittest.TestCase):
 
-    def redirect(self, oidc_login_expiry_ms=1800000, is_container=True, is_https=False):
-        jaaql_model = JAAQLModel.__new__(JAAQLModel)
-        jaaql_model.use_easyauth = False
-        jaaql_model.use_oidc_basic = True
-        jaaql_model.jaaql_lookup_connection = None
-        jaaql_model.vault = SimpleNamespace(get_obj=lambda key: JWT_KEY if key == model.VAULT_KEY__jwt_crypt_key else "k" * 32)
-        jaaql_model.oidc_login_expiry_ms = oidc_login_expiry_ms
-        jaaql_model.is_container = is_container
-        jaaql_model.is_https = is_https
-        jaaql_model.fetch_discovery_content = lambda *args: {"authorization_endpoint": "http://localhost:8080/realms/MfaTest/protocol/openid-connect/auth"}
-        response = JAAQLResponse()
-        with mock.patch.object(model, "application__select", return_value={"default_schema": "default", "base_url": BASE_URL}), \
-                mock.patch.object(model, "application_schema__select", return_value={"database": "mfatest_db"}), \
-                mock.patch.object(model, "user_registry__select", return_value={"discovery_url": "http://localhost:8080/realms/MfaTest"}), \
-                mock.patch.object(model, "database_user_registry__select", return_value={"client_id": "mfatest", "federation_procedure": "_system.federate"}), \
-                mock.patch.object(model, "fetch_parameters_for_federation_procedure", return_value=[]):
-            jaaql_model.fetch_redirect_uri({"application": "mfatest", "provider": "Relay Systems", "tenant": "default", "redirect_uri": "person__browse.html"},
-                                           response)
-        return response
+    def redirect(self, **kwargs):
+        return redirect(**kwargs)
 
     def test_both_cookies_live_as_long_as_the_oidc_login(self):
         response = self.redirect()
@@ -77,6 +151,143 @@ class TestOidcCookies(unittest.TestCase):
         for name in [COOKIE_OIDC, COOKIE_OIDC_RETURN]:
             with self.subTest(cookie=name):
                 self.assertEqual(["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=1800"], attributes(response.cookies[name])[1])
+
+
+class TestIdTokenCookie(unittest.TestCase):
+
+    def exchange(self, token, is_container=True, is_https=False, federate=None, response=None):
+        jaaql_model = a_model(is_container, is_https)
+        jaaql_model.idp_session = SimpleNamespace(post=lambda url, data=None, **kwargs: SimpleNamespace(json=lambda: {"id_token": token, "access_token": "at"}))
+        jaaql_model._federate_and_issue_jwt = federate or (lambda *args, **kwargs: ({"id": "an-account"}, "an-address"))
+        oidc_state = {"application": "mfatest", "provider": "Relay Systems", "tenant": "default", "database": "mfatest_db", "code_verifier": "v" * 50,
+                      "state": "s1", "nonce": "n1", "schema": "default", "redirect_uri": BASE_URL + "/person__browse.html"}
+        response = response or JAAQLResponse()
+        with Patched(registry_lookups() + [mock.patch.dict(os.environ, {"OIDC_ISSUER": "", "KEYCLOAK_URL": ""}),
+                                           mock.patch.object(model.crypt_utils, "jwt_decode", return_value=oidc_state),
+                                           mock.patch.object(model, "jaaql__decrypt", side_effect=lambda value, key: value)]):
+            jaaql_model.exchange_auth_code({"code": "the-code", "state": "s1"}, "oidc-cookie", "127.0.0.1", response)
+        return response
+
+    def logout(self, cookie=None, inputs=None, is_container=True, is_https=False):
+        response = JAAQLResponse()
+        with Patched(registry_lookups()):
+            a_model(is_container, is_https).begin_oidc_logout(
+                {"application": "mfatest", "provider": "Relay Systems", "tenant": "default", "redirect_uri": "index.html", **(inputs or {})},
+                response, cookie)
+        location = urllib.parse.urlsplit(response.raw_headers["Location"])
+        self.assertEqual(302, response.response_code)
+        self.assertEqual(END_SESSION, urllib.parse.urlunsplit((location.scheme, location.netloc, location.path, "", "")))
+        return response, dict(urllib.parse.parse_qsl(location.query))
+
+    def assertDeleted(self, response, path="/api/oidc/logout", secure=False):
+        (name, value), rest = attributes(response.cookies[COOKIE_OIDC_ID_TOKEN])
+        self.assertEqual((COOKIE_OIDC_ID_TOKEN, ""), (name, value))
+        self.assertEqual(["HttpOnly"] + (["Secure"] if secure else []) + ["Expires=Thu, 01 Jan 1970 00:00:00 GMT", "Path=" + path], rest)
+
+    # The code exchange
+
+    def test_the_exchange_keeps_the_id_token_for_the_logout_route_only(self):
+        token = id_token()
+        response = self.exchange(token)
+        (name, value), rest = attributes(response.cookies[COOKIE_OIDC_ID_TOKEN])
+        self.assertEqual((COOKIE_OIDC_ID_TOKEN, token), (name, value))
+        self.assertEqual(["HttpOnly", "SameSite=Lax", "Path=/api/oidc/logout", "Max-Age=604800"], rest)
+        self.assertEqual(302, response.response_code)
+        self.assertEqual(BASE_URL + "/person__browse.html", response.raw_headers["Location"])
+
+    def test_the_id_token_cookie_has_the_secure_and_samesite_of_the_other_oidc_cookies(self):
+        response = self.exchange(id_token(), is_container=False, is_https=True)
+        self.assertEqual(["HttpOnly", "Secure", "SameSite=Lax", "Path=/oidc/logout", "Max-Age=604800"],
+                         attributes(response.cookies[COOKIE_OIDC_ID_TOKEN])[1])
+        login = redirect(is_container=False, is_https=True)
+        self.assertEqual(attributes(login.cookies[COOKIE_OIDC])[1][:3], attributes(response.cookies[COOKIE_OIDC_ID_TOKEN])[1][:3])
+
+    def test_a_refused_login_keeps_no_id_token(self):
+        # The exchange raises before it sets the cookie, and the route answers with its own redirect (controller.exchange_auth_code)
+        response = JAAQLResponse()
+        with self.assertRaises(UserUnauthorized):
+            self.exchange(id_token(nonce="another-login"), response=response)
+        self.assertNotIn(COOKIE_OIDC_ID_TOKEN, response.cookies)
+
+        def refused(*args, **kwargs):
+            raise FederationRefused()
+        response = JAAQLResponse()
+        with self.assertRaises(FederationRefused):
+            self.exchange(id_token(), federate=refused, response=response)
+        self.assertNotIn(COOKIE_OIDC_ID_TOKEN, response.cookies)
+
+    # The sign-out, with the cookie
+
+    def test_the_logout_sends_the_kept_id_token_as_id_token_hint_and_deletes_it(self):
+        token = id_token()
+        response, query = self.logout(cookie=token)
+        self.assertEqual(token, query["id_token_hint"])
+        self.assertNotIn("client_id", query)
+        self.assertEqual(BASE_URL + "/api/oidc/post-logout", query["post_logout_redirect_uri"])
+        self.assertDeleted(response)
+
+    def test_an_id_token_past_its_expiry_is_still_sent(self):
+        token = id_token(expires_in=-3600)
+        response, query = self.logout(cookie=token)
+        self.assertEqual(token, query["id_token_hint"])
+        self.assertDeleted(response)
+
+    def test_the_deletion_names_the_path_the_cookie_was_set_with(self):
+        response, query = self.logout(cookie=id_token(), is_container=False, is_https=True)
+        self.assertIn("id_token_hint", query)
+        self.assertDeleted(response, path="/oidc/logout", secure=True)
+
+    # The sign-out, without a usable cookie: the client_id, as before
+
+    def test_without_the_cookie_the_logout_sends_the_client_id_as_before(self):
+        response, query = self.logout()
+        self.assertEqual(CLIENT_ID, query["client_id"])
+        self.assertNotIn("id_token_hint", query)
+        self.assertDeleted(response)
+
+    def test_a_cookie_keycloak_would_refuse_is_not_sent(self):
+        for name, cookie in [("signed with a key the realm does not have", id_token(key=OTHER_KEY, kid="old-realm-key")),
+                             ("signature does not match the realm's key", id_token(key=OTHER_KEY)),
+                             ("issued to another client", id_token(audience="another-client")),
+                             ("no JWT", "not-a-token")]:
+            with self.subTest(name):
+                response, query = self.logout(cookie=cookie)
+                self.assertEqual(CLIENT_ID, query["client_id"])
+                self.assertNotIn("id_token_hint", query)
+                self.assertDeleted(response)
+
+    # The application's own session
+
+    def test_the_logout_deletes_the_session_cookie_where_it_lives(self):
+        # jaaql_auth has Path=/api in the container and / outside it (get_cookie_attrs); a deletion without a Path, answered at
+        # /api/oidc/logout, would be filed under /api/oidc and leave it
+        for is_container, is_https, path in [(True, False, "/api"), (False, True, "/")]:
+            with self.subTest(is_container=is_container):
+                response, _ = self.logout(cookie=id_token(), is_container=is_container, is_https=is_https)
+                (name, value), rest = attributes(response.cookies[COOKIE_JAAQL_AUTH])
+                self.assertEqual((COOKIE_JAAQL_AUTH, ""), (name, value))
+                self.assertEqual(["HttpOnly"] + (["Secure"] if is_https else []) + ["Expires=Thu, 01 Jan 1970 00:00:00 GMT", "Path=" + path], rest)
+
+    def test_the_return_from_keycloak_deletes_the_logout_state_cookie_where_it_lives(self):
+        # The full round trip: the logout state cookie /oidc/logout sets, handed back to /oidc/post-logout
+        for is_container, is_https, path in [(True, False, "/api"), (False, True, "/")]:
+            with self.subTest(is_container=is_container):
+                response, query = self.logout(cookie=id_token(), is_container=is_container, is_https=is_https)
+                (_, state_cookie), rest = attributes(response.cookies[COOKIE_OIDC])
+                self.assertIn("Path=" + path, rest)
+                back = JAAQLResponse()
+                a_model(is_container, is_https).finish_oidc_logout({"state": query["state"], "oidc_cookie": state_cookie}, back)
+                self.assertEqual(302, back.response_code)
+                self.assertEqual(BASE_URL + "/index.html", back.raw_headers["Location"])
+                (name, value), rest = attributes(back.cookies[COOKIE_OIDC])
+                self.assertEqual((COOKIE_OIDC, ""), (name, value))
+                self.assertEqual(["HttpOnly"] + (["Secure"] if is_https else []) + ["Expires=Thu, 01 Jan 1970 00:00:00 GMT", "Path=" + path], rest)
+
+    def test_an_id_token_hint_sent_by_the_caller_is_used_as_before(self):
+        sent = id_token(audience="as-the-caller-sends-it")
+        response, query = self.logout(cookie=id_token(), inputs={"id_token_hint": sent})
+        self.assertEqual(sent, query["id_token_hint"])
+        self.assertNotIn("client_id", query)
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ from jaaql.db.db_utils import create_interface, jaaql__encrypt, create_interface
 from jaaql.db.db_utils_no_circ import submit, get_required_db, objectify, _describe_rejected_value
 from jaaql.utilities import crypt_utils, slow_queries, server_errors, verify_email_resends, process_slots
 from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JAAQL_AUTH, COOKIE_OIDC, COOKIE_OIDC_RETURN, \
-    COOKIE_LOGIN_MARKER, get_sloppy_cookie_attrs, COOKIE_ATTR_MAX_AGE
+    COOKIE_LOGIN_MARKER, get_sloppy_cookie_attrs, COOKIE_ATTR_MAX_AGE, COOKIE_ATTR_PATH, COOKIE_OIDC_ID_TOKEN
 from jaaql.mvc.response import *
 import threading
 from datetime import datetime, timedelta
@@ -1262,6 +1262,9 @@ WHERE
             database_user_registry=database_user_registry
         )
 
+        # Kept for the sign-out, which sends it to the identity provider as id_token_hint (begin_oidc_logout)
+        response.set_cookie(COOKIE_OIDC_ID_TOKEN, value=id_token, attributes=self._oidc_id_token_cookie_attrs(), is_https=self.is_https)
+
         response.response_code = HTTPStatus.FOUND
         response.raw_headers["Location"] = oidc_state[KEY__redirect_uri]
 
@@ -1533,6 +1536,19 @@ WHERE
         # factor or a passkey on the way can take longer, and its code exchange needs both cookies when it comes back
         attributes = get_cookie_attrs(True, False, self.is_container)
         attributes[COOKIE_ATTR_MAX_AGE] = str(self.oidc_login_expiry_ms // 1000)
+        return attributes
+
+    def _oidc_logout_path(self):
+        return ("/api" if self.is_container else "") + ENDPOINT__oidc_logout
+
+    def _oidc_id_token_cookie_attrs(self):
+        # The ID token of a login through the identity provider, which tells it at sign-out which session to end, so that it ends it
+        # without asking "Do you want to log out?". HttpOnly, as every JAAQL cookie but the login marker, so a page script never reads
+        # it; sent only to the logout route, with the SameSite and Secure of the other OIDC cookies; kept as long as the login can be
+        # refreshed (token_refresh_expiry_ms), as the identity provider takes an ID token past its own expiry as a hint
+        attributes = get_cookie_attrs(False, False, self.is_container)
+        attributes[COOKIE_ATTR_PATH] = self._oidc_logout_path()
+        attributes[COOKIE_ATTR_MAX_AGE] = str(self.refresh_expiry_ms // 1000)
         return attributes
 
     def fetch_redirect_uri(self, inputs: dict, response: JAAQLResponse, request_headers=None, ip_address=None):
@@ -3182,7 +3198,21 @@ WHERE
                       self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, client_sql=not server_authored_query)
 
 
-    def begin_oidc_logout(self, inputs: dict, response: JAAQLResponse):
+    def _is_usable_id_token_hint(self, id_token: str, discovery: dict, database: str, provider: str, tenant: str, client_id: str):
+        # Keycloak answers a hint it cannot verify (signed with a key the realm no longer has, as after the realm was made again) with an
+        # error page, "Invalid parameter: id_token_hint", and leaves the session as it was. So the kept ID token is sent only when it is
+        # signed with a key of the realm and was issued to this client; otherwise the sign-out asks, as it did before the token was kept.
+        # Its expiry is not checked: Keycloak takes an ID token past its expiry as a hint
+        try:
+            signing_key = self.fetch_jwks_client(database, provider, tenant, discovery).get_signing_key_from_jwt(id_token)
+            jwt.decode(id_token, signing_key.key, algorithms=discovery.get("id_token_signing_alg_values_supported"), audience=client_id,
+                       options={"verify_exp": False, "verify_iss": False})
+            return True
+        except Exception as ex:
+            print(f"The kept ID token is not sent as id_token_hint: {type(ex).__name__}: {ex}")
+            return False
+
+    def begin_oidc_logout(self, inputs: dict, response: JAAQLResponse, id_token_cookie: str = None):
         """
 		Start RP-initiated logout: clear app cookies, set logout state cookie, and 302 to OP end-session.
 		inputs requires:
@@ -3191,6 +3221,7 @@ WHERE
 			- KG__user_registry__tenant
 			- KEY__redirect_uri (final place in your app after logout, e.g. "logged-out" or "")
 			- optional: "id_token_hint" (if you persisted the ID token)
+		id_token_cookie: the oidc_id_token cookie the code exchange set, the hint when the inputs carry none
 		"""
         # In EasyAuth mode, redirect to Azure's built-in logout endpoint
         if self.use_easyauth:
@@ -3258,10 +3289,14 @@ WHERE
         	is_https=self.is_https
         )
 
-        # Kill your own app session immediately
-        response.delete_cookie(COOKIE_JAAQL_AUTH, self.is_https)
+        # Kill your own app session immediately. The deletion names the session cookie's Path (/api in the container): without one the
+        # browser files it under this route's folder, /api/oidc, and kept the session cookie, which still signed the browser in after the
+        # sign-out and could be refreshed for token_refresh_expiry_ms
+        response.delete_cookie(COOKIE_JAAQL_AUTH, self.is_https, path=get_cookie_attrs(self.vigilant_sessions, False, self.is_container)[COOKIE_ATTR_PATH])
         # Optional: clear the UI helper marker
         response.set_cookie(COOKIE_LOGIN_MARKER, value="", is_https=self.is_https, attributes=get_sloppy_cookie_attrs())
+        # The kept ID token is used once, for this sign-out
+        response.delete_cookie(COOKIE_OIDC_ID_TOKEN, self.is_https, path=self._oidc_logout_path())
 
         # Build front-channel logout URL (Keycloak requires either id_token_hint OR client_id with post_logout_redirect_uri)
         url = urllib.parse.urlsplit(end_session)
@@ -3270,7 +3305,13 @@ WHERE
         q["post_logout_redirect_uri"] = post_logout
         q["state"] = state
 
+        # With the ID token of the login (the one the code exchange kept, unless the caller sent one), Keycloak ends that session
+        # without asking whether to log out; with only the client_id it asks on its logout-confirm page, as it did before the token was kept
         id_token_hint = inputs.get("id_token_hint")
+        if not id_token_hint and id_token_cookie and self._is_usable_id_token_hint(
+                id_token_cookie, discovery, database[KG__application_schema__database], inputs[KG__user_registry__provider],
+                inputs[KG__user_registry__tenant], db_user_registry[KG__database_user_registry__client_id]):
+            id_token_hint = id_token_cookie
         if id_token_hint:
             q["id_token_hint"] = id_token_hint
         else:
@@ -3302,8 +3343,9 @@ WHERE
         if inputs.get("state") != logout_state.get("state"):
             raise HttpStatusException("Logout state mismatch", HTTPStatus.BAD_REQUEST)
 
-        # Remove the OIDC cookie now that we're done
-        response.delete_cookie(COOKIE_OIDC, self.is_https)
+        # Remove the OIDC cookie now that we're done, under the Path begin_oidc_logout set it with (a deletion without one is filed under
+        # /api/oidc and left it)
+        response.delete_cookie(COOKIE_OIDC, self.is_https, path=get_cookie_attrs(True, False, self.is_container)[COOKIE_ATTR_PATH])
 
         # Redirect to the place the app wanted to land after logout
         response.response_code = HTTPStatus.FOUND
