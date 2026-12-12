@@ -415,7 +415,8 @@ DOCUMENTATION__oidc_exchange_code = SwaggerDocumentation(
     methods=SwaggerMethod(
         name="Fetch OIDC code",
         description="Exchanges OIDC auth code for auth token, returns the token. The verified ID token is kept for the sign-out in the "
-                    "oidc_id_token cookie, HttpOnly, sent only to /oidc/logout and kept as long as the login can be refreshed" +
+                    "oidc_id_token cookie, HttpOnly, SameSite=Strict, sent only to /oidc/logout and kept as long as the login can be "
+                    "refreshed" +
                     DESCRIPTION__head_refused,
         method=REST__GET,
         arguments=[
@@ -610,11 +611,14 @@ DOCUMENTATION__oidc_begin_logout = SwaggerDocumentation(
 	security=False,
 	methods=SwaggerMethod(
 		name="Begin OIDC logout",
-		description="Clears the app session, sets a logout state cookie, and redirects the browser to the OP end-session endpoint. After logout, the OP redirects to /api/oidc/post-logout. "
+		description="Sets a logout state cookie and redirects the browser to the OP end-session endpoint. After logout, the OP redirects to /api/oidc/post-logout. "
 		            "The end-session request carries the ID token of the login as id_token_hint (the id_token_hint argument, or else the "
-		            "oidc_id_token cookie that the code exchange set, which this route deletes), so the OP ends that session without asking "
-		            "whether to log out; without either, or with a kept token that does not verify against the realm's keys or was issued to "
-		            "another client, it carries the client_id and the OP asks" + DESCRIPTION__head_refused,
+		            "oidc_id_token cookie that the code exchange set), so the OP ends that session without asking whether to log out; without "
+		            "either, or with a kept token that does not verify against the realm's keys or was issued to another client, it carries "
+		            "the client_id and the OP asks. The oidc_id_token cookie is SameSite=Strict, so it comes only with a sign-out started on "
+		            "the site itself; then this route also clears the app session and deletes the cookie at once. Without it, as when a page "
+		            "on another site sends the browser here, the OP asks, and the app session is cleared by /api/oidc/post-logout once the "
+		            "OP has logged out" + DESCRIPTION__head_refused,
 		method=REST__GET,
 		arguments=[
 			ARG_RES__tenant,
@@ -637,7 +641,8 @@ DOCUMENTATION__oidc_post_logout = SwaggerDocumentation(
 	security=False,
 	methods=SwaggerMethod(
 		name="OIDC post-logout redirect",
-		description="Receives the OP redirect after logout, validates state, clears the cookie, and redirects to the final app URL" + DESCRIPTION__head_refused,
+		description="Receives the OP redirect after logout, validates state, clears the cookie, the app session and the oidc_id_token "
+		            "cookie, and redirects to the final app URL" + DESCRIPTION__head_refused,
 		method=REST__GET,
 		arguments=SwaggerArgumentResponse(
 			name="state",

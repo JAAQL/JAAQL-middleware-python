@@ -40,7 +40,8 @@ from jaaql.db.db_utils import create_interface, jaaql__encrypt, create_interface
 from jaaql.db.db_utils_no_circ import submit, get_required_db, objectify, _describe_rejected_value
 from jaaql.utilities import crypt_utils, slow_queries, server_errors, verify_email_resends, process_slots
 from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JAAQL_AUTH, COOKIE_OIDC, COOKIE_OIDC_RETURN, \
-    COOKIE_LOGIN_MARKER, get_sloppy_cookie_attrs, COOKIE_ATTR_MAX_AGE, COOKIE_ATTR_PATH, COOKIE_OIDC_ID_TOKEN
+    COOKIE_LOGIN_MARKER, get_sloppy_cookie_attrs, COOKIE_ATTR_MAX_AGE, COOKIE_ATTR_PATH, COOKIE_OIDC_ID_TOKEN, COOKIE_ATTR_SAME_SITE, \
+    COOKIE_VAL_STRICT
 from jaaql.mvc.response import *
 import threading
 from datetime import datetime, timedelta
@@ -1541,12 +1542,22 @@ WHERE
     def _oidc_logout_path(self):
         return ("/api" if self.is_container else "") + ENDPOINT__oidc_logout
 
+    def _end_oidc_application_session(self, response: JAAQLResponse):
+        # Deletes the session cookie and the kept ID token, each under the Path it was set with (the session cookie's is /api in the
+        # container): a deletion without one is filed under the folder of the request, /api/oidc, and leaves the cookie
+        response.delete_cookie(COOKIE_JAAQL_AUTH, self.is_https, path=get_cookie_attrs(self.vigilant_sessions, False, self.is_container)[COOKIE_ATTR_PATH])
+        response.delete_cookie(COOKIE_OIDC_ID_TOKEN, self.is_https, path=self._oidc_logout_path())
+
     def _oidc_id_token_cookie_attrs(self):
         # The ID token of a login through the identity provider, which tells it at sign-out which session to end, so that it ends it
         # without asking "Do you want to log out?". HttpOnly, as every JAAQL cookie but the login marker, so a page script never reads
-        # it; sent only to the logout route, with the SameSite and Secure of the other OIDC cookies; kept as long as the login can be
-        # refreshed (token_refresh_expiry_ms), as the identity provider takes an ID token past its own expiry as a hint
+        # it; sent only to the logout route, with the Secure of the other OIDC cookies; kept as long as the login can be refreshed
+        # (token_refresh_expiry_ms), as the identity provider takes an ID token past its own expiry as a hint. SameSite=Strict, unlike
+        # the others: the logout route is a GET anyone can link to, so with Lax a page on another site could send the browser there and
+        # sign its user out of both the application and the identity provider without the question. BATON's BS.logout() navigates on
+        # the site itself, so its sign-out still carries the cookie
         attributes = get_cookie_attrs(False, False, self.is_container)
+        attributes[COOKIE_ATTR_SAME_SITE] = COOKIE_VAL_STRICT
         attributes[COOKIE_ATTR_PATH] = self._oidc_logout_path()
         attributes[COOKIE_ATTR_MAX_AGE] = str(self.refresh_expiry_ms // 1000)
         return attributes
@@ -3214,7 +3225,8 @@ WHERE
 
     def begin_oidc_logout(self, inputs: dict, response: JAAQLResponse, id_token_cookie: str = None):
         """
-		Start RP-initiated logout: clear app cookies, set logout state cookie, and 302 to OP end-session.
+		Start RP-initiated logout: clear app cookies (when the kept ID token came with the request), set logout state cookie, and 302 to
+		OP end-session.
 		inputs requires:
 			- KEY__application
 			- KG__user_registry__provider
@@ -3289,14 +3301,15 @@ WHERE
         	is_https=self.is_https
         )
 
-        # Kill your own app session immediately. The deletion names the session cookie's Path (/api in the container): without one the
-        # browser files it under this route's folder, /api/oidc, and kept the session cookie, which still signed the browser in after the
-        # sign-out and could be refreshed for token_refresh_expiry_ms
-        response.delete_cookie(COOKIE_JAAQL_AUTH, self.is_https, path=get_cookie_attrs(self.vigilant_sessions, False, self.is_container)[COOKIE_ATTR_PATH])
+        # The kept ID token comes only with a sign-out started on the site itself: it is SameSite=Strict, and this route is a GET that a
+        # page on any other site can send the browser to. So only then does the application's own session end here, at once, and the
+        # token is used, once. Without it the identity provider asks "Do you want to log out?", and the application's session ends when
+        # it returns to /oidc/post-logout (finish_oidc_logout) after the question was answered, so that a sign-out a page on another
+        # site started ends neither session unasked; leaving the token alone also keeps the person's own next sign-out one click
+        if id_token_cookie:
+            self._end_oidc_application_session(response)
         # Optional: clear the UI helper marker
         response.set_cookie(COOKIE_LOGIN_MARKER, value="", is_https=self.is_https, attributes=get_sloppy_cookie_attrs())
-        # The kept ID token is used once, for this sign-out
-        response.delete_cookie(COOKIE_OIDC_ID_TOKEN, self.is_https, path=self._oidc_logout_path())
 
         # Build front-channel logout URL (Keycloak requires either id_token_hint OR client_id with post_logout_redirect_uri)
         url = urllib.parse.urlsplit(end_session)
@@ -3327,7 +3340,7 @@ WHERE
 
     def finish_oidc_logout(self, inputs: dict, response: JAAQLResponse):
         """
-        Handle the OP redirect after logout. Validates state, clears OIDC cookie, and 302 to your final URL.
+        Handle the OP redirect after logout. Validates state, clears OIDC cookie and app cookies, and 302 to your final URL.
         Expect 'state' in inputs (query param).
         """
         # Read & clear the stored logout session
@@ -3346,6 +3359,9 @@ WHERE
         # Remove the OIDC cookie now that we're done, under the Path begin_oidc_logout set it with (a deletion without one is filed under
         # /api/oidc and left it)
         response.delete_cookie(COOKIE_OIDC, self.is_https, path=get_cookie_attrs(True, False, self.is_container)[COOKIE_ATTR_PATH])
+        # The identity provider has ended its session, so the application's ends too, if /oidc/logout left it (a sign-out without the kept
+        # ID token, which the identity provider asked about)
+        self._end_oidc_application_session(response)
 
         # Redirect to the place the app wanted to land after logout
         response.response_code = HTTPStatus.FOUND
