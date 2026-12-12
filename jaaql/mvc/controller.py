@@ -14,7 +14,7 @@ import queue
 
 from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN
 from jaaql.interpreter.interpret_jaaql import KEY_query, KEY_parameters
-from jaaql.utilities import server_errors, sentinel_ingest
+from jaaql.utilities import server_errors, sentinel_ingest, slow_queries
 from jaaql.utilities.server_errors import ANSWERED__oidc_exchange
 
 
@@ -204,9 +204,9 @@ class JAAQLController(BaseJAAQLController):
             try:
                 self.model.exchange_auth_code(http_inputs, request.cookies.get(COOKIE_OIDC), ip_address, response)
             except Exception as e:
-                import traceback
-                traceback.print_exc()
-                print(f"OIDC code exchange failed: {e}")
+                # Without the person's claims, which a failure past the ID token can quote (slow_queries.note_personal)
+                slow_queries.print_exc()
+                print(slow_queries.without_personal(f"OIDC code exchange failed: {e}"))
                 # Swallowed into the redirect, so seen here as any failed request would be: a server-side failure is reported, never a refused
                 # login (jaaql/utilities/server_errors.py)
                 server_errors.request_failed(e, ENDPOINT__oidc_get_token, self.model.has_installed, answered=ANSWERED__oidc_exchange)

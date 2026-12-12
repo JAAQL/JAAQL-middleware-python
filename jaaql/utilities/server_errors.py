@@ -20,10 +20,10 @@ verifier reports its own failures (background_failed); the Flask error handlers 
 A failed request makes at most one report, with exactly the keys Sentinel's ingest route binds. It names the account by its id only; the
 inputs of a query route (SERVER_ERROR__routes_with_inputs) keep the values policy (values included, secrets <redacted>, encrypted literals
 masked), every other route's inputs are named only, statements show their parameter names only, and URL query strings are removed from every
-message. Each process reports an error (its file, line and class) at most once an hour, counting
-its repeats into its next report, and makes at most SERVER_ERROR__max_reports_per_hour reports an hour, at most
-SERVER_ERROR__max_reports_per_account_per_hour of them for one account, in a budget apart from the slow queries'. Nothing here raises or
-waits: a failure to report is printed as one line
+message, as is every value of the person the request handles (a sign-in's claims, slow_queries.note_personal) from all of the report. Each
+process reports an error (its file, line and class) at most once an hour, counting its repeats into its next report, and makes at most
+SERVER_ERROR__max_reports_per_hour reports an hour, at most SERVER_ERROR__max_reports_per_account_per_hour of them for one account, in a
+budget apart from the slow queries'. Nothing here raises or waits: a failure to report is printed as one line
 """
 import json
 import os
@@ -812,8 +812,9 @@ def stacktrace_of(scope, primary, fault, earlier, answered, frame, path, applica
 
 
 def payload_of(scope, primary, fault, earlier, answered, frame, path, source_file, line, column, application, repeats) -> dict:
-    # Exactly the keys Sentinel's ingest route binds, all of them: it refuses a report with any other key
-    secrets = set()
+    # Exactly the keys Sentinel's ingest route binds, all of them: it refuses a report with any other key. Never a value of the person the
+    # request handles (slow_queries.note_personal)
+    secrets = set(scope.personal) if scope is not None else set()
     stacktrace = stacktrace_of(scope, primary, fault, earlier, answered, frame, path, application, repeats, secrets)
     user_agent = scope.user_agent if scope is not None else None
     if scope is not None:

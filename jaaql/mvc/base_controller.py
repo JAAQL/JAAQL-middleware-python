@@ -776,7 +776,7 @@ class BaseJAAQLController:
                         self.perform_profile(request_id, "Validate output")
                     except Exception as ex:
                         if not self.is_prod and not isinstance(ex, NotYetInstalled):
-                            traceback.print_exc()  # Debugging
+                            slow_queries.print_exc()  # Debugging, without a sign-in's claims (slow_queries.note_personal)
                         if not isinstance(ex, HttpStatusException):
                             ret_status = RESP__default_err_code
                             ex_msg = RESP__default_err_message

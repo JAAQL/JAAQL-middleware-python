@@ -14,9 +14,10 @@ SLOW_QUERY__unreported_without_application (jaaql-monitor's /submit, however it 
 or authenticated with a bypass key. Install, migrations and anything else outside a scope never are.
 
 The report is built in the request that ran the query, from that request's own values, and queued without waiting. It names the account
-by its id only. Each process reports one query (Sentinel's source_file) at most once an hour, counting its slow runs in between into its
-next report, and makes at most SLOW_QUERY__max_reports_per_hour reports an hour, at most SLOW_QUERY__max_reports_per_account_per_hour of
-them for the queries of one account
+by its id only, and shows no value of the person the request handles (note_personal: a sign-in's claims) in a parameter or a message. Each
+process reports one query (Sentinel's source_file) at most once an hour, counting its slow runs in between into its next report, and makes
+at most SLOW_QUERY__max_reports_per_hour reports an hour, at most SLOW_QUERY__max_reports_per_account_per_hour of them for the queries of
+one account
 """
 import contextvars
 import hashlib
@@ -25,8 +26,10 @@ import math
 import os
 import re
 import socket
+import sys
 import threading
 import time
+import traceback
 from collections import deque, OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -60,6 +63,8 @@ STATEMENTS__max_listed = 20
 STACKTRACE__max_length = 16000
 SQL_PREVIEW__length = 60
 VALUE__max_depth = 32
+# A personal value shorter than this is not kept: masking it would replace parts of every number and word
+PERSONAL__min_length = 3
 HOUR = 3600
 # A query not slow for this long is forgotten, with the slow runs not yet counted into a report
 FORGET__seconds = 24 * HOUR
@@ -115,10 +120,10 @@ class Scope:
     """
     One request, or one background job: who asked and on which route. Shared with the server-error reports (jaaql/utilities/server_errors.py),
     which keep in it the request's inputs and the server faults noted while it runs; slow is whether its queries are timed for slow-query
-    reports
+    reports; personal holds the values of a person the request handles that nothing JAAQL prints or reports shows (note_personal)
     """
     __slots__ = ("route", "method", "path", "user_agent", "account_id", "application", "bypass", "background", "started", "slow", "faults",
-                 "inputs")
+                 "inputs", "personal")
 
     def __init__(self, route: str = None, method: str = None, path: str = None, user_agent: str = None, background: str = None,
                  slow: bool = True):
@@ -134,6 +139,7 @@ class Scope:
         self.slow = slow
         self.faults = []
         self.inputs = None
+        self.personal = set()
 
 
 _scope = contextvars.ContextVar("jaaql_slow_query_scope", default=None)
@@ -176,6 +182,50 @@ def note_application(inputs):
         scope.inputs = inputs
         if isinstance(inputs.get(KEY__application), str):
             scope.application = inputs[KEY__application]
+
+
+def note_personal(*values):
+    """
+    Values of the person the request handles, which no line JAAQL prints and no report shows from then on: the claims of a sign-in's ID
+    token, the parameters of the federation procedure (jaaql/mvc/model.py). Every string in values, at any depth, is kept in the request's
+    scope; none outside one
+    """
+    scope = _scope.get()
+    if scope is None:
+        return
+    pending = [(value, 0) for value in values]
+    while pending:
+        value, depth = pending.pop()
+        if depth > VALUE__max_depth:
+            continue
+        if isinstance(value, str):
+            if len(value) >= PERSONAL__min_length:
+                scope.personal.add(value)
+        elif isinstance(value, dict):
+            pending.extend((inner, depth + 1) for inner in value.values())
+        elif isinstance(value, (list, tuple, set)):
+            pending.extend((inner, depth + 1) for inner in value)
+
+
+def without_personal(text: str) -> str:
+    # text with every personal value the request has noted (note_personal) replaced by <redacted>
+    scope = _scope.get()
+    if scope is None or not scope.personal or not isinstance(text, str):
+        return text
+    return _without(text, scope.personal)
+
+
+def print_exc():
+    # traceback.print_exc(), without the personal values the request has noted: a database error quotes the values it refused (DETAIL: Key
+    # (email)=(...)), a procedure's RAISE the ones it was given
+    sys.stderr.write(without_personal(traceback.format_exc()))
+
+
+def _without(text: str, values) -> str:
+    # The longest first, so that a value inside another (a name inside an address) leaves no part of the other
+    for value in sorted(values, key=len, reverse=True):
+        text = text.replace(value, VALUE__redacted)
+    return text
 
 
 class Label:
@@ -509,7 +559,7 @@ def _collect(value, secrets: set, depth: int):
 
 
 def _secrets_of(measurement: Measurement) -> set:
-    secrets = set()
+    secrets = set(measurement.scope.personal)
     for statement in measurement.statements:
         _redacted(statement[2] or {}, secrets)
     return secrets
@@ -532,12 +582,14 @@ def _outcome(failure, secrets: set) -> str:
     return "failed - " + type(failure).__name__ + ": " + first[:200]
 
 
-def _value(key: str, value, encrypted: bool) -> str:
+def _value(key: str, value, encrypted: bool, personal=()) -> str:
     if SLOW_QUERY__redacted_key.search(key):
         return json.dumps(VALUE__redacted)
     if encrypted:
         return json.dumps(VALUE__encrypted)
     value = _redacted(value, set())
+    if personal:
+        value = _masked_strings(value, lambda text: _without(text, personal))
     try:
         rendered = json.dumps(value, default=str, ensure_ascii=False)
     except Exception:
@@ -545,12 +597,12 @@ def _value(key: str, value, encrypted: bool) -> str:
     return rendered if len(rendered) <= VALUE__max_length else rendered[:VALUE__max_length] + "..."
 
 
-def _parameters(parameters: dict, encrypted_names) -> str:
+def _parameters(parameters: dict, encrypted_names, personal=()) -> str:
     entries = [(key, value, False) for key, value in (parameters or {}).items()] + [(key, None, True) for key in (encrypted_names or ())]
     if len(entries) == 0:
         return ""
-    block = "\tParameters:\n\t{\n" + ",\n".join("\t\t" + json.dumps(str(key), ensure_ascii=False) + ": " + _value(str(key), value, encrypted)
-                                               for key, value, encrypted in entries) + "\n\t}\n"
+    block = "\tParameters:\n\t{\n" + ",\n".join("\t\t" + json.dumps(str(key), ensure_ascii=False) + ": " +
+                                               _value(str(key), value, encrypted, personal) for key, value, encrypted in entries) + "\n\t}\n"
     return block if len(block) <= PARAMETERS__max_length else block[:PARAMETERS__max_length] + "\n\t[parameters truncated]\n"
 
 
@@ -594,7 +646,7 @@ def stacktrace_of(measurement: Measurement, total: float, label: str, applicatio
         ref = _ref_of(measurement.label, query_key)
         text += "\nStatement %d of %d | query key %s%s | %s\n" % (idx + 1, len(statements), query_key,
                                                                  "" if ref is None else ", compiled query " + _printable(ref), _seconds(seconds))
-        text += _statement_text(statement_text) + _parameters(parameters, encrypted_names)
+        text += _statement_text(statement_text) + _parameters(parameters, encrypted_names, scope.personal)
     if len(statements) > STATEMENTS__max_listed:
         rest = statements[STATEMENTS__max_listed:]
         text += "\n... and %d more statements, %s together\n" % (len(rest), _seconds(sum(statement[4] for statement in rest)))

@@ -19,7 +19,7 @@ from jaaql.exceptions.custom_http_status import CustomHTTPStatus
 from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized, DatabaseOperationalError, handled_error_from_database_error, \
     database_error_descriptor
 from jaaql.constants import KEY__database
-from jaaql.utilities import server_errors
+from jaaql.utilities import server_errors, slow_queries
 
 ERR__connect_db = "Could not create connection to database!"
 ERR__commit_outcome_unknown = "The connection was lost during COMMIT, so whether the transaction was persisted is unknown: "
@@ -532,7 +532,7 @@ class DBPGInterface(DBInterface):
                 except Exception:
                     pass
             if self.output_query_exceptions:
-                traceback.print_exc()
+                slow_queries.print_exc()
             raise ex
         finally:
             if started is not None:

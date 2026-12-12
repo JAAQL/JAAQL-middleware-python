@@ -5,6 +5,7 @@ import logging
 from jaaql.exceptions.http_status_exception import *
 from typing import Optional
 from jaaql.utilities.utils_no_project_imports import objectify
+from jaaql.utilities import slow_queries
 import queue
 
 ERR__unknown_echo = "Unknown echo type '%s'. Please use either %s"
@@ -84,12 +85,13 @@ class DBInterface(ABC):
         return False
 
     def log_warning(self, exc):
+        # Without a sign-in's claims, which a database error can quote (slow_queries.note_personal)
         if self.logging:
-            logging.warning(exc, exc_info=False)
+            logging.warning(slow_queries.without_personal(str(exc)), exc_info=False)
 
     def log_critical(self, exc):
         if self.logging:
-            logging.warning(exc, exc_info=False)
+            logging.warning(slow_queries.without_personal(str(exc)), exc_info=False)
 
     def __attempt_commit_rollback(self, conn, err, commit: bool = True):
         # Returns the commit failure rather than swallowing it. A failed commit means the transaction

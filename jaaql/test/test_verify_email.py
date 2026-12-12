@@ -10,7 +10,7 @@ service refused, so the user's next sign-in asks for another address, and that i
 other error answer is 502 with error_code 1026 (VerificationEmailNotSent), reported to Sentinel as a server error. Keycloak out of reach
 stays the 500 with error_code 1099 it was. A form body, as BATON's Resend button sent before (and JAAQL then answered 400 Field duplicated in
 request), is refused with 400 and nothing is sent. At a new account's first sign-in a failure is only logged. No log line, answer or report
-names the address.
+names the address, and no log line the Keycloak user's id, which is the subject id of the user's logins.
 
 An account is sent at most one mail a minute and five an hour per process (RESEND_VERIFY_EMAIL_COOLDOWN_SECONDS,
 RESEND_VERIFY_EMAIL_MAX_PER_HOUR), the first sign-in's send included; a resend inside those limits sends nothing and answers as the last send
@@ -190,6 +190,10 @@ class VerifyEmailCase(ServerErrorCase):
         self.assertNotIn(DOMAIN, text)
         self.assertNotIn("jane", text)
 
+    def assertNoUserId(self, text):
+        # The Keycloak user's id is the subject id of the user's logins
+        self.assertNotIn(USER_ID, text)
+
 
 class TestResendVerifyEmail(VerifyEmailCase):
 
@@ -212,8 +216,9 @@ class TestResendVerifyEmail(VerifyEmailCase):
         self.assertEqual(("GET", USER_PATH), fake.requests[fake.requests.index(("PUT", SEND_PATH)) + 1])
         self.assertEqual([], reports)
         self.assertNoAddress(self.printed.getvalue())
-        self.assertIn("Keycloak did not send the verification email to Keycloak user %s: it answered 500 (Failed to send verify email), "
-                      "and the mail service refused the address" % USER_ID, self.printed.getvalue())
+        self.assertIn("Keycloak did not send a verification email: it answered 500 (Failed to send verify email), "
+                      "and the mail service refused the address", self.printed.getvalue())
+        self.assertNoUserId(self.printed.getvalue())
 
     def test_a_user_asked_for_another_address_before_is_still_told_to_sign_in_again(self):
         # The action already on the user from an earlier refusal: their next sign-in asks for another address whatever this send's error was
@@ -245,8 +250,8 @@ class TestResendVerifyEmail(VerifyEmailCase):
         self.keycloak(refuse=True, user_status=500)
         response = self.resend()
         self.assertEqual((502, 1026), (response.status_code, response.get_json()["error_code"]))
-        self.assertIn("could not read the required actions of Keycloak user %s: HTTPError (Keycloak answered 500)" % USER_ID,
-                      self.printed.getvalue())
+        self.assertIn("could not read the required actions of the Keycloak user: HTTPError (Keycloak answered 500)", self.printed.getvalue())
+        self.assertNoUserId(self.printed.getvalue())
         self.assertNoAddress(self.printed.getvalue())
 
     def test_an_empty_or_unknown_address_answers_200_and_sends_nothing(self):
@@ -348,8 +353,8 @@ class TestResendLimits(VerifyEmailCase):
         self.assertEqual(200, first.status_code)
         self.assertEqual(answered(first), answered(second))
         self.assertEqual([SEND_PATH], fake.sends())
-        self.assertIn("Verification email to Keycloak user %s not sent again within the resend limits, answered as its last send: sent"
-                      % USER_ID, self.printed.getvalue())
+        self.assertIn("Verification email not sent again within the resend limits, answered as its last send: sent", self.printed.getvalue())
+        self.assertNoUserId(self.printed.getvalue())
         self.assertNoAddress(self.printed.getvalue())
 
     def test_a_resend_after_the_cooldown_sends_again(self):
@@ -515,9 +520,10 @@ class TestNewAccountVerificationEmail(unittest.TestCase):
         self.addCleanup(fake.close)
         return fake
 
-    def test_a_sent_mail_is_logged_by_the_keycloak_user_id(self):
+    def test_a_sent_mail_is_logged_without_the_keycloak_user_id(self):
+        # The Keycloak user's id is the subject id of the user's logins
         fake = self.fake()
-        self.assertEqual("Verification email sent to Keycloak user %s\n" % USER_ID, self.send(fake.url))
+        self.assertEqual("Verification email sent to the new account's Keycloak user\n", self.send(fake.url))
         self.assertEqual([SEND_PATH], fake.sends())
 
     def test_a_refused_address_is_only_logged(self):

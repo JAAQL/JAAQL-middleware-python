@@ -114,6 +114,13 @@ ERR__procedure_repeated = "The procedure '%s' is named more than once"
 ERR__arbitrary_queries_refused = "Not allowed to send queries to server!"
 ERR__federation_procedure_refused = "A federation procedure cannot be called directly"
 
+# The claims of an ID token that name the identity provider and the application, not the person: every other claim's value is the person's,
+# never printed or reported (slow_queries.note_personal)
+ID_TOKEN__protocol_claims = frozenset({"iss", "aud", "azp", "typ"})
+# The federation procedure's parameters that are the application's configuration: every other one is the person's (the email address, the
+# subject id and the claims the registry names). The account id is JAAQL's own name for the account, which the log may show
+FEDERATION__configuration_parameters = frozenset({"tenant", "application", "provider", "account_id"})
+
 # What create_account raises when what a request asks for exists already, as the database names it: the role the account attaches as
 # (CREATE ROLE, duplicate_object), and the account's unique keys (unique_violation): its role, its username, its identity provider's user
 SQLSTATE__duplicate_object = "42710"
@@ -1217,9 +1224,8 @@ WHERE
         )
 
         if id_payload.get("nonce") != oidc_state["nonce"]:
-            print("Nonce mismatch")
-            print(id_payload.get("nonce"))
-            print(oidc_state["nonce"])
+            # Whether the ID token has a nonce at all, never the values: they are claims of the login
+            print("Nonce mismatch: the ID token's nonce is " + ("missing" if id_payload.get("nonce") is None else "not the login's"))
             raise UserUnauthorized()
 
         if self.use_fapi_advanced:
@@ -1283,6 +1289,9 @@ WHERE
         for claim in parameters:
             claim_name = claim[KG__federation_procedure_parameter__name]
             db_params[claim_name] = id_payload.get(claim_name, "")
+        # The person's values: nothing printed or reported from here on shows them, the procedure's own errors included (a RAISE naming the
+        # email, a unique violation's DETAIL quoting it)
+        slow_queries.note_personal(*[value for key, value in db_params.items() if key not in FEDERATION__configuration_parameters])
 
         procedure_name = database_user_registry[KG__database_user_registry__federation_procedure]
         if re.fullmatch(REGEX__dmbs_procedure_name, procedure_name) is None:
@@ -1311,11 +1320,14 @@ WHERE
                None, self.cached_canned_query_service, as_objects=True, singleton=True,
                slow_query_label=slow_queries.Label("federation", procedure_name))
 
+        # That it ran, never what it was given: the parameters are the person's email address, subject id and claims
         print("Federated user")
-        print(submit_data)
 
     def _federate_and_issue_jwt(self, sub, provider, tenant, id_payload, ip_address, response,
                                 application=None, schema=None, database_user_registry=None):
+        # The person's subject id and claims: nothing printed or reported for the rest of the sign-in shows them, whatever fails on the way
+        # (the account's creation, the federation procedure, the verification email)
+        slow_queries.note_personal(sub, *[value for claim, value in id_payload.items() if claim not in ID_TOKEN__protocol_claims])
         account = None
         require_email_verification = os.environ.get("REQUIRE_EMAIL_VERIFICATION", "FALSE").upper() == "TRUE"
 
@@ -1337,7 +1349,7 @@ WHERE
                                                account[KG__account__id], provider, tenant,
                                                id_payload.get('email'), sub, id_payload)
             except Exception as e:
-                print(f"Federation procedure (existing-account re-link) skipped: {e}")
+                print(slow_queries.without_personal(f"Federation procedure (existing-account re-link) skipped: {e}"))
 
         except HttpSingletonStatusException:
             # User does not exist, federate it
@@ -2334,8 +2346,8 @@ WHERE
             return
         refused = KEYCLOAK__email_delivery_required_action in self._kc_required_actions(access_token, user_id)
         # The status and Keycloak's own errorMessage (Failed to send verify email, User email missing, User is disabled), never an
-        # address
-        print(f"Warning: Keycloak did not send the verification email to Keycloak user {user_id}: it answered {r.status_code}"
+        # address, nor the user's id, which is the subject id of the user's logins
+        print(f"Warning: Keycloak did not send a verification email: it answered {r.status_code}"
               f"{_keycloak_error_message(r)}" + (", and the mail service refused the address (the user is asked for another at their "
                                                 "next sign-in)" if refused else ""))
         raise VerificationEmailRefused() if refused else VerificationEmailNotSent()
@@ -2354,15 +2366,15 @@ WHERE
             actions = r.json().get("requiredActions")
             return actions if isinstance(actions, list) else []
         except Exception as e:
-            print(f"Warning: could not read the required actions of Keycloak user {user_id}: {_keycloak_failure_description(e)}")
+            print(f"Warning: could not read the required actions of the Keycloak user: {_keycloak_failure_description(e)}")
             return []
 
     def _send_new_account_verification_email(self, email: str):
         """
         Has Keycloak send a new account's verification mail when it first signs in. Never fatal: the sign-in goes on whatever
-        Keycloak answers, and the app's Resend button (/resend-verify-email) reports a failure to the user. The log names the
-        Keycloak user id at most, never the address: a requests error's text holds the URL it failed on, and the user lookup's
-        query string is the address
+        Keycloak answers, and the app's Resend button (/resend-verify-email) reports a failure to the user. The log never names
+        the address, nor the Keycloak user id, which is the subject id of the user's logins: a requests error's text holds the
+        URL it failed on, and the user lookup's query string is the address
         """
         try:
             kc_token = self._kc_get_token()
@@ -2371,7 +2383,7 @@ WHERE
                 # Counted towards the resend limits, so the Resend button pressed straight after it sends no second mail
                 verify_email_resends.record(kc_user_id)
                 self._send_counted_verify_email(kc_token, kc_user_id)
-                print(f"Verification email sent to Keycloak user {kc_user_id}")
+                print("Verification email sent to the new account's Keycloak user")
             else:
                 print("Warning: no Keycloak user has the new account's address as its username, no verification email sent")
         except Exception as e:
@@ -2415,7 +2427,7 @@ WHERE
         user_id = kc_user["id"]
         last = verify_email_resends.claim(user_id)
         if last is not None:
-            print(f"Verification email to Keycloak user {user_id} not sent again within the resend limits, answered as its last send: {last}")
+            print(f"Verification email not sent again within the resend limits, answered as its last send: {last}")
             if last == verify_email_resends.OUTCOME__refused:
                 raise VerificationEmailRefused()
             if last == verify_email_resends.OUTCOME__not_sent:
@@ -2826,7 +2838,7 @@ WHERE
                                                    new_account_id, provider, tenant,
                                                    username, user_id, {"email": username})
                 except Exception as e:
-                    print(f"Federation procedure (admin create user) skipped: {e}")
+                    print(slow_queries.without_personal(f"Federation procedure (admin create user) skipped: {e}"))
 
         return {
             "temporary_password": temp_pw,

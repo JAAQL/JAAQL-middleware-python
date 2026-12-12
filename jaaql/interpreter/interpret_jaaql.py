@@ -782,7 +782,7 @@ ORDER BY d.column_name;
                                 [decrypt_raw_ex(encryption_key, val) if col in query_obj[KEY_decrypt] and val is not None else val for val, col in
                                  zip(row, res["columns"])] for row in res["rows"]]
         except Exception as ex:
-            traceback.print_exc()
+            slow_queries.print_exc()
             raised = ex
             try:
                 if isinstance(ex, OperationalError) and was_conn_none and not conn.autocommit and self.db_interface.is_connection_closed(conn):
@@ -826,7 +826,7 @@ ORDER BY d.column_name;
             except Exception:
                 # Working out the answer reads what the database raised. Failing to must not skip handing the connection back
                 # below, so the error is answered as raised
-                traceback.print_exc()
+                slow_queries.print_exc()
                 err = ex
             # Answered as a client error whatever caused it, so a server fault behind it is noted here, where its cause is still known
             server_errors.transform_failed(raised, err, client_sql, self.db_interface, exc_query_key, exc_query)
