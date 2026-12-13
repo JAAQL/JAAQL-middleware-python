@@ -44,6 +44,10 @@ class JAAQLController(BaseJAAQLController):
         def refresh_oauth_cookie(auth_token_for_refresh: str, ip_address: str, response: JAAQLResponse):
             self.model.refresh_auth_token(auth_token_for_refresh, ip_address, cookie=True, response=response)
 
+        @self.publish_route('/signed-in-account', DOCUMENTATION__signed_in_account)
+        def signed_in_account(account_id: str, is_the_anonymous_user: bool, response: JAAQLResponse):
+            return self.model.signed_in_account(account_id, is_the_anonymous_user, response)
+
         @self.publish_route("/internal/freeze", DOCUMENTATION__freeze)
         def refresh_oauth_token(connection: DBInterface):
             self.model.freeze(connection)

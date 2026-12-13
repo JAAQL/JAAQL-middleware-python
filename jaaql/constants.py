@@ -8,6 +8,7 @@ from jaaql.generated_constants import *
 KEY__username = "username"
 KEY__password = "password"
 KEY__email = "email"
+KEY__anonymous = "anonymous"
 KEY__remember_me = "remember_me"
 KEY__attach_as = "attach_as"
 KEY__ip_address = "ip_address"

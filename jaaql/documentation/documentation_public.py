@@ -375,3 +375,43 @@ DOCUMENTATION__rendered_document = SwaggerDocumentation(
         ]
     )
 )
+
+DOCUMENTATION__signed_in_account = SwaggerDocumentation(
+    tags="OAuth",
+    methods=SwaggerMethod(
+        name="Signed-in account",
+        description="Who the session's account is, for the page to show: the e-mail address and the username of the account the session "
+                    "signed in as, read from the account itself, never from the token's username (the identity server's subject id for "
+                    "a sign-in through it). An account made through /accounts has a username and no e-mail address, one made by a "
+                    "sign-in through the identity server an e-mail address and no username. A session of the anonymous account (the "
+                    "log-in of BATON's public frames) is nobody: anonymous true, both null. Answered with Cache-Control: no-store, so "
+                    "the address is not kept in the browser's cache, and nothing of it is printed or reported",
+        method=REST__GET,
+        response=SwaggerResponse(
+            description="The signed-in account",
+            response=[
+                SwaggerArgumentResponse(
+                    name=KEY__anonymous,
+                    description="Whether the session is the anonymous account's, which is nobody",
+                    arg_type=bool
+                ),
+                SwaggerArgumentResponse(
+                    name=KEY__email,
+                    description="The account's e-mail address",
+                    arg_type=str,
+                    required=False,
+                    condition="Null when the account has none, and for the anonymous account",
+                    example=["someone@example.com"]
+                ),
+                SwaggerArgumentResponse(
+                    name=KEY__username,
+                    description="The account's username",
+                    arg_type=str,
+                    required=False,
+                    condition="Null when the account has none (a sign-in through the identity server), and for the anonymous account",
+                    example=["planner"]
+                )
+            ]
+        )
+    )
+)

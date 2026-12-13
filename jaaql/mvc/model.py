@@ -2079,6 +2079,18 @@ WHERE
     def logout_cookie(self, response: JAAQLResponse):
         response.delete_cookie(COOKIE_JAAQL_AUTH, self.is_https)
 
+    def signed_in_account(self, account_id: str, is_the_anonymous_user: bool, response: JAAQLResponse):
+        # Who the page shows as signed in: the account's own e-mail address and username, not the token's username, which for a sign-in through
+        # the identity server is its subject id. Personal data: kept out of the browser's cache, and masked in anything printed or reported
+        response.raw_headers["Cache-Control"] = "no-store"
+        if is_the_anonymous_user:
+            return {KEY__anonymous: True, KEY__email: None, KEY__username: None}
+        account = account__select(self.jaaql_lookup_connection, self.get_db_crypt_key(), account_id)
+        email = account[KG__account__email] or None
+        username = account[KG__account__username] or None
+        slow_queries.note_personal(*[value for value in (email, username) if value])
+        return {KEY__anonymous: False, KEY__email: email, KEY__username: username}
+
     def get_auth_token(
         self,
         username: str, ip_address: str, password: str = None,
