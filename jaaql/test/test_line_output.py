@@ -120,6 +120,9 @@ class Model:
     def set_jaaql_lookup_connection(self):
         pass
 
+    def keep_jaaql_database_secured(self):
+        pass
+
     def reload_cache(self):
         flushes.append(1)
         print("Received cache flush instruction")

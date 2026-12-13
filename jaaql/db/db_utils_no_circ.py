@@ -89,9 +89,10 @@ def pop_timeline_settings(inputs: dict):
 
 
 def get_required_db(vault, config, jaaql_connection: DBInterface, inputs: dict, account_id: str, conn=None, interface: DBInterface = None, db_cache=None,
-                    clients: bool = False):
+                    clients: bool = False, database_guard=None):
     # clients: the inputs are the request's own, so an application, a schema or a role it names that is no name, or a schema the application
-    # lacks, is the client's malformed request (400), never JAAQL's server error (jaaql/utilities/server_errors.py)
+    # lacks, is the client's malformed request (400), never JAAQL's server error (jaaql/utilities/server_errors.py). database_guard, given the
+    # database the request resolves to, raises when the caller may not run anything there (jaaql/mvc/jaaql_database_rights.py)
     if not isinstance(inputs, dict):
         raise HttpStatusException("Expected object or string input")
 
@@ -141,6 +142,9 @@ def get_required_db(vault, config, jaaql_connection: DBInterface, inputs: dict, 
         if KEY__database not in inputs:
             inputs[KEY__database] = DB__jaaql
 
+        if database_guard is not None:
+            database_guard(inputs[KEY__database])
+
         sub_role = inputs.pop(KEY__role) if KEY__role in inputs else None
 
         required_db = create_interface_for_db(vault, config, account_id, inputs[KEY__database], sub_role, session_settings=session_settings)
@@ -156,7 +160,7 @@ def get_required_db(vault, config, jaaql_connection: DBInterface, inputs: dict, 
 def submit(vault, config, db_crypt_key, jaaql_connection: DBInterface, inputs: dict, account_id: str, verification_hook: Queue = None,
            cached_canned_query_service=None, as_objects: bool = False, singleton: bool = False, keep_alive_conn: bool = False,
            conn=None, interface: DBInterface = None, db_cache=None, prepare_statements: bool = False, slow_query_label: Label = None,
-           client_sql: bool = False):
+           client_sql: bool = False, database_guard=None):
     # slow_query_label names the request's queries in a slow-query report (jaaql/utilities/slow_queries.py); without one they are named
     # from their SQL. client_sql says they are the request's own SQL, whose errors are never JAAQL's server errors
     # (jaaql/utilities/server_errors.py). Both are given here rather than set around the call, so the application lookup below, JAAQL's
@@ -164,7 +168,8 @@ def submit(vault, config, db_crypt_key, jaaql_connection: DBInterface, inputs: d
     if not isinstance(inputs, dict):
         raise HttpStatusException("Expected object or string input")
 
-    required_db = get_required_db(vault, config, jaaql_connection, inputs, account_id, conn, interface, db_cache=db_cache, clients=client_sql)
+    required_db = get_required_db(vault, config, jaaql_connection, inputs, account_id, conn, interface, db_cache=db_cache, clients=client_sql,
+                                  database_guard=database_guard)
 
     prevent_unused = inputs.pop(KEY__prevent_unused_parameters) if KEY__prevent_unused_parameters in inputs else True
 

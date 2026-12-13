@@ -635,6 +635,10 @@ def bootup(vault_key, is_gunicorn: bool = False, install_on_bootup: bool = True)
     bypass_header = {HEADER__security_bypass: super_bypass_key}
     res = requests.post(base_url + ENDPOINT__execute_migrations, headers=bypass_header)
 
+    if res.status_code != 200:
+        # Never silent: without JAAQL's own migrations the autorun scripts, the application's migrations and this manager's app do not run
+        print("JAAQL's migrations failed (%d), so the migrations manager stops here, without the autorun scripts and the application's "
+              "migrations: %s" % (res.status_code, res.text[:2000]), file=sys.stderr, flush=True)
     if res.status_code == 200:
         _run_autorun_pattern(base_url, bypass_header)
         _run_app_migrations(base_url, bypass_header)

@@ -203,6 +203,11 @@ class StubModel:
         self.db_cache = {"default": {KG__application_schema__name: "default", KEY__database: "unused", KEY__is_default: True,
                                      KG__application__is_live: True}}
         self.prepared = []
+        # Whether database jaaql is secured, which closes the box to all but its own tools while it is not (test_jaaql_database_rights)
+        self.secured = True
+
+    def jaaql_database_is_secured(self):
+        return self.secured
 
     def get_bypass_user(self, username, ip_address):
         return self.account, None

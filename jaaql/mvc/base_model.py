@@ -193,6 +193,10 @@ class BaseJAAQLModel:
     def on_query_cache_loaded(self):
         pass
 
+    def jaaql_database_is_secured(self) -> bool:
+        # Whether the box serves everyone, or only its own tools (JAAQLModel, jaaql/mvc/jaaql_database_rights.py)
+        return True
+
     def reload_cache(self, notify: bool = True):
         # notify: tell on_query_cache_loaded, which brings the anonymous account's rights up to date with the public frames it names
         print("Received cache flush instruction")

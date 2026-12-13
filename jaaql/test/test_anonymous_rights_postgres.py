@@ -19,14 +19,20 @@ database jaaql and no role registered, unconfirmed, jaaql or dba exists (the JAA
 it creates and drops the databases jaaql and jaaql_test_public_frames and those roles
 """
 import os
+import threading
+import time
 import unittest
 from os.path import join
 from types import SimpleNamespace
+from unittest import mock
 
 import psycopg
 
 from jaaql.db.db_interface import DBInterface
 from jaaql.db.db_utils import create_interface
+from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
+from jaaql.mvc import model
+from jaaql.mvc.jaaql_database_rights import jaaql_database_guard
 from jaaql.mvc.model import JAAQLModel
 from jaaql.mvc.public_frames import PublicFrames, grant_public_frames
 from jaaql.utilities.utils import get_jaaql_root
@@ -150,7 +156,7 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
         db.execute("RESET ROLE")
 
     def secure(self):
-        JAAQLModel.secure_jaaql_database(SimpleNamespace(), self.super_interface)
+        return JAAQLModel.secure_jaaql_database(SimpleNamespace(), self.super_interface)
 
     def test_a_box_installed_with_this_version_never_gives_the_anonymous_account_registered(self):
         self.assertFalse(self.anonymous_in_registered_when_made)
@@ -204,6 +210,72 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
             twice = (self.rights(db, "registered"), self.rights(db, "jaaql"), self.member(db, self.anonymous, "registered"),
                      db.execute("SELECT relacl::text FROM pg_class WHERE relname = 'remote_procedure'").fetchone())
             self.assertEqual(once, twice)
+
+    def test_securing_that_leaves_the_database_open_raises_and_commits_nothing(self):
+        # What securing leaves is read back from the catalogs before it commits: here a script that takes nothing away
+        with self.connect() as db:
+            self.put_into_the_old_state(db)
+            with mock.patch.object(model, "FILE__secure_jaaql_rights", "02.install_super_user.exceptions.sql"):
+                with self.assertRaises(Exception) as caught:
+                    self.secure()
+            self.assertIn("still show the anonymous account in 1 of registered and unconfirmed", str(caught.exception))
+            self.assertTrue(self.member(db, self.anonymous, "registered"))
+            self.assertEqual((0, 0, 0), self.secure())
+            self.assertFalse(self.member(db, self.anonymous, "registered"))
+
+    def test_a_session_holding_a_table_fails_the_securing_instead_of_holding_up_the_boot(self):
+        # PostgreSQL 18 makes a GRANT or REVOKE wait for any open transaction that has read the table: with lock_timeout the attempt fails,
+        # is logged and tried again, where the boot used to wait in the gunicorn master with nothing in the log
+        with self.connect() as db:
+            self.put_into_the_old_state(db)
+        holder = psycopg.connect(self.jaaql_uri)
+        holder.execute("SELECT count(*) FROM remote_procedure")
+        holder.execute("GRANT SELECT ON remote_procedure TO registered")
+        outcome = {}
+
+        def secure():
+            started = time.monotonic()
+            try:
+                self.secure()
+                outcome["result"] = "secured"
+            except Exception as ex:
+                outcome["result"] = str(ex)
+            outcome["seconds"] = time.monotonic() - started
+
+        with mock.patch.object(model, "SECURE__lock_timeout", "1s"):
+            securing = threading.Thread(target=secure)
+            securing.start()
+            securing.join(20)
+        holder.rollback()
+        holder.close()
+        securing.join(30)
+        self.assertIn("lock timeout", outcome.get("result", ""))
+        self.assertLess(outcome["seconds"], 15)
+        self.assertEqual((0, 0, 0), self.secure())
+
+    def test_a_write_given_to_every_role_through_public_is_taken_away_too(self):
+        with self.connect() as db:
+            self.put_into_the_old_state(db)
+            db.execute("SET ROLE jaaql")
+            db.execute("GRANT INSERT ON remote_procedure TO PUBLIC")
+            db.execute("GRANT SELECT ON email_dispatcher TO PUBLIC")
+            db.execute("RESET ROLE")
+            self.assertEqual((0, 0, 0), self.secure())
+            for right in [("remote_procedure", "INSERT"), ("email_dispatcher", "SELECT")]:
+                self.assertFalse(db.execute("SELECT has_table_privilege(%s, %s, %s)", (self.person,) + right).fetchone()[0], right)
+
+    def test_database_jaaql_runs_queries_only_for_jaaql_a_superuser_and_dba(self):
+        interface = create_interface(CONFIG, self.address, self.port, "jaaql", "jaaql", JAAQL_PASSWORD)
+        try:
+            for account in [self.person, self.anonymous]:
+                with self.subTest(account=account):
+                    with self.assertRaises(RequestForbidden):
+                        jaaql_database_guard(interface, account)("jaaql")
+            for account in ["jaaql", "dba", self.user]:
+                with self.subTest(account=account):
+                    jaaql_database_guard(interface, account)("jaaql")
+        finally:
+            interface.close()
 
     def test_a_box_where_the_anonymous_account_already_left_registered_is_left_so(self):
         # Five boxes had registered revoked from the anonymous account by hand before this version

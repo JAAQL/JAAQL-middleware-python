@@ -9,10 +9,11 @@
 --     role, which owns every table and function here, and the deploy's own requests are checked by JAAQL itself before JAAQL writes them.
 --     A row of remote_procedure is a shell command JAAQL runs (its cron, its webhooks, /remote_procedure), email_dispatcher holds the mail
 --     server's credentials, account an account's identity-server subject and api key, user_registry and identity_provider_service where a
---     sign-in is sent, application the address every e-mail links to. So registered loses INSERT, UPDATE and DELETE on every table and view
---     here, SELECT on the ones that hold credentials, documents or addresses, and EXECUTE on every SECURITY DEFINER function it could
---     execute (the generated insert, update and delete of each of those tables, which /call-proc reaches in database jaaql), but for
---     configure_database_for_use_with_jaaql, which checks that its caller owns the database itself and which dba runs to set one up.
+--     sign-in is sent, application the address every e-mail links to. So registered, and PUBLIC, which every role holds, lose INSERT, UPDATE
+--     and DELETE on every table and view here, SELECT on the ones that hold credentials, documents or addresses, and EXECUTE on every
+--     SECURITY DEFINER function registered could execute (the generated insert, update and delete of each of those tables, which /call-proc
+--     reached in database jaaql), but for configure_database_for_use_with_jaaql, which checks that its caller owns the database itself and
+--     which dba runs to set one up. JAAQLModel.secure_jaaql_database reads this back from the catalogs before it commits.
 DO $jaaql_secure_rights$
 DECLARE
 	anonymous_role text;
@@ -34,8 +35,8 @@ BEGIN
 	FOR r IN SELECT c.oid::regclass AS relation FROM pg_class c
 		WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v')
 			AND EXISTS (SELECT 1 FROM aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
-				WHERE a.grantee = 'registered'::regrole AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE')) LOOP
-		EXECUTE 'REVOKE INSERT, UPDATE, DELETE ON ' || r.relation::text || ' FROM registered';
+				WHERE a.grantee IN (0, 'registered'::regrole) AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE')) LOOP
+		EXECUTE 'REVOKE INSERT, UPDATE, DELETE ON ' || r.relation::text || ' FROM PUBLIC, registered';
 	END LOOP;
 
 	FOR r IN SELECT c.oid::regclass AS relation FROM pg_class c
@@ -43,8 +44,8 @@ BEGIN
 			AND c.relname IN ('account', 'email_dispatcher', 'database_user_registry', 'user_registry', 'identity_provider_service',
 				'document_request', 'validated_ip_address', 'remote_procedure', 'security_event', 'application')
 			AND EXISTS (SELECT 1 FROM aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
-				WHERE a.grantee = 'registered'::regrole AND a.privilege_type = 'SELECT') LOOP
-		EXECUTE 'REVOKE SELECT ON ' || r.relation::text || ' FROM registered';
+				WHERE a.grantee IN (0, 'registered'::regrole) AND a.privilege_type = 'SELECT') LOOP
+		EXECUTE 'REVOKE SELECT ON ' || r.relation::text || ' FROM PUBLIC, registered';
 	END LOOP;
 
 	FOR r IN SELECT p.oid::regprocedure AS function FROM pg_proc p

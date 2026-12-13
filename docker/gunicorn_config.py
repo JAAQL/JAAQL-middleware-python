@@ -83,6 +83,8 @@ def post_worker_init(worker):
     import gevent
 
     worker.wsgi.model.set_jaaql_lookup_connection()
+    # Should the master have failed to secure database jaaql, the box serves only its own tools until a worker has (JAAQLModel.secure_on_bootup)
+    worker.wsgi.model.keep_jaaql_database_secured()
 
     # The cache flush (/flush-cache sends the master SIGUSR1, which sends it on to every worker) runs in a greenlet of its own that gevent's
     # hub starts between greenlets, never inside what the worker is running. A handler installed by signal.signal runs between any two

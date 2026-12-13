@@ -26,7 +26,8 @@ from jaaql.mvc import cross_site
 from flask import Response, Flask, request, jsonify, current_app, has_request_context
 from flask.json.provider import DefaultJSONProvider
 from jaaql.constants import *
-from jaaql.mvc.model import JAAQLModel
+from jaaql.mvc.model import JAAQLModel, HEADER__retry_after
+from jaaql.mvc.jaaql_database_rights import ERR__jaaql_database_unsecured, SECURE__retry_after
 from jaaql.mvc.response import *
 from typing import Union
 from jaaql.db.db_utils import create_interface_for_db
@@ -602,6 +603,13 @@ class BaseJAAQLController:
                     resp = Response("Still installing. Be patient", status=HTTPStatus.SERVICE_UNAVAILABLE)
                     self._cors(resp, use_cors)
                     return resp
+                if not self.model.jaaql_database_is_secured() and BaseJAAQLController.request_ip_address() not in IPS__local:
+                    # Database jaaql is not yet as every boot leaves it (jaaql/mvc/jaaql_database_rights.py): closed to all but the box's own
+                    # tools, which keep working, until a worker has put it right
+                    resp = Response(ERR__jaaql_database_unsecured, status=HTTPStatus.SERVICE_UNAVAILABLE,
+                                    headers={HEADER__retry_after: SECURE__retry_after}, mimetype=CONTENT__text)
+                    self._cors(resp, use_cors)
+                    return resp
                 start_time = datetime.now()
                 request_id = uuid.uuid4()
                 self.perform_profile(request_id, route=route, method=request.method)
@@ -991,3 +999,9 @@ class BaseJAAQLController:
     @staticmethod
     def is_options():
         return request.method == REST__OPTIONS
+
+    @staticmethod
+    def request_ip_address():
+        # Who sent the request, as the container's nginx says (X-Real-IP), or else the peer: 127.0.0.1 and the box's other own addresses are
+        # its own tools (IPS__local)
+        return request.headers.get(HEADER__real_ip, request.remote_addr or "").split(",")[0] or "127.0.0.1"
