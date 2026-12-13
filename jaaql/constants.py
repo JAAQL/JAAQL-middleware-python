@@ -334,5 +334,5 @@ ROLE__dba = "dba"
 
 PROTOCOL__postgres = "postgresql://"
 
-VERSION = "5.3.36"
+VERSION = "5.3.37"
 
