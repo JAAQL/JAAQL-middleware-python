@@ -41,12 +41,15 @@ QUERY__jaaql_database_state = """SELECT
             AND has_table_privilege('registered', c.oid, p.privilege)) AS registered_writes,
     (SELECT count(*) FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef
         AND p.proname <> 'configure_database_for_use_with_jaaql' AND to_regrole('registered') IS NOT NULL
-        AND has_function_privilege('registered', p.oid, 'EXECUTE')) AS registered_definers"""
+        AND has_function_privilege('registered', p.oid, 'EXECUTE')) AS registered_definers,
+    (SELECT count(*) FROM pg_database d WHERE d.datname = current_database() AND has_database_privilege('public', d.oid, 'TEMPORARY'))
+        AS public_temporary"""
 
-LINE__secured = ("Database jaaql is secured: the anonymous account is a member of neither registered nor unconfirmed, and registered may write "
-                 "none of JAAQL's tables and run none of its security definer functions but configure_database_for_use_with_jaaql (%s)")
+LINE__secured = ("Database jaaql is secured: the anonymous account is a member of neither registered nor unconfirmed, registered may write "
+                 "none of JAAQL's tables and run none of its security definer functions, and PUBLIC may create no temporary objects (%s)")
 ERR__still_open = ("securing ran, but PostgreSQL's catalogs still show the anonymous account in %d of registered and unconfirmed, %d writes of "
-                   "registered on JAAQL's tables and %d security definer functions registered may run")
+                   "registered on JAAQL's tables, %d security definer functions registered may run and %d database where PUBLIC may create "
+                   "temporary objects")
 LINE__unsecured = ("JAAQL IS CLOSED to everyone but the box's own tools: securing database jaaql failed (%s, attempt %d): %s. %s")
 
 # Whether a role may run queries and procedures in database jaaql: jaaql (a member of the database's owner), a superuser, or a member of dba,

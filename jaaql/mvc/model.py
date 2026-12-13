@@ -125,6 +125,7 @@ ERR__anonymous_secure_webhook = "call a secure webhook, which needs a signed-in 
 ERR__anonymous_prepare = "prepare queries or read the database's domains"
 FILE__secure_jaaql_rights = "secure_jaaql_rights.sql"
 FILE__install_super_user_exceptions = "02.install_super_user.exceptions.sql"
+FILE__configure_database = "configure_database_for_use_with_jaaql.sql"
 # Whether the caller, as which a request's connection to database jaaql runs, may configure an application: a member of the database's owner
 # (jaaql), a superuser, or a member of dba, the role every application's deploy runs as
 QUERY__may_configure = """SELECT pg_has_role(current_user, (SELECT datdba FROM pg_database WHERE datname = current_database()), 'MEMBER')
@@ -1936,7 +1937,7 @@ WHERE
             with _raw_cursor(conn) as cursor:
                 cursor.execute("SET LOCAL lock_timeout = '" + SECURE__lock_timeout + "'")
                 cursor.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK__secure_jaaql_database,))
-            for script in (FILE__install_super_user_exceptions, FILE__secure_jaaql_rights):
+            for script in (FILE__configure_database, FILE__install_super_user_exceptions, FILE__secure_jaaql_rights):
                 _, err = interface.execute_script_file(conn, join(get_jaaql_root(), DIR__scripts, script), commit=False)
                 if err is not None:
                     raise err
@@ -2207,6 +2208,7 @@ WHERE
             super_interface.execute_script_file(conn, join(get_jaaql_root(), DIR__scripts, "01.install_domains.generated.sql"))
             super_interface.execute_script_file(conn, join(get_jaaql_root(), DIR__scripts, "02.install_super_user.exceptions.sql"))
             super_interface.execute_script_file(conn, join(get_jaaql_root(), DIR__scripts, "03.install_super_user.handwritten.sql"))
+            super_interface.execute_script_file(conn, join(get_jaaql_root(), DIR__scripts, FILE__configure_database))
             super_interface.execute_query(conn, audit_trail_install_function())
             if jaaql_db_password is not None:
                 super_interface.execute_query(conn, QUERY__setup_jaaql_role_with_password, {KEY__password: jaaql_db_password})

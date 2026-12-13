@@ -48,6 +48,13 @@ BEGIN
 		EXECUTE 'REVOKE SELECT ON ' || r.relation::text || ' FROM PUBLIC, registered';
 	END LOOP;
 
+	-- No role but its owner (jaaql) and the superusers creates temporary objects here: pg_temp is searched first, and nothing of JAAQL's
+	-- needs them in this database (application databases leave them to dba, configure_database_for_use_with_jaaql)
+	IF EXISTS (SELECT 1 FROM pg_database d CROSS JOIN LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+		WHERE d.datname = current_database() AND a.grantee = 0 AND a.privilege_type = 'TEMPORARY') THEN
+		EXECUTE 'REVOKE TEMPORARY ON DATABASE ' || quote_ident(current_database()) || ' FROM PUBLIC';
+	END IF;
+
 	FOR r IN SELECT p.oid::regprocedure AS function FROM pg_proc p
 		WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef AND p.proname <> 'configure_database_for_use_with_jaaql'
 			AND EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a

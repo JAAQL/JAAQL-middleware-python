@@ -35,7 +35,7 @@ from jaaql.db.db_utils import create_interface
 from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
 from jaaql.mvc import model
 from jaaql.mvc.jaaql_database_rights import jaaql_database_guard
-from jaaql.mvc.model import JAAQLModel
+from jaaql.mvc.model import JAAQLModel, audit_trail_install_function
 from jaaql.mvc.public_frames import PublicFrames, grant_public_frames
 from jaaql.utilities.utils import get_jaaql_root
 
@@ -47,10 +47,12 @@ APP_DATABASE = "jaaql_test_public_frames"
 ANONYMOUS_ROLE = "jaaql_test_anonymous_role"
 HELPER_ROLE = "jaaql_test_helper_role"
 JAAQL_PASSWORD = "jaaql-test-password"
+OWNED_DATABASE = "jaaql_test_owned_by_dba"
+OTHERS_DATABASE = "jaaql_test_owned_by_postgres"
 SITE_DATABASE = "jaaql_test_site"
 OTHER_SITE_DATABASE = "jaaql_test_other_site"
 MISSING_DATABASE = "jaaql_test_aa_gone"
-CONFIGURED_DATABASES = [SITE_DATABASE, OTHER_SITE_DATABASE]
+CONFIGURED_DATABASES = [OWNED_DATABASE, OTHERS_DATABASE, SITE_DATABASE, OTHER_SITE_DATABASE]
 
 
 # Database jaaql as the image's docker/jaaql.sql makes it at a box's first boot, before JAAQL installs into it
@@ -92,8 +94,10 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
         cls.made = True
         super_interface = create_interface(CONFIG, cls.address, cls.port, "jaaql", cls.user, cls.password)
         conn = super_interface.get_conn()
-        for script in ["01.install_domains.generated.sql", "02.install_super_user.exceptions.sql", "03.install_super_user.handwritten.sql"]:
+        for script in ["01.install_domains.generated.sql", "02.install_super_user.exceptions.sql", "03.install_super_user.handwritten.sql",
+                       "configure_database_for_use_with_jaaql.sql"]:
             super_interface.execute_script_file(conn, join(SCRIPTS, script))
+        super_interface.execute_query(conn, audit_trail_install_function())
         super_interface.execute_query(conn, "SELECT setup_jaaql_role_with_password(%(password)s)", {"password": JAAQL_PASSWORD})
         super_interface.commit(conn)
         super_interface.put_conn(conn)
@@ -200,13 +204,14 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
             for relation in ["account", "email_dispatcher", "database_user_registry", "user_registry", "identity_provider_service",
                              "document_request", "validated_ip_address", "remote_procedure", "security_event", "application"]:
                 self.assertNotIn((relation, "SELECT"), tables)
-            self.assertEqual(["configure_database_for_use_with_jaaql(object_name)"], functions)
+            self.assertEqual([], functions)
             self.assertEqual(jaaql_before, self.rights(db, "jaaql"))
             # dba's own rights came through registered only, as a person's: what JAAQL writes for the deploy it writes as jaaql
-            self.assertEqual(self.rights(db, "registered"), self.rights(db, "dba"))
+            self.assertEqual(self.rights(db, "registered")[0], self.rights(db, "dba")[0])
+            self.assertEqual(["configure_database_for_use_with_jaaql(object_name)"], self.rights(db, "dba")[1])
             self.assertNotEqual(dba_before, self.rights(db, "dba"))
             # The anonymous account's own role has nothing left in database jaaql but what PUBLIC has
-            self.assertEqual(["configure_database_for_use_with_jaaql(object_name)"], self.rights(db, self.anonymous)[1])
+            self.assertEqual([], self.rights(db, self.anonymous)[1])
             self.assertEqual([], [right for right in self.rights(db, self.anonymous)[0] if right[1] != "SELECT"])
 
     def test_running_it_again_changes_nothing(self):
@@ -229,7 +234,7 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
                     self.secure()
             self.assertIn("still show the anonymous account in 1 of registered and unconfirmed", str(caught.exception))
             self.assertTrue(self.member(db, self.anonymous, "registered"))
-            self.assertEqual((0, 0, 0), self.secure())
+            self.assertEqual((0, 0, 0, 0), self.secure())
             self.assertFalse(self.member(db, self.anonymous, "registered"))
 
     def test_a_session_holding_a_table_fails_the_securing_instead_of_holding_up_the_boot(self):
@@ -260,7 +265,7 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
         securing.join(30)
         self.assertIn("lock timeout", outcome.get("result", ""))
         self.assertLess(outcome["seconds"], 15)
-        self.assertEqual((0, 0, 0), self.secure())
+        self.assertEqual((0, 0, 0, 0), self.secure())
 
     def test_a_write_given_to_every_role_through_public_is_taken_away_too(self):
         with self.connect() as db:
@@ -269,9 +274,68 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
             db.execute("GRANT INSERT ON remote_procedure TO PUBLIC")
             db.execute("GRANT SELECT ON email_dispatcher TO PUBLIC")
             db.execute("RESET ROLE")
-            self.assertEqual((0, 0, 0), self.secure())
+            self.assertEqual((0, 0, 0, 0), self.secure())
             for right in [("remote_procedure", "INSERT"), ("email_dispatcher", "SELECT")]:
                 self.assertFalse(db.execute("SELECT has_table_privilege(%s, %s, %s)", (self.person,) + right).fetchone()[0], right)
+
+    def configure(self, caller, database):
+        # configure_database_for_use_with_jaaql as JAAQL runs a request, the session authorized as the caller's role
+        with psycopg.connect(self.admin_uri, autocommit=True) as admin:
+            admin.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)")
+            admin.execute("CREATE DATABASE " + database + " OWNER " + ("dba" if database == OWNED_DATABASE else "postgres"))
+        with self.connect() as db:
+            db.execute('SET SESSION AUTHORIZATION "%s"' % caller.replace('"', '""'))
+            try:
+                db.execute("SELECT configure_database_for_use_with_jaaql(%s)", (database,))
+                return "configured"
+            except psycopg.Error as ex:
+                return str(ex).splitlines()[0]
+
+    def configured(self, database):
+        with psycopg.connect(self.admin_uri.rsplit("/", 1)[0] + "/" + database, autocommit=True) as db:
+            return db.execute("SELECT to_regnamespace('jaaql_extension') IS NOT NULL, to_regnamespace('federation') IS NOT NULL, "
+                              "has_database_privilege('public', current_database(), 'TEMPORARY'), "
+                              "has_database_privilege('dba', current_database(), 'TEMPORARY')").fetchone()
+
+    def test_configure_database_sets_up_a_database_the_deploys_dba_owns(self):
+        # Its real job: create_application_database.jqli runs it as @dba for the database dba has just made
+        self.assertEqual((0, 0, 0, 0), self.secure())
+        self.assertEqual("configured", self.configure("dba", OWNED_DATABASE))
+        self.assertEqual((True, True, False, True), self.configured(OWNED_DATABASE))
+        # Again, as a deploy that runs it twice does
+        with self.connect() as db:
+            db.execute("SET SESSION AUTHORIZATION dba")
+            db.execute("SELECT configure_database_for_use_with_jaaql(%s)", (OWNED_DATABASE,))
+
+    def test_configure_database_refuses_a_database_its_caller_does_not_own_with_its_own_error(self):
+        # It raised "column sqlerrm does not exist"
+        self.assertEqual("You do not own the database %s, so you cannot set it up for JAAQL" % OTHERS_DATABASE,
+                         self.configure("dba", OTHERS_DATABASE))
+        self.assertEqual((False, False, True, True), self.configured(OTHERS_DATABASE)[:2] + (True, True))
+
+    def test_configure_database_is_executed_only_by_dba_and_runs_on_its_own_search_path(self):
+        self.assertEqual((0, 0, 0, 0), self.secure())
+        for caller in [self.person, self.anonymous]:
+            with self.subTest(caller=caller):
+                self.assertEqual("permission denied for function configure_database_for_use_with_jaaql", self.configure(caller, OTHERS_DATABASE))
+        with self.connect() as db:
+            rows = db.execute("SELECT p.proname, p.prosecdef, p.proconfig, coalesce(p.proacl::text, '') FROM pg_proc p WHERE p.proname IN "
+                              "('configure_database_for_use_with_jaaql', 'does_user_own_this_database') ORDER BY 1").fetchall()
+            source = db.execute("SELECT prosrc FROM pg_proc WHERE proname = 'configure_database_for_use_with_jaaql'").fetchone()[0]
+            temporary = db.execute("SELECT has_database_privilege('public', 'jaaql', 'TEMPORARY'), has_database_privilege('jaaql', 'jaaql', "
+                                   "'TEMPORARY')").fetchone()
+        self.assertEqual(["search_path=pg_catalog, public, pg_temp"], rows[0][2])
+        self.assertTrue(rows[0][1])
+        with self.connect() as db:
+            self.assertEqual(["dba", "postgres"], sorted(db.execute("SELECT array_agg(CASE a.grantee WHEN 0 THEN 'PUBLIC' ELSE "
+                                                                    "a.grantee::regrole::text END) FROM pg_proc p CROSS JOIN LATERAL "
+                                                                    "aclexplode(p.proacl) a WHERE p.proname = "
+                                                                    "'configure_database_for_use_with_jaaql'").fetchone()[0]))
+        self.assertEqual(["search_path=pg_catalog, public, pg_temp"], rows[1][2])
+        for call in ["dblink_exec(", "quote_ident(", "audit_trail_install_script(", "does_user_own_this_database("]:
+            self.assertEqual(source.count(call), source.count("public." + call) + source.count("pg_catalog." + call), call)
+        # PUBLIC may no longer create temporary objects in database jaaql; its owner, jaaql, still may
+        self.assertEqual((False, True), temporary)
 
     def site(self, caches):
         # JAAQLModel.apply_public_frames with this queries.json loaded, against the real database jaaql and the sites' databases

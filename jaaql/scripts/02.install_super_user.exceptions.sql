@@ -46,6 +46,12 @@ BEGIN
         EXECUTE 'GRANT registered TO ' || quote_ident(account_id);
     END IF;
 
+    -- The dba account, the deploy's, sets up the application's databases with configure_database_for_use_with_jaaql, which only it may
+    -- execute (configure_database_for_use_with_jaaql.sql, which every boot runs, gives it to a dba that exists already)
+    IF account_id = 'dba' AND to_regprocedure('configure_database_for_use_with_jaaql(object_name)') IS NOT NULL THEN
+        EXECUTE 'GRANT EXECUTE ON FUNCTION configure_database_for_use_with_jaaql(object_name) TO dba';
+    END IF;
+
     return account_id;
 END
 $$ language plpgsql SECURITY DEFINER;
