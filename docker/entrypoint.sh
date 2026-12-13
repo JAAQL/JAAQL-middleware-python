@@ -640,20 +640,10 @@ grep -q '^[[:space:]]*max_headers' /etc/nginx/nginx.conf || sed -i 's/http {/htt
 # `#gzip on;` commented out, so BATON's scripts (about 2 MB) went out uncompressed. text/html is always compressed once gzip is on;
 # woff2, images and archives are compressed already and are left out. Vary: Accept-Encoding keeps caches from mixing the two forms
 grep -q '^[[:space:]]*gzip[[:space:]]' /etc/nginx/nginx.conf || sed -i 's/http {/http {\n        gzip on;\n        gzip_vary on;\n        gzip_proxied any;\n        gzip_comp_level 5;\n        gzip_min_length 1024;\n        gzip_types text\/css text\/plain text\/xml text\/javascript application\/javascript application\/json application\/xml application\/manifest+json image\/svg+xml;/' /etc/nginx/nginx.conf
-# A sign-out sends the person's ID token (name, e-mail, session id) to Keycloak as id_token_hint, in the query string of its end-session
-# request, GET /realms/<realm>/protocol/openid-connect/logout?...&id_token_hint=eyJ..., which the application's /realms/ proxy (BATON's
-# nginx.config) passes on to the identity server. The access log writes that request's line without its query string, the path kept,
-# and every other request's line as before: log_format main logs $jaaql_access_log_request in place of $request, which this map
-# makes the same for any other request. The map is a file of its own, written on every boot, as set_web_config and Certbot rewrite
-# jaaql.conf; nginx.conf's line is changed once (the `"$request"` it matches is gone afterwards)
-cat > /etc/nginx/conf.d/jaaql-access-log.conf <<'EOF'
-map $request $jaaql_access_log_request {
-    default $request;
-    "~^(?<jaaql_logout_request>\S+ [^?\s]*/protocol/openid-connect/logout)\?.*?(?<jaaql_logout_protocol>(?: HTTP/[0-9.]+)?)$" "$jaaql_logout_request$jaaql_logout_protocol";
-}
-EOF
-sed -i 's/"\$request"/"$jaaql_access_log_request"/' /etc/nginx/nginx.conf
-grep -q '"\$jaaql_access_log_request"' /etc/nginx/nginx.conf || echo "nginx.conf has no log_format logging \"\$request\": the access log is left as it is and may record the ID token of a sign-out"
+# The access log writes the requests whose address carries a key, a token or an e-mail address (Keycloak's e-mail action links and the
+# rest of its sign-in pages, its end-session request with the person's ID token, /api/oidc/logout, Keycloak's admin API) without their
+# query string, in the request line and in the Referer field, the path kept, and every other line as before (docker/nginx_access_log.sh)
+sh $INSTALL_PATH/docker/nginx_access_log.sh /etc/nginx/nginx.conf /etc/nginx/conf.d/jaaql-access-log.conf
 sed 's/\\n/\
 /g' -i /etc/nginx/nginx.conf
 service nginx restart || { echo "Failed to restart nginx. Reason: $(nginx -t 2>&1)"; exit 1; }

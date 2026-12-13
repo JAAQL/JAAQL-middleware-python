@@ -296,6 +296,7 @@ RUN rm -rf $INSTALL_PATH/jaaql/config/config.ini && \
     mv $INSTALL_PATH/docker/pg_dev_settings.sh pg_dev_settings.sh && \
     dos2unix pg_dev_settings.sh && \
     dos2unix $INSTALL_PATH/base_reboot.sh && \
+    dos2unix $INSTALL_PATH/docker/nginx_access_log.sh && \
     cd $INSTALL_PATH && \
     $PIP_PATH install -U setuptools wheel && \
     $PY_PATH setup.py sdist bdist_wheel && \

@@ -1,5 +1,8 @@
+import re
 import threading
 import signal
+
+from gunicorn.glogging import Logger
 
 worker_class = "gevent"
 worker_connections = 100
@@ -8,6 +11,40 @@ proc_name = "jaaql-middleware-python"
 preload_app = True
 
 has_checked_for_install = False
+
+# The addresses whose query string carries a key, a token or a person's e-mail address, the list nginx's access log leaves out as well
+# (docker/nginx_access_log.sh): Keycloak's sign-in pages and e-mail action links, its end-session request, JAAQL's /oidc/logout (whose
+# id_token_hint a caller may supply) and Keycloak's admin API
+_PRIVATE_PATH = r"[^?#\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/admin/realms/)[^?#\s]*"
+_PRIVATE_REQUEST = re.compile(r"^(\S+ " + _PRIVATE_PATH + r")\?.*?((?: HTTP/[0-9.]+)?)$")
+_PRIVATE_URL = re.compile(r"^(" + _PRIVATE_PATH + r")[?#]")
+
+
+class AccessLogger(Logger):
+    """
+    gunicorn's logger, whose access log (gunicorn_access.log) writes the request line of a request for one of the addresses above without
+    its query string, and a Referer naming one of them without its query string; every other line, and every other field, as gunicorn
+    writes it
+    """
+
+    def atoms(self, resp, req, environ, request_time):
+        atoms = super().atoms(resp, req, environ, request_time)
+        request = _PRIVATE_REQUEST.match(atoms["r"])
+        if request:
+            atoms["r"] = request.group(1) + request.group(2)
+            atoms["q"] = ""
+            if "{raw_uri}e" in atoms:
+                atoms["{raw_uri}e"] = request.group(1).split(" ", 1)[1]
+            if "{query_string}e" in atoms:
+                atoms["{query_string}e"] = ""
+        for key in ("f", "{referer}i", "{http_referer}e"):
+            referer = _PRIVATE_URL.match(atoms[key]) if isinstance(atoms.get(key), str) else None
+            if referer:
+                atoms[key] = referer.group(1)
+        return atoms
+
+
+logger_class = AccessLogger
 
 
 def on_starting(server):
