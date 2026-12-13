@@ -4,9 +4,9 @@ them.
 
 Every boot secures database jaaql (JAAQLModel.secure_on_bootup): the anonymous account in no role of a person's, registered unable to write
 JAAQL's tables or to run their security definer functions. Until that has succeeded, and been read back from PostgreSQL's catalogs, the box is
-closed to everyone but its own tools (the requests from the box itself: the deploy, the monitor, the migrations manager, cron), each worker
-keeps trying, and every attempt is logged. The state is one byte every gunicorn worker shares with the master that forked it (SharedFlag), so
-what one worker puts right opens all of them.
+closed to everyone but its own tools (the requests from the box itself, as nginx decides from the connection, jaaql/mvc/box_peer.py: the
+deploy, the monitor, the migrations manager, cron), each worker keeps trying, and every attempt is logged. The state is one byte every
+gunicorn worker shares with the master that forked it (SharedFlag), so what one worker puts right opens all of them.
 
 And whatever that state, /submit, /call-proc and /execute run nothing in database jaaql for a person or the anonymous account: only jaaql, a
 superuser or dba (the deploy) may (jaaql_database_guard). Nothing of BATON's runtime sends a request there; the deploy's scripts that do run

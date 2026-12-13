@@ -22,7 +22,7 @@ from queue import Queue
 from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JAAQL_AUTH, COOKIE_LOGIN_MARKER, COOKIE_ATTR_PATH
 from jaaql.utilities.utils import time_delta_ms, Profiler
 from jaaql.utilities import sentinel, slow_queries, server_errors
-from jaaql.mvc import cross_site
+from jaaql.mvc import box_peer, cross_site
 from flask import Response, Flask, request, jsonify, current_app, has_request_context
 from flask.json.provider import DefaultJSONProvider
 from jaaql.constants import *
@@ -603,7 +603,8 @@ class BaseJAAQLController:
                     resp = Response("Still installing. Be patient", status=HTTPStatus.SERVICE_UNAVAILABLE)
                     self._cors(resp, use_cors)
                     return resp
-                if not self.model.jaaql_database_is_secured() and BaseJAAQLController.request_ip_address() not in IPS__local:
+                if not self.model.jaaql_database_is_secured() and \
+                        not box_peer.is_the_box(box_peer.caller(request.headers, request.remote_addr)):
                     # Database jaaql is not yet as every boot leaves it (jaaql/mvc/jaaql_database_rights.py): closed to all but the box's own
                     # tools, which keep working, until a worker has put it right
                     resp = Response(ERR__jaaql_database_unsecured, status=HTTPStatus.SERVICE_UNAVAILABLE,
@@ -630,10 +631,8 @@ class BaseJAAQLController:
                     if the_method.parallel_verification:
                         verification_hook = Queue()
 
-                    ip_addr = request.headers.get(HEADER__real_ip, request.remote_addr).split(",")[0]
-
-                    if ip_addr is None or ip_addr == "":
-                        ip_addr = "127.0.0.1"
+                    # The caller's address, and whether it is the box itself as nginx decided from the connection (jaaql/mvc/box_peer.py)
+                    ip_addr = box_peer.caller(request.headers, request.remote_addr)
 
                     security_key = request.headers.get(HEADER__security)
                     auth_cookie = request.cookies.get(COOKIE_JAAQL_AUTH)
@@ -655,7 +654,7 @@ class BaseJAAQLController:
                         bypass_jaaql = request.headers.get(HEADER__security_bypass_jaaql)
                         bypass_user = request.headers.get(HEADER__security_specify_user)
                         if bypass_super or bypass_jaaql or bypass_user:
-                            if ip_addr not in IPS__local:
+                            if not box_peer.is_the_box(ip_addr):
                                 raise HttpStatusException("Bypass used in none local context: " + ip_addr, HTTPStatus.UNAUTHORIZED)
                             miss_super_bypass = (bypass_super or bypass_user) and bypass_super != self.model.local_super_access_key
                             miss_jaaql_bypass = bypass_jaaql and bypass_jaaql != self.model.local_jaaql_access_key
@@ -999,9 +998,3 @@ class BaseJAAQLController:
     @staticmethod
     def is_options():
         return request.method == REST__OPTIONS
-
-    @staticmethod
-    def request_ip_address():
-        # Who sent the request, as the container's nginx says (X-Real-IP), or else the peer: 127.0.0.1 and the box's other own addresses are
-        # its own tools (IPS__local)
-        return request.headers.get(HEADER__real_ip, request.remote_addr or "").split(",")[0] or "127.0.0.1"

@@ -173,10 +173,22 @@ class TestClosedToAllButTheBoxsOwnTools(SlowQueryCase):
         self.assertEqual("60", res.headers.get("Retry-After"))
 
     def test_while_unsecured_the_boxs_own_tools_are_served(self):
+        # Who is the box is nginx's verdict on the connection (X-JAAQL-Peer, jaaql/mvc/box_peer.py): the loopback, the box's own addresses,
+        # a developer's bridge gateway; and a request straight to gunicorn without nginx (here the test client, from 127.0.0.1)
         self.controller.model.secured = False
-        for headers in [{}, {"X-Real-IP": "127.0.0.1"}, {"X-Real-IP": "172.17.0.1"}]:
+        for headers in [{}, {"X-JAAQL-Peer": "box", "X-Real-IP": "127.0.0.1"}, {"X-JAAQL-Peer": "box", "X-Real-IP": "172.17.0.1"},
+                        {"X-JAAQL-Peer": "box", "X-Real-IP": "203.0.113.20"}]:
             with self.subTest(headers=headers):
                 self.assertEqual(HTTPStatus.OK, self.client.get(ENDPOINT__is_alive, headers=headers).status_code)
+
+    def test_while_unsecured_an_address_that_only_says_it_is_the_box_is_answered_503(self):
+        # X-Real-IP is nginx's $remote_addr, which an application's real_ip setting moves to what a caller sends, and 172.17.0.1 is the box
+        # only on a developer's box: neither makes a request the box's own without nginx's verdict
+        self.controller.model.secured = False
+        for headers in [{"X-Real-IP": "127.0.0.1"}, {"X-Real-IP": "172.17.0.1"}, {"X-JAAQL-Peer": "outside", "X-Real-IP": "127.0.0.1"},
+                        {"X-JAAQL-Peer": "outside", "X-Real-IP": "172.17.0.1"}, {"X-JAAQL-Peer": "outside", "X-Real-IP": "::1"}]:
+            with self.subTest(headers=headers):
+                self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, self.client.get(ENDPOINT__is_alive, headers=headers).status_code)
 
     def test_once_secured_everyone_is_served(self):
         self.controller.model.secured = True

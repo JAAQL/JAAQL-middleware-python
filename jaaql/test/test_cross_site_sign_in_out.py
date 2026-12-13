@@ -45,7 +45,7 @@ ANOTHER_SITE = "https://another-site.example"
 CLIENT_ID = "lesbij-web-app"
 END_SESSION = PUBLIC_URL + "/realms/r/protocol/openid-connect/logout"
 LOGOUT_QUERY = "application=LesBij&tenant=default&provider=Relay+Systems&redirect_uri=index.html"
-# The body nginx gives every POST /api/oauth/cookie from outside the box (docker/entrypoint.sh), and a person's own password log-in
+# The body nginx gives every POST /api/oauth/cookie from outside the box (docker/nginx_site.sh), and a person's own password log-in
 ANONYMOUS_LOGIN = {"username": USERNAME__anonymous, "password": PASSWORD__anonymous, "remember_me": True}
 PASSWORD = "Invented-Pa55word-for-tests"
 PERSON_LOGIN = {"username": "planner.shared", "password": PASSWORD}
@@ -346,9 +346,9 @@ class TestNginxPassesTheBrowsersHeaders(unittest.TestCase):
     def test_the_anonymous_log_in_location_passes_origin_and_sec_fetch_site_through(self):
         # From outside the box nginx sends every POST /api/oauth/cookie to an internal location with a body of its own: the guard of
         # /oauth/cookie reads the browser's Sec-Fetch-Site and Origin there, so that location must not drop or replace them (nor Host)
-        path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "docker", "entrypoint.sh")
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "docker", "nginx_site.sh")
         if not os.path.exists(path):
-            self.skipTest("docker/entrypoint.sh is not beside the package")
+            self.skipTest("docker/nginx_site.sh is not beside the package")
         with open(path, encoding="utf-8") as f:
             script = f.read()
         rule = re.search(r"write_password_login_rule\(\) \{(.*?)\n\}", script, re.S)

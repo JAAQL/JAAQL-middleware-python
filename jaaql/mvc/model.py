@@ -44,6 +44,8 @@ from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JA
     COOKIE_LOGIN_MARKER, get_sloppy_cookie_attrs, COOKIE_ATTR_MAX_AGE, COOKIE_ATTR_PATH, COOKIE_OIDC_ID_TOKEN, COOKIE_ATTR_SAME_SITE, \
     COOKIE_VAL_STRICT, COOKIE_OIDC_LOGOUT
 from jaaql.mvc.response import *
+from jaaql.mvc import box_peer
+from jaaql.mvc.box_peer import is_the_box
 import threading
 from datetime import datetime, timedelta
 from jaaql.mvc.handmade_queries import *
@@ -379,11 +381,46 @@ def _place_ipv6_tls_listens(lines: list) -> list:
     return placed_lines
 
 
+# Each location of the application's nginx config that proxies to JAAQL passes on nginx's verdict on the caller, box or outside
+# (docker/nginx_site.sh, jaaql/mvc/box_peer.py): the line goes after its proxy_pass, and a line of the application's own that sets the
+# header is dropped, so that the verdict is always nginx's and the application's config needs to know nothing of it
+WEB_CONFIG__jaaql_proxy_pass = re.compile(r"proxy_pass\s+[^;]*jaaql\.sock[^;]*;")
+WEB_CONFIG__peer_header = re.compile(r"[ \t]*(?<![^\s;{])proxy_set_header\s+" + re.escape(box_peer.HEADER__peer) + r"\s[^;]*;", re.IGNORECASE)
+WEB_CONFIG__peer_line = "proxy_set_header " + box_peer.HEADER__peer + " $jaaql_peer;"
+
+
+ERR__web_config_peer_not_passed = ("set_web_config refused the application's nginx config, as it names jaaql.sock outside a proxy_pass statement "
+                                   "on one line, where nginx's verdict on who is the box itself (X-JAAQL-Peer) cannot be added: %s. "
+                                   "/etc/nginx/conf.d/jaaql.conf was left as it was")
+
+
+def _pass_the_peer(new_data: str) -> str:
+    # A location that reaches JAAQL's socket without the verdict would send a request with no X-JAAQL-Peer, which JAAQL takes for one from
+    # inside the box when it carries no X-Real-IP either: such a config is refused rather than merged
+    passed = []
+    for line in new_data.split("\n"):
+        stripped = WEB_CONFIG__peer_header.sub("", line)
+        if stripped != line and stripped.strip() == "":
+            continue
+        proxy_pass = WEB_CONFIG__jaaql_proxy_pass.search(stripped)
+        if proxy_pass is None and "jaaql.sock" in stripped.split("#")[0]:
+            raise HttpStatusException(ERR__web_config_peer_not_passed % stripped.strip(), HTTPStatus.INTERNAL_SERVER_ERROR)
+        if proxy_pass is None:
+            passed.append(stripped)
+        elif stripped.strip() == proxy_pass.group(0):
+            passed.extend([stripped, stripped[:len(stripped) - len(stripped.lstrip())] + WEB_CONFIG__peer_line])
+        else:
+            passed.append(stripped[:proxy_pass.end()] + " " + WEB_CONFIG__peer_line + stripped[proxy_pass.end():])
+    return "\n".join(passed)
+
+
 def _merge_web_config(lines: list, new_data: str) -> list | None:
     # The lines of /etc/nginx/conf.d/jaaql.conf with the application's nginx config in place of each section from `charset` to the end
-    # of its server block (or `listen 443 ssl`), HTTP/3 in front of `listen 443 ssl` unless JAAQL_HTTP3 is FALSE, one IPv6 TLS listen
-    # after it, and no limit_req in the localhost server; None when that would lose a TLS listen Certbot put in
+    # of its server block (or `listen 443 ssl`), each of its proxy_passes to JAAQL passing nginx's verdict on the caller, HTTP/3 in front
+    # of `listen 443 ssl` unless JAAQL_HTTP3 is FALSE and one IPv6 TLS listen after it; None when that would lose a TLS listen Certbot put
+    # in. The localhost server keeps the application's limit_req as the site's server does: the box itself is never counted against them
     http3 = os.environ.get("JAAQL_HTTP3", "TRUE").upper() != "FALSE"
+    new_data = _pass_the_peer(new_data)
 
     # Strip our existing HTTP/3 directives so they can be cleanly re-added in the second pass, keeping whatever else their line holds
     stripped_lines = []
@@ -413,19 +450,10 @@ def _merge_web_config(lines: list, new_data: str) -> list | None:
             updated_lines.append(line)
 
     second_iteration_updated_lines = []
-    in_localhost = False
     for line in updated_lines:
-        if line.strip().startswith("server_name localhost;"):
-            in_localhost = True
-
-        if line.startswith("}"):
-            in_localhost = False
-
         if http3 and line.strip().startswith("listen 443 ssl"):
             second_iteration_updated_lines.extend(WEB_CONFIG__http3_lines)
-
-        if not in_localhost or not line.strip().startswith("limit_req"):  # Ignore limit req for local requests
-            second_iteration_updated_lines.append(line)
+        second_iteration_updated_lines.append(line)
 
     # Defensive: if the input had `listen 443 ssl` or `listen [::]:443 ssl` (Certbot installed them) but our output dropped one, refuse to
     # write. Better to leave Certbot's working config in place than overwrite with a broken one
@@ -2308,9 +2336,9 @@ WHERE
 
     def verify_auth_token(self, auth_token: str, ip_address: str):
         decoded = crypt_utils.jwt_decode(self.vault.get_obj(VAULT_KEY__jwt_crypt_key), auth_token, JWT_PURPOSE__oauth)
-        if not decoded or (decoded[KEY__ip_address] != ip_address and ip_address not in IPS__local):
+        if not decoded or (decoded[KEY__ip_address] != ip_address and not is_the_box(ip_address)):
             if os.environ.get("JAAQL_DEBUGGING") == "TRUE":
-                print("IP not in ips_local: " + ip_address)
+                print("Token of another address, from outside the box: " + ip_address)
             raise UserUnauthorized()
 
         if decoded[KEY__username] != USERNAME__anonymous:
@@ -3442,7 +3470,7 @@ WHERE
         return {**os.environ, ENVIRON__JAAQL__SUPER_BYPASS_KEY: self.local_super_access_key}
 
     def execute_cron_jobs(self, ip_address: str):
-        if ip_address not in IPS__local:
+        if not is_the_box(ip_address):
             raise UserUnauthorized()
 
         print("Checking cron job execution status...")
@@ -3468,14 +3496,14 @@ WHERE
             return 0
 
     def set_last_successful_build_time(self, http_inputs: dict, ip_address: str):
-        if ip_address not in IPS__local:
+        if not is_the_box(ip_address):
             raise UserUnauthorized()
 
         if os.environ.get("JAAQL_DEBUGGING") == "TRUE":
             jaaql__update(self.jaaql_lookup_connection, last_successful_build_time=http_inputs[KG__jaaql__last_successful_build_time])
 
     def flush_cache(self, ip_address: str):
-        if ip_address not in IPS__local:
+        if not is_the_box(ip_address):
             raise UserUnauthorized()
 
         os.kill(int(open("app.pid", "r").read()), signal.SIGUSR1)
@@ -3680,7 +3708,7 @@ WHERE
                server_authored_query: bool = False, is_the_anonymous_user: bool = False):
         # server_authored_query asserts the query text is a code literal, not client input. It exempts the caller from the
         # PREVENT_ARBITRARY_QUERIES guard, which exists to stop remote clients supplying their own query text
-        if not server_authored_query and ip_address not in IPS__local and self.prevent_arbitrary_queries:
+        if not server_authored_query and not is_the_box(ip_address) and self.prevent_arbitrary_queries:
             # The client's: it sent a query from where none may be sent, which is refused (403), never JAAQL's server error
             raise client_fault(RequestForbidden(ERR__arbitrary_queries_refused))
 

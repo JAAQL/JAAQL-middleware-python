@@ -363,44 +363,6 @@ else
 fi
 
 
-CSP_CONNECT_SRC=""
-if [ -z "${SENTINEL_URL}" ] || [ "$SENTINEL_URL" = "_" ] ; then
-  echo "Setting up CSP to not allow remote sentinel calls from webapp"
-else
-  CSP_CONNECT_SRC=" connect-src 'self' $SENTINEL_URL;"
-fi
-
-SCRIPT_SRC_ATTR=""
-if [ "$ALLOW_UNSAFE_INLINE_SCRIPTS" = "TRUE" ] ; then
-  SCRIPT_SRC_ATTR=" script-src-attr 'unsafe-inline';"
-fi
-
-UPGRADE_INSECURE_REQUESTS=""
-if [ "$IS_HTTPS" = "TRUE" ]; then
-  UPGRADE_INSECURE_REQUESTS=" upgrade-insecure-requests;"
-fi
-
-CSP_HEADER="default-src 'self'; child-src 'none';$SCRIPT_SRC_ATTR$CSP_CONNECT_SRC frame-src 'self'; object-src 'self'; worker-src 'none'; form-action 'self'; frame-ancestors 'self'; style-src-attr 'unsafe-inline';$UPGRADE_INSECURE_REQUESTS"
-
-SECURITY_HEADERS="    charset UTF-8;\n"
-if [ "$NO_CACHING" = "TRUE" ]; then
-  SECURITY_HEADERS=$SECURITY_HEADERS'    expires 0;\n'
-  SECURITY_HEADERS=$SECURITY_HEADERS'    add_header Cache-Control "no-cache, no-store, must-revalidate";\n'
-  SECURITY_HEADERS=$SECURITY_HEADERS'    add_header Pragma no-cache;\n'
-fi
-SECURITY_HEADERS=$SECURITY_HEADERS'    add_header "X-Frame-Options" "DENY";\n'
-SECURITY_HEADERS=$SECURITY_HEADERS'    add_header "X-Content-Type-Options" "nosniff";\n'
-SECURITY_HEADERS=$SECURITY_HEADERS'    add_header "Referrer-Policy" "strict-origin-when-cross-origin";\n'
-SECURITY_HEADERS=$SECURITY_HEADERS'    add_header "Cross-Origin-Opener-Policy" "same-origin";\n'
-SECURITY_HEADERS=$SECURITY_HEADERS'    add_header "Cross-Origin-Embedder-Policy" "require-corp";\n'
-SECURITY_HEADERS=$SECURITY_HEADERS'    add_header "Cross-Origin-Resource-Policy" "same-site";\n'
-SECURITY_HEADERS=$SECURITY_HEADERS'    add_header "Permissions-Policy" "camera=(), display-capture=(), fullscreen=(), geolocation=(), interest-cohort=(), microphone=(), web-share=()";\n'
-SECURITY_HEADERS=$SECURITY_HEADERS'    add_header "Content-Security-Policy" "'$CSP_HEADER'";\n'
-HSTS_HEADER=""
-if [ "$HSTS_PRELOAD" = "TRUE" ] && [ "$IS_HTTPS" = "TRUE" ]; then
-  HSTS_HEADER='    add_header "Strict-Transport-Security" "max-age=63072000; includeSubDomains; preload";\n'
-fi
-
 if [ -z "${SERVER_ADDRESS}" ]; then
   SERVER_ADDRESS="127.0.0.1"
 fi
@@ -467,130 +429,10 @@ if [ -f "$SITE_FILE" ] ; then
   fi
 fi
 
-# JAAQL's password log-in (/api/oauth/token and /api/oauth/cookie) answers only the box's own tools, which call http://localhost from
-# inside the container's network namespace (a box runs it with --net=host), or from Docker's bridge gateway in development. The peer is
-# $realip_remote_addr, the address of the TCP or QUIC connection itself, so no X-Real-IP or X-Forwarded-For a client sends, nor any
-# set_real_ip_from added later, makes a request local. From anywhere else /api/oauth/token is refused and /api/oauth/cookie logs in as
-# the anonymous account whatever its body says, which is the log-in BATON's public frames send (PUBLIC_CREDENTIALS in BATON.jaaql.ts,
-# PASSWORD__anonymous in jaaql/constants.py), so no password sent from the internet is ever checked: no api_key and no
-# JAAQL_ACCEPTANCE_PASSWORD. The rule sits before each server's charset, as set_web_config replaces a server from its charset on with
-# the application's nginx.config, and matches the normalised $uri, so no encoding, dot segment or doubled slash gets past it
-write_password_login_rule() {
-  echo "    if (\$jaaql_password_login = refuse) { return 403; }" >> $SITE_FILE
-  echo "    if (\$jaaql_password_login = anonymous) { rewrite ^ /__jaaql_anonymous_login__? last; }" >> $SITE_FILE
-  echo "    location = /__jaaql_anonymous_login__ {" >> $SITE_FILE
-  echo "        internal;" >> $SITE_FILE
-  if [ "$ALLOW_UNLIMITED_REQUESTS" != "TRUE" ]; then
-    echo "        limit_req zone=jaaqllimit burst=40 delay=30;" >> $SITE_FILE
-    echo "        limit_req_status 429;" >> $SITE_FILE
-  fi
-  echo "        proxy_pass http://unix:$INSTALL_PATH/jaaql.sock:/oauth/cookie;" >> $SITE_FILE
-  echo "        proxy_set_body '{\"username\": \"anonymous\", \"password\": \"jaaql_public_password\", \"remember_me\": true}';" >> $SITE_FILE
-  echo "        proxy_set_header Content-Type      application/json;" >> $SITE_FILE
-  echo "        proxy_set_header X-Real-IP         \$remote_addr;" >> $SITE_FILE
-  echo "        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;" >> $SITE_FILE
-  echo "        proxy_set_header X-Forwarded-Proto \$scheme;" >> $SITE_FILE
-  echo "        proxy_set_header Host              \$http_host;" >> $SITE_FILE
-  echo "    }" >> $SITE_FILE
-}
-
+# The site's two servers and who among their callers is the box itself (docker/nginx_site.sh)
 if [ "$DO_OVERWRITE" = "TRUE" ] ; then
   echo "Writing nginx config file"
-  echo "geo \$realip_remote_addr \$jaaql_peer_is_local {" >> $SITE_FILE
-  echo "    default    0;" >> $SITE_FILE
-  echo "    127.0.0.1  1;" >> $SITE_FILE
-  echo "    ::1        1;" >> $SITE_FILE
-  echo "    172.17.0.1 1;" >> $SITE_FILE
-  echo "}" >> $SITE_FILE
-  echo "map \"\$jaaql_peer_is_local \$uri\" \$jaaql_password_login {" >> $SITE_FILE
-  echo "    volatile;" >> $SITE_FILE
-  echo "    default                \"\";" >> $SITE_FILE
-  echo "    \"0 /api/oauth/token\"  refuse;" >> $SITE_FILE
-  echo "    \"0 /api/oauth/cookie\" anonymous;" >> $SITE_FILE
-  echo "}" >> $SITE_FILE
-  if [ "$ALLOW_UNLIMITED_REQUESTS" = "TRUE" ]; then
-    echo "Allowing unlimited requests"
-  else
-    echo "limit_req_zone \$binary_remote_addr zone=jaaqllimit:10m rate=3r/s;" >> $SITE_FILE
-    echo "limit_req_zone \$binary_remote_addr zone=httplimit:10m rate=5r/s;" >> $SITE_FILE
-  fi
-  echo "server {" >> $SITE_FILE
-  if [ "$IS_HTTPS_WILDCARD" != "TRUE" ]; then
-    echo "    listen 80;" >> $SITE_FILE
-    echo "    listen [::]:80;" >> $SITE_FILE
-  fi
-  if [ "$IS_HTTPS_WILDCARD" = "TRUE" ]; then
-    echo "    server_name $SERVER_ADDRESS *.$SERVER_ADDRESS;" >> $SITE_FILE
-  else
-    echo "    server_name $SERVER_ADDRESS www.$SERVER_ADDRESS;" >> $SITE_FILE
-  fi
-  if [ "$IS_HTTPS" = "TRUE" ] ; then
-    echo "    if (\$host = www.$SERVER_ADDRESS) { return 301 https://$SERVER_ADDRESS\$request_uri; }"
-  fi
-  write_password_login_rule
-  echo "$SECURITY_HEADERS$HSTS_HEADER" >> $SITE_FILE
-  echo "    root $INSTALL_PATH/www;" >> $SITE_FILE
-  echo "    index index.html;" >> $SITE_FILE
-  echo "    location / {" >> $SITE_FILE
-  if [ "$ALLOW_UNLIMITED_REQUESTS" = "TRUE" ]; then
-    echo "Skipping httplimit as unlimited requests allowed"
-  else
-    echo "        limit_req zone=httplimit burst=24 delay=16;" >> $SITE_FILE
-    echo "        limit_req_status 429;" >> $SITE_FILE
-  fi
-  if [ "$IS_FROZEN" = "TRUE" ] ; then
-    echo "        return 503;"
-  fi
-  echo "    }" >> $SITE_FILE
-  echo "    location /api/ {" >> $SITE_FILE
-  if [ "$ALLOW_UNLIMITED_REQUESTS" = "TRUE" ]; then
-    echo "Skipping jaaqllimit as unlimited requests allowed"
-  else
-    echo "        limit_req zone=jaaqllimit burst=10 delay=7;" >> $SITE_FILE
-    echo "        limit_req_status 429;" >> $SITE_FILE
-  fi
-  echo "        proxy_pass http://unix:$INSTALL_PATH/jaaql.sock:/;" >> $SITE_FILE
-  echo "        proxy_set_header X-Real-IP         \$remote_addr;" >> $SITE_FILE
-  echo "        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;" >> $SITE_FILE
-  echo "        proxy_set_header X-Forwarded-Proto \$scheme;" >> $SITE_FILE
-  echo "        proxy_set_header Host              \$http_host;" >> $SITE_FILE
-  if [ "$IS_FROZEN" = "TRUE" ] ; then
-    echo "        return 503;"
-  fi
-  echo "    }" >> $SITE_FILE
-  if [ "$IS_HTTPS_WILDCARD" = "TRUE" ] || [ "$SELF_CERTIFICATES" = "TRUE" ]; then
-    echo "    # listen 443 ssl http2;" >> $SITE_FILE
-  fi
-  echo "}" >> $SITE_FILE
-  echo "" >> $SITE_FILE
-  # The following is needed to allow https-less access via 127.0.0.1 address
-  echo "server {" >> $SITE_FILE
-  echo "    listen 80;" >> $SITE_FILE
-  echo "    listen [::]:80;" >> $SITE_FILE
-  echo "    server_name 127.0.0.1 localhost;" >> $SITE_FILE
-  write_password_login_rule
-  echo "$SECURITY_HEADERS" >> $SITE_FILE
-  echo "    root $INSTALL_PATH/www;" >> $SITE_FILE
-  echo "    location /api/ {" >> $SITE_FILE
-  echo "        proxy_pass http://unix:$INSTALL_PATH/jaaql.sock:/;" >> $SITE_FILE
-  echo "        proxy_set_header X-Real-IP         \$remote_addr;" >> $SITE_FILE
-  echo "        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;" >> $SITE_FILE
-  echo "        proxy_set_header X-Forwarded-Proto \$scheme;" >> $SITE_FILE
-  echo "        proxy_set_header Host              \$http_host;" >> $SITE_FILE
-  echo "    }" >> $SITE_FILE
-  echo "    index index.html;" >> $SITE_FILE
-  echo "    location / {" >> $SITE_FILE
-  echo "    }" >> $SITE_FILE
-  echo "}" >> $SITE_FILE
-
-  if [ "$IS_HTTPS_WILDCARD" = "TRUE" ]; then
-    echo "server {" >> $SITE_FILE
-    echo "    listen 80;" >> $SITE_FILE
-    echo "    listen [::]:80;" >> $SITE_FILE
-    echo "    server_name $SERVER_ADDRESS *.$SERVER_ADDRESS;" >> $SITE_FILE
-    echo "    return 301 https://\$host\$request_uri;" >> $SITE_FILE
-    echo "}" >> $SITE_FILE
-  fi
+  SERVER_ADDRESS="$SERVER_ADDRESS" sh $INSTALL_PATH/docker/nginx_site.sh $SITE_FILE
 fi
 
 SERVER_PROTOCOL="http:\/\/"
@@ -630,8 +472,6 @@ replace_config() {
 replace_config
 
 rm -rf /etc/nginx/conf.d/default.conf
-sed 's/\\n/\
-/g' -i $SITE_FILE
 grep -q '^[[:space:]]*server_tokens' /etc/nginx/nginx.conf || sed -i 's/http {/http {\n        server_tokens off;\n        server_names_hash_bucket_size 128;\n/g' /etc/nginx/nginx.conf
 # At most 100 header lines per request over HTTP/1.1, /2 and /3 (nginx allows 1000): browsers send about 30, and
 # every line a client sends is held in worker memory, which HTTP/3's QPACK makes cheap to multiply per stream

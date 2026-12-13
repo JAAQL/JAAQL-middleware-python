@@ -33,11 +33,36 @@ INSTALL_PATH = "/JAAQL-middleware-python"
 # subprocess.run itself, which run_set_web_config patches (model.subprocess is this module's subprocess)
 SUBPROCESS_RUN = subprocess.run
 
-# The shape of /etc/nginx/conf.d/jaaql.conf after docker/entrypoint.sh wrote it for an HTTPS box and Certbot 5.8.0's nginx installer
+# What docker/nginx_site.sh writes before the servers: who is the box itself, nginx's verdict on the caller that every location proxying to
+# JAAQL passes on ($jaaql_peer, test_box_peer), and the rate limits' zones, which never count the box itself
+HTTP_LEVEL = """geo $realip_remote_addr $jaaql_peer_is_box_address {
+    default    0;
+    127.0.0.1  1;
+    ::1        1;
+}
+map "$realip_remote_addr/$server_addr" $jaaql_peer_is_own_address {
+    default     0;
+    ~^(.+)/\\1$  1;
+}
+map "$jaaql_peer_is_box_address$jaaql_peer_is_own_address" $jaaql_peer_is_local {
+    00       0;
+    default  1;
+}
+map $jaaql_peer_is_local $jaaql_peer {
+    1        box;
+    default  outside;
+}
+map $jaaql_peer_is_local $jaaql_request_limit_key {
+    1        "";
+    default  $binary_remote_addr;
+}
+limit_req_zone $jaaql_request_limit_key zone=jaaqllimit:10m rate=3r/s;
+limit_req_zone $jaaql_request_limit_key zone=httplimit:10m rate=5r/s;
+"""
+
+# The shape of /etc/nginx/conf.d/jaaql.conf after docker/nginx_site.sh wrote it for an HTTPS box and Certbot 5.8.0's nginx installer
 # added the certificate and the redirect (certbot install --nginx --redirect), with fewer security headers
-CERTBOT_CONF = """limit_req_zone $binary_remote_addr zone=jaaqllimit:10m rate=3r/s;
-limit_req_zone $binary_remote_addr zone=httplimit:10m rate=5r/s;
-server {
+CERTBOT_CONF = HTTP_LEVEL + """server {
     server_name example.com www.example.com;
     charset UTF-8;
     add_header "X-Frame-Options" "DENY";
@@ -136,12 +161,12 @@ APP_CONFIG = """    charset UTF-8;
         add_header Cache-Control "public";
     }"""
 NEW_DATA = APP_CONFIG.replace("{{JAAQL_INSTALL_LOCATION}}", INSTALL_PATH)
+# As set_web_config writes it: each proxy_pass to JAAQL passes nginx's verdict on the caller (jaaql/mvc/box_peer.py, test_box_peer)
+MERGED_DATA = NEW_DATA.replace("jaaql.sock:/;\n", "jaaql.sock:/;\n        proxy_set_header X-JAAQL-Peer $jaaql_peer;\n")
 
 # What set_web_config of 5.3.24 wrote over CERTBOT_CONF with APP_CONFIG, as on the boxes in October 2026: the HTTP/3 directives glued
-# onto the front of `listen 443 ssl`, which made every later run abort
-LEGACY_CONF = """limit_req_zone $binary_remote_addr zone=jaaqllimit:10m rate=3r/s;
-limit_req_zone $binary_remote_addr zone=httplimit:10m rate=5r/s;
-server {
+# onto the front of `listen 443 ssl`, which made every later run abort (under the http level docker/nginx_site.sh writes today)
+LEGACY_CONF = HTTP_LEVEL + """server {
     server_name example.com www.example.com;
     charset UTF-8;
     expires 0;
@@ -253,7 +278,7 @@ CERTBOT_CONF_IPV4_FIRST = CERTBOT_CONF.replace(LISTEN_SSL_IPV6 + LISTEN_SSL, LIS
 # Certbot's installer on a server with no IPv6 listen of its own writes no IPv6 TLS listen
 CERTBOT_CONF_NO_IPV6 = CERTBOT_CONF.replace(LISTEN_SSL_IPV6, "")
 
-# The server docker/entrypoint.sh writes for a wildcard or the user's own certificate, with its own two listens
+# The server docker/nginx_site.sh writes for a wildcard or the user's own certificate, with its own two listens
 OWN_CERTIFICATE_CONF = """server {
     server_name example.com *.example.com;
     charset UTF-8;
@@ -381,7 +406,7 @@ class TestMergeWebConfig(unittest.TestCase):
         no_tls = "server {\n    listen 80;\n    server_name example.com;\n    charset UTF-8;\n    root /x/www;\n}\n"
         merged = merge(no_tls)
 
-        self.assertEqual(merged, "server {\n    listen 80;\n    server_name example.com;\n" + NEW_DATA + "\n}\n")
+        self.assertEqual(merged, "server {\n    listen 80;\n    server_name example.com;\n" + MERGED_DATA + "\n}\n")
         self.assertEqual(merge(merged), merged)
         self.assertFalse(any(IPV6_TLS_LISTEN.match(line) for line in merged.splitlines()))
 
@@ -615,8 +640,7 @@ class TestMergedConfigsWithNginx(unittest.TestCase):
     def test_the_entrypoint_s_own_certificate_server_passes_nginx_t(self):
         for http3 in [None, "FALSE"]:
             with self.subTest(http3=http3):
-                self.assert_nginx_accepts("limit_req_zone $binary_remote_addr zone=jaaqllimit:10m rate=3r/s;\n"
-                                          "limit_req_zone $binary_remote_addr zone=httplimit:10m rate=5r/s;\n" + merge(OWN_CERTIFICATE_CONF, http3=http3),
+                self.assert_nginx_accepts(HTTP_LEVEL + merge(OWN_CERTIFICATE_CONF, http3=http3),
                                           allowed_warning='the "listen ... http2" directive is deprecated')
 
     def test_a_second_ipv6_tls_listen_with_options_would_fail(self):
