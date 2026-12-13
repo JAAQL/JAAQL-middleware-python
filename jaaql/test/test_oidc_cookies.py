@@ -11,9 +11,15 @@ out?", and deletes it. With one Keycloak would refuse (signed with a key the rea
 sends the client_id instead and Keycloak asks, as it always did. An ID token past its expiry is still sent: Keycloak takes it. With the
 cookie, the sign-out also deletes the application's own session cookie, jaaql_auth, under the Path it was set with (/api in the container).
 Without the cookie, as when a page on another site sends the browser to the sign-out (a Strict cookie does not come with that), it sends
-the client_id, so Keycloak asks, and deletes neither cookie: the application's session ends when Keycloak returns to /oidc/post-logout
-(finish_oidc_logout) after the question was answered, which deletes jaaql_auth, oidc_id_token and the logout state cookie, each under its
-Path.
+the client_id, so Keycloak asks when it has a session, and deletes neither cookie.
+
+The sign-out's state goes to Keycloak signed (JWT purpose oidc_logout: where the application lands, and a nonce) and the same value into the
+logout state cookie, oidc_logout: HttpOnly, SameSite=Strict, sent only to /oidc/post-logout, as long as a login's state. The login's own state
+cookie (oidc, Lax) is left alone. When Keycloak returns to /oidc/post-logout (finish_oidc_logout) it lands the person where the state says;
+only when the logout state cookie came back holding the same state (the sign-out started on the site, or Keycloak's question was answered
+there: a browser sends a Strict cookie at the end of no chain a page on another site started) does it delete that cookie, jaaql_auth and
+oidc_id_token, each under its Path. One holding another sign-out's state is left for that sign-out's return. So a page on another site that sends the browser to the sign-out while Keycloak has no
+session, and so asks nothing, ends nothing either. A state JAAQL did not sign, or one past its expiry, is refused (400) and deletes nothing.
 
     python -m unittest jaaql.test.test_oidc_cookies
 
@@ -35,7 +41,8 @@ from jaaql.mvc import model
 from jaaql.mvc.model import JAAQLModel
 from jaaql.mvc.response import JAAQLResponse
 from jaaql.utilities import crypt_utils
-from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_JAAQL_AUTH
+from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_JAAQL_AUTH, \
+    COOKIE_OIDC_LOGOUT
 
 JWT_KEY = "jwt-secret-of-thirty-two-bytes!!"
 BASE_URL = "http://localhost"
@@ -171,12 +178,12 @@ class TestIdTokenCookie(unittest.TestCase):
             jaaql_model.exchange_auth_code({"code": "the-code", "state": "s1"}, "oidc-cookie", "127.0.0.1", response)
         return response
 
-    def logout(self, cookie=None, inputs=None, is_container=True, is_https=False):
+    def logout(self, cookie=None, inputs=None, is_container=True, is_https=False, started_on_the_site=True):
         response = JAAQLResponse()
         with Patched(registry_lookups()):
             a_model(is_container, is_https).begin_oidc_logout(
                 {"application": "mfatest", "provider": "Relay Systems", "tenant": "default", "redirect_uri": "index.html", **(inputs or {})},
-                response, cookie)
+                response, cookie, started_on_the_site=started_on_the_site)
         location = urllib.parse.urlsplit(response.raw_headers["Location"])
         self.assertEqual(302, response.response_code)
         self.assertEqual(END_SESSION, urllib.parse.urlunsplit((location.scheme, location.netloc, location.path, "", "")))
@@ -187,12 +194,15 @@ class TestIdTokenCookie(unittest.TestCase):
         self.assertEqual((name, ""), (cookie_name, value))
         self.assertEqual(["HttpOnly"] + (["Secure"] if secure else []) + ["Expires=Thu, 01 Jan 1970 00:00:00 GMT", "Path=" + path], rest)
 
-    def round_trip(self, cookie=None, inputs=None, is_container=True, is_https=False):
-        # /oidc/logout, then the return from Keycloak to /oidc/post-logout with the state it was handed and the logout state cookie
+    def round_trip(self, cookie=None, inputs=None, is_container=True, is_https=False, cookie_comes_back=True):
+        # /oidc/logout, then the return from Keycloak to /oidc/post-logout with the state it was handed and, when the browser sends it, the
+        # logout state cookie: it does when the sign-out started on the site or Keycloak's question was answered there, not at the end of a
+        # chain of redirects a page on another site started
         response, query = self.logout(cookie=cookie, inputs=inputs, is_container=is_container, is_https=is_https)
-        (_, state_cookie), _ = attributes(response.cookies[COOKIE_OIDC])
+        (_, state_cookie), _ = attributes(response.cookies[COOKIE_OIDC_LOGOUT])
         back = JAAQLResponse()
-        a_model(is_container, is_https).finish_oidc_logout({"state": query["state"], "oidc_cookie": state_cookie}, back)
+        a_model(is_container, is_https).finish_oidc_logout(
+            {"state": query["state"], "logout_cookie": state_cookie if cookie_comes_back else None}, back)
         return response, query, back
 
     # The code exchange
@@ -266,7 +276,7 @@ class TestIdTokenCookie(unittest.TestCase):
                 response, query = self.logout(inputs=inputs)
                 self.assertNotIn(COOKIE_JAAQL_AUTH, response.cookies)
                 self.assertNotIn(COOKIE_OIDC_ID_TOKEN, response.cookies)
-                self.assertIn(COOKIE_OIDC, response.cookies)
+                self.assertIn(COOKIE_OIDC_LOGOUT, response.cookies)
                 self.assertIn("state", query)
 
     def test_a_cookie_keycloak_would_refuse_is_not_sent(self):
@@ -293,18 +303,20 @@ class TestIdTokenCookie(unittest.TestCase):
                 self.assertEqual(["HttpOnly"] + (["Secure"] if is_https else []) + ["Expires=Thu, 01 Jan 1970 00:00:00 GMT", "Path=" + path], rest)
 
     def test_the_return_from_keycloak_deletes_the_logout_state_cookie_where_it_lives(self):
-        # The full round trip: the logout state cookie /oidc/logout sets, handed back to /oidc/post-logout
-        for is_container, is_https, path in [(True, False, "/api"), (False, True, "/")]:
+        # The full round trip: the logout state cookie /oidc/logout sets, handed back to /oidc/post-logout, which deletes it under its Path
+        for is_container, is_https, path in [(True, False, "/api/oidc/post-logout"), (False, True, "/api/oidc/post-logout")]:
             with self.subTest(is_container=is_container):
                 response, query, back = self.round_trip(cookie=id_token(), is_container=is_container, is_https=is_https)
-                self.assertIn("Path=" + path, attributes(response.cookies[COOKIE_OIDC])[1])
+                self.assertIn("Path=" + path, attributes(response.cookies[COOKIE_OIDC_LOGOUT])[1])
                 self.assertEqual(302, back.response_code)
                 self.assertEqual(BASE_URL + "/index.html", back.raw_headers["Location"])
-                self.assertDeleted(back, path=path, secure=is_https, name=COOKIE_OIDC)
+                self.assertDeleted(back, path=path, secure=is_https, name=COOKIE_OIDC_LOGOUT)
 
     def test_the_return_from_keycloak_ends_the_application_session(self):
-        # Keycloak has ended its session (silently with the hint, or once its question was answered without one), so /oidc/post-logout
-        # deletes the session cookie and the kept token under their Paths, also when /oidc/logout left them
+        # Keycloak has ended its session (silently with the hint, or once its question was answered without one) or had none, and the logout
+        # state cookie came back, so /oidc/post-logout deletes the session cookie and the kept token under their Paths, also when /oidc/logout
+        # left them: the person's own sign-out without the kept token (a sign-in from before it was kept) still takes one click when Keycloak's
+        # session has already ended
         for cookie in [id_token(), None]:
             for is_container, is_https, path, logout_path in [(True, False, "/api", "/api/oidc/logout"), (False, True, "/", "/oidc/logout")]:
                 with self.subTest(with_cookie=cookie is not None, is_container=is_container):
@@ -312,18 +324,115 @@ class TestIdTokenCookie(unittest.TestCase):
                     self.assertDeleted(back, path=path, secure=is_https, name=COOKIE_JAAQL_AUTH)
                     self.assertDeleted(back, path=logout_path, secure=is_https)
 
-    def test_a_return_without_the_logout_state_ends_nothing(self):
-        # /oidc/post-logout is a GET anyone can link to as well: without the state of a sign-out that went to Keycloak, it deletes nothing
+    def test_a_return_without_the_logout_state_cookie_ends_nothing_and_lands_in_the_application(self):
+        # The end of a chain a page on another site started: it sent the browser to /oidc/logout, which set the Strict logout state cookie
+        # (a browser takes any cookie in the answer to a top-level navigation), and Keycloak, without a session, returned at once without
+        # asking. The browser does not send the cookie at the end of that chain, so neither the application's session nor the kept token
+        # ends; the person lands where the state says, still signed in. Nor does the cookie of another sign-out, or one forged
         response, query = self.logout()
-        (_, state_cookie), _ = attributes(response.cookies[COOKIE_OIDC])
-        for name, inputs in [("no logout state cookie", {"state": query["state"], "oidc_cookie": None}),
-                             ("another state", {"state": "a-state-of-someone-else", "oidc_cookie": state_cookie}),
-                             ("a forged logout state cookie", {"state": query["state"], "oidc_cookie": "eyJmb3JnZWQ"})]:
+        other, other_query = self.logout()
+        (_, other_cookie), _ = attributes(other.cookies[COOKIE_OIDC_LOGOUT])
+        self.assertNotEqual(query["state"], other_query["state"])
+        for name, cookie in [("no logout state cookie", None), ("the cookie of another sign-out", other_cookie),
+                             ("a forged logout state cookie", "eyJmb3JnZWQ"), ("an empty one", "")]:
             with self.subTest(name):
                 back = JAAQLResponse()
-                with self.assertRaises(Exception):
-                    a_model().finish_oidc_logout(inputs, back)
+                a_model().finish_oidc_logout({"state": query["state"], "logout_cookie": cookie}, back)
+                self.assertEqual(302, back.response_code)
+                self.assertEqual(BASE_URL + "/index.html", back.raw_headers["Location"])
                 self.assertEqual({}, back.cookies)
+
+    def test_of_two_sign_outs_started_at_once_the_later_ends_the_session_as_before(self):
+        # The browser keeps one logout state cookie, so the second sign-out's replaces the first's: the first return finds another
+        # sign-out's state and leaves the cookie, and the second's return, holding its own, ends the session. Before the cookie was Strict
+        # the same happened with the oidc cookie (the first return was refused, the second ended the session)
+        first, first_query = self.logout()
+        second, second_query = self.logout()
+        (_, browser_cookie), _ = attributes(second.cookies[COOKIE_OIDC_LOGOUT])
+        back = JAAQLResponse()
+        a_model().finish_oidc_logout({"state": first_query["state"], "logout_cookie": browser_cookie}, back)
+        self.assertEqual({}, back.cookies)
+        back = JAAQLResponse()
+        a_model().finish_oidc_logout({"state": second_query["state"], "logout_cookie": browser_cookie}, back)
+        self.assertDeleted(back, path="/api/oidc/post-logout", name=COOKIE_OIDC_LOGOUT)
+        self.assertDeleted(back, path="/api", name=COOKIE_JAAQL_AUTH)
+
+    def test_a_state_jaaql_did_not_sign_is_refused_and_deletes_nothing(self):
+        # /oidc/post-logout is a GET anyone can link to as well: its state must be one /oidc/logout signed, and not expired
+        response, query = self.logout()
+        (_, state_cookie), _ = attributes(response.cookies[COOKIE_OIDC_LOGOUT])
+        login_state = attributes(redirect().cookies[COOKIE_OIDC])[0][1]
+        expired = crypt_utils.jwt_encode(JWT_KEY, {"redirect_uri": BASE_URL + "/index.html", "nonce": "n"}, model.JWT_PURPOSE__oidc_logout,
+                                         expiry_ms=-1000)
+        forged = jwt.encode({"redirect_uri": "https://another.example/", "nonce": "n", crypt_utils.JWT__purpose: model.JWT_PURPOSE__oidc_logout,
+                             crypt_utils.JWT__exp: crypt_utils.fetch_epoch_ms() + 60000}, "not-jaaql's-key-of-thirty-two-b!", algorithm=crypt_utils.JWT__algo)
+        for name, state in [("a random state", "a-state-of-someone-else"), ("none", None), ("a login's state", login_state),
+                            ("an expired one", expired), ("one signed with another key", forged)]:
+            with self.subTest(name):
+                back = JAAQLResponse()
+                with self.assertRaises(model.HttpStatusException) as refused:
+                    a_model().finish_oidc_logout({"state": state, "logout_cookie": state if state else state_cookie}, back)
+                self.assertEqual(400, refused.exception.response_code)
+                self.assertEqual({}, back.cookies)
+
+    def test_the_logout_state_cookie_is_strict_and_sent_only_to_the_return_route(self):
+        # Strict: a browser sends it to /oidc/post-logout only when the sign-out started on the site or Keycloak's question was answered
+        # there (the realm's frontendUrl puts Keycloak's pages on the application's origin), never at the end of a chain another site started.
+        # Its Path is that of the address Keycloak returns to, the application's base URL and /api/oidc/post-logout, inside the container and
+        # out. It holds the very state Keycloak is handed, signed, which names where the application lands and where the cookie lives
+        for is_container, is_https, expected in [
+                (True, False, ["HttpOnly", "SameSite=Strict", "Path=/api/oidc/post-logout", "Max-Age=1800"]),
+                (False, True, ["HttpOnly", "Secure", "SameSite=Strict", "Path=/api/oidc/post-logout", "Max-Age=1800"])]:
+            with self.subTest(is_container=is_container):
+                response, query = self.logout(cookie=id_token(), is_container=is_container, is_https=is_https)
+                (_, value), rest = attributes(response.cookies[COOKIE_OIDC_LOGOUT])
+                self.assertEqual(expected, rest)
+                self.assertEqual(query["state"], value)
+                self.assertEqual(BASE_URL + "/api/oidc/post-logout", query["post_logout_redirect_uri"])
+                state = crypt_utils.jwt_decode(JWT_KEY, value, model.JWT_PURPOSE__oidc_logout)
+                self.assertEqual(BASE_URL + "/index.html", state["redirect_uri"])
+                self.assertEqual("/api/oidc/post-logout", state["path"])
+                self.assertEqual({"redirect_uri", "path", "nonce", crypt_utils.JWT__purpose}, set(state))
+
+    def test_the_logout_state_cookie_follows_a_base_url_with_a_path(self):
+        response = JAAQLResponse()
+        lookups = registry_lookups()
+        lookups[0] = mock.patch.object(model, "application__select", return_value={"default_schema": "default", "base_url": BASE_URL + "/app"})
+        with Patched(lookups):
+            a_model().begin_oidc_logout({"application": "mfatest", "provider": "Relay Systems", "tenant": "default", "redirect_uri": "index.html"},
+                                        response, None)
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(response.raw_headers["Location"]).query))
+        self.assertEqual(BASE_URL + "/app/api/oidc/post-logout", query["post_logout_redirect_uri"])
+        self.assertIn("Path=/app/api/oidc/post-logout", attributes(response.cookies[COOKIE_OIDC_LOGOUT])[1])
+        back = JAAQLResponse()
+        a_model().finish_oidc_logout({"state": query["state"], "logout_cookie": query["state"]}, back)
+        self.assertDeleted(back, path="/app/api/oidc/post-logout", name=COOKIE_OIDC_LOGOUT)
+
+    def test_a_sign_out_started_on_another_host_of_the_same_site_ends_nothing(self):
+        # Such a page gets the Strict cookies sent: the kept ID token to /oidc/logout and the logout state cookie to /oidc/post-logout. The
+        # browser's Sec-Fetch-Site gives it away (started_on_the_site False): /oidc/logout neither ends the session nor sends the token, nor a
+        # token the caller sends, and the return ends nothing either, though the cookie came back holding its state
+        token = id_token()
+        for inputs in [None, {"id_token_hint": id_token(audience="a-session-the-caller-chose")}]:
+            with self.subTest(caller_hint=inputs is not None):
+                response, query = self.logout(cookie=token, inputs=inputs, started_on_the_site=False)
+                self.assertEqual(CLIENT_ID, query["client_id"])
+                self.assertNotIn("id_token_hint", query)
+                self.assertNotIn(COOKIE_JAAQL_AUTH, response.cookies)
+                self.assertNotIn(COOKIE_OIDC_ID_TOKEN, response.cookies)
+                (_, state_cookie), _ = attributes(response.cookies[COOKIE_OIDC_LOGOUT])
+                back = JAAQLResponse()
+                a_model().finish_oidc_logout({"state": query["state"], "logout_cookie": state_cookie, "started_on_the_site": False}, back)
+                self.assertEqual(302, back.response_code)
+                self.assertEqual({}, back.cookies)
+
+    def test_the_sign_out_leaves_the_login_state_cookie_alone(self):
+        # The login's state cookie (oidc) stays Lax for a login, which can come back through another site; a sign-out no longer overwrites
+        # it, so a sign-in under way in another tab is not broken by it
+        for cookie in [id_token(), None]:
+            with self.subTest(with_cookie=cookie is not None):
+                response, _ = self.logout(cookie=cookie)
+                self.assertNotIn(COOKIE_OIDC, response.cookies)
 
     def test_an_id_token_hint_sent_by_the_caller_is_used_as_before(self):
         sent = id_token(audience="as-the-caller-sends-it")

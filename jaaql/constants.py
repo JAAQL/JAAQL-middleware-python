@@ -194,6 +194,7 @@ CONFIG_KEY_SERVER__port = "port"
 
 JWT_PURPOSE__oauth = "oauth"
 JWT_PURPOSE__oidc = "oidc"
+JWT_PURPOSE__oidc_logout = "oidc_logout"
 JWT_PURPOSE__pre_auth = "pre_auth"
 JWT_PURPOSE__connection = "connection"
 
@@ -287,6 +288,7 @@ ENDPOINT__set_shared_var = "/set-shared-var"
 ENDPOINT__get_shared_var = "/get-shared-var"
 ENDPOINT__oidc_get_token = "/exchange-auth-code"
 ENDPOINT__oidc_logout = "/oidc/logout"
+ENDPOINT__oidc_post_logout = "/oidc/post-logout"
 
 # Routes whose queries are never reported as slow. Sentinel's own ingest route first: a report of it would be a report of a report.
 # The rest is deploy-time and development tooling, where slow statements are expected (/prepare type-checks every query of a build)

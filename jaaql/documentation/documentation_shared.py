@@ -113,7 +113,11 @@ DOCUMENTATION__oauth_cookie = SwaggerDocumentation(
         description="Authenticate with the server. Send username and password and server will respond with 200 and a "
                     "token which can be used to access the service. The server may also respond with a 202 and a "
                     "token, this indicates that an mfa key is expected. Send the token back to the service along with "
-                    "an MFA key and you will returned the aforementioned 200 response",
+                    "an MFA key and you will returned the aforementioned 200 response. The token is set as the jaaql_auth cookie. A request a "
+                    "page on another site or another host sent (Sec-Fetch-Site: cross-site, or same-site with an Origin naming another host, or "
+                    "from a browser that does not send that header an Origin naming another host than the request's Host, or null) is answered "
+                    "403 and sets no cookie: from outside the box nginx makes every request to this route the anonymous account's log-in, which "
+                    "would replace the person's session",
         method=REST__POST,
         body=[
             ARG_RES__username,
@@ -128,11 +132,11 @@ DOCUMENTATION__logout_cookie = SwaggerDocumentation(
     tags="OAuth",
     security=False,
     methods=SwaggerMethod(
-        name="OAuth Fetch Token",
-        description="Authenticate with the server. Send username and password and server will respond with 200 and a "
-                    "token which can be used to access the service. The server may also respond with a 202 and a "
-                    "token, this indicates that an mfa key is expected. Send the token back to the service along with "
-                    "an MFA key and you will returned the aforementioned 200 response",
+        name="OAuth Logout Cookie",
+        description="Deletes the jaaql_auth cookie, ending the browser's session with JAAQL (not with an identity provider: that is "
+                    "/oidc/logout). A request a page on another site or another host sent (Sec-Fetch-Site: cross-site, or same-site with an Origin "
+                    "naming another host, or from a browser that does not send that header an Origin naming another host than the request's "
+                    "Host, or null) is answered 403 and deletes nothing",
         method=REST__POST,
         response=SwaggerFlatResponse()
     )

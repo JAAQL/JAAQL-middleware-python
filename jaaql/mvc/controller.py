@@ -5,6 +5,7 @@ from jaaql.mvc.exception_queries import SECURITY_EVENT_TYPE__create, SECURITY_EV
 from jaaql.mvc.model import JAAQLModel, ERR__anonymous_secure_webhook
 from jaaql.mvc.public_frames import anonymous_refused, ERR__anonymous_route_refused
 from jaaql.mvc.base_controller import BaseJAAQLController
+from jaaql.mvc import cross_site
 from jaaql.documentation.documentation_internal import *
 from jaaql.documentation.documentation_public import *
 from jaaql.documentation.documentation_shared import *
@@ -13,7 +14,7 @@ from jaaql.db.db_interface import DBInterface
 from flask import request
 import queue
 
-from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN
+from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_OIDC_LOGOUT
 from jaaql.interpreter.interpret_jaaql import KEY_query, KEY_parameters
 from jaaql.utilities import server_errors, sentinel_ingest, slow_queries
 from jaaql.utilities.server_errors import ANSWERED__oidc_exchange
@@ -38,11 +39,14 @@ class JAAQLController(BaseJAAQLController):
         def fetch_oauth_token(http_inputs: dict, ip_address: str, response: JAAQLResponse):
             return self.model.get_auth_token(**http_inputs, ip_address=ip_address, response=response, is_refresh=False)
 
-        @self.publish_route('/oauth/cookie', DOCUMENTATION__oauth_cookie)
+        # Neither a log-in nor a sign-out by cookie is served to a page on another site or another host (jaaql/mvc/cross_site.py): from outside
+        # the box nginx makes every POST /api/oauth/cookie the anonymous account's log-in, which would replace the person's session, and
+        # /logout-cookie ends it. BATON calls both on the application's own origin, and the box's own tools send neither Sec-Fetch-Site nor Origin
+        @self.publish_route('/oauth/cookie', DOCUMENTATION__oauth_cookie, refuses_other_sites=True)
         def fetch_oauth_cookie(http_inputs: dict, ip_address: str, response: JAAQLResponse):
             self.model.get_auth_token(**http_inputs, ip_address=ip_address, response=response, cookie=True, is_refresh=False)
 
-        @self.publish_route('/logout-cookie', DOCUMENTATION__logout_cookie)
+        @self.publish_route('/logout-cookie', DOCUMENTATION__logout_cookie, refuses_other_sites=True)
         def fetch_oauth_cookie(response: JAAQLResponse):
             self.model.logout_cookie(response)
 
@@ -261,13 +265,15 @@ class JAAQLController(BaseJAAQLController):
         @self.publish_route(ENDPOINT__oidc_logout, DOCUMENTATION__oidc_begin_logout, answers_head=False)
         def begin_oidc_logout(http_inputs: dict, response: JAAQLResponse):
             # inputs: application, tenant, provider, optional schema, redirect_uri, optional id_token_hint
-            self.model.begin_oidc_logout(http_inputs, response, request.cookies.get(COOKIE_OIDC_ID_TOKEN))
+            self.model.begin_oidc_logout(http_inputs, response, request.cookies.get(COOKIE_OIDC_ID_TOKEN),
+                                         started_on_the_site=cross_site.started_on_the_site(request.headers))
 
-        @self.publish_route('/oidc/post-logout', DOCUMENTATION__oidc_post_logout, answers_head=False)
+        @self.publish_route(ENDPOINT__oidc_post_logout, DOCUMENTATION__oidc_post_logout, answers_head=False)
         def finish_oidc_logout(http_inputs: dict, response: JAAQLResponse):
-            # KC returns ?state=... here; validate against cookie and bounce to final app URL
+            # KC returns ?state=... here; the logout state cookie (SameSite=Strict) comes along only when the sign-out started on the site
             self.model.finish_oidc_logout(
-                {"state": http_inputs["state"], "oidc_cookie": request.cookies.get(COOKIE_OIDC)},
+                {"state": http_inputs["state"], "logout_cookie": request.cookies.get(COOKIE_OIDC_LOGOUT),
+                 "started_on_the_site": cross_site.started_on_the_site(request.headers)},
                 response
             )
 

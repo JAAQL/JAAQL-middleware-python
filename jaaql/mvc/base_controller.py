@@ -22,6 +22,7 @@ from queue import Queue
 from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JAAQL_AUTH, COOKIE_LOGIN_MARKER, COOKIE_ATTR_PATH
 from jaaql.utilities.utils import time_delta_ms, Profiler
 from jaaql.utilities import sentinel, slow_queries, server_errors
+from jaaql.mvc import cross_site
 from flask import Response, Flask, request, jsonify, current_app, has_request_context
 from flask.json.provider import DefaultJSONProvider
 from jaaql.constants import *
@@ -534,7 +535,7 @@ class BaseJAAQLController:
         return json.dumps(self.log_safe_dump_recursive(data))
 
     def publish_route(self, route: str, swagger_documentation: Union[list, SwaggerDocumentation], use_cors: bool = False,
-                      answers_head: bool = True, error_body: bool = True):
+                      answers_head: bool = True, error_body: bool = True, refuses_other_sites: bool = False):
         # answers_head False: a HEAD is not answered by the route's GET but 405 (by Flask's router, JAAQLRule), for a route whose GET acts
         # (a webhook's runs a process of the application's, which cannot tell a HEAD from a GET; /cron starts jobs; a login or a logout
         # sets and consumes its cookies), so that a link checker, a mail scanner or an uptime checker sending HEAD never does what it does.
@@ -542,6 +543,9 @@ class BaseJAAQLController:
         # a route whose callers read them so (a webhook's, which payment providers and the like call; /email, whose failure BATON's
         # sendEmail reads as text; /documents, whose 425 BATON's render polling reads as text and polls again), instead of with JAAQL's
         # error body
+        # refuses_other_sites True: a request a page on another site or another host sent (Sec-Fetch-Site, and the Origin where that does not
+        # settle it) is answered 403 before the route runs, for a route that starts or ends a session by a cookie without a login
+        # (jaaql/mvc/cross_site.py)
         documentation_as_lists = swagger_documentation
         if not isinstance(documentation_as_lists, list):
             documentation_as_lists = [documentation_as_lists]
@@ -591,6 +595,9 @@ class BaseJAAQLController:
                         # answer it among them (JAAQLRule); one it takes that no documentation of the route declares is answered the same
                         # way, as the client's and never as a server error
                         raise MethodNotAllowed(valid_methods=allowed)
+                    giveaway = cross_site.sent_from_another_site(request.headers) if refuses_other_sites else None
+                    if giveaway:
+                        raise cross_site.refused(giveaway)
                 if not self.model.has_installed and not route.startswith('/internal'):
                     resp = Response("Still installing. Be patient", status=HTTPStatus.SERVICE_UNAVAILABLE)
                     self._cors(resp, use_cors)

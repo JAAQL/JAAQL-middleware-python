@@ -611,14 +611,19 @@ DOCUMENTATION__oidc_begin_logout = SwaggerDocumentation(
 	security=False,
 	methods=SwaggerMethod(
 		name="Begin OIDC logout",
-		description="Sets a logout state cookie and redirects the browser to the OP end-session endpoint. After logout, the OP redirects to /api/oidc/post-logout. "
+		description="Sets a logout state cookie (oidc_logout, SameSite=Strict, sent only to /api/oidc/post-logout) and redirects the browser to "
+		            "the OP end-session endpoint with the same signed state. After logout, the OP redirects to /api/oidc/post-logout. "
 		            "The end-session request carries the ID token of the login as id_token_hint (the id_token_hint argument, or else the "
 		            "oidc_id_token cookie that the code exchange set), so the OP ends that session without asking whether to log out; without "
 		            "either, or with a kept token that does not verify against the realm's keys or was issued to another client, it carries "
-		            "the client_id and the OP asks. The oidc_id_token cookie is SameSite=Strict, so it comes only with a sign-out started on "
-		            "the site itself; then this route also clears the app session and deletes the cookie at once. Without it, as when a page "
-		            "on another site sends the browser here, the OP asks, and the app session is cleared by /api/oidc/post-logout once the "
-		            "OP has logged out" + DESCRIPTION__head_refused,
+		            "the client_id and the OP asks when it has a session. The oidc_id_token cookie is SameSite=Strict, so it comes only with a "
+		            "sign-out started on the site (a page on another host of the same site gets it too, which Sec-Fetch-Site: same-site gives "
+		            "away); only for one started on the application's own pages (Sec-Fetch-Site same-origin or none, or no Sec-Fetch-Site) "
+		            "does this route also clear the app session and delete the cookie at once, and only then is an id_token_hint argument sent. "
+		            "Otherwise, as when a page on another site sends the browser here, nothing is cleared here, and /api/oidc/post-logout clears "
+		            "the app session only if the logout state cookie comes back to it, which a browser sends only when the sign-out started on "
+		            "the site or the OP's question was answered there, never at the end of a chain a page on another site started, even when "
+		            "the OP had no session and so asked nothing" + DESCRIPTION__head_refused,
 		method=REST__GET,
 		arguments=[
 			ARG_RES__tenant,
@@ -641,12 +646,17 @@ DOCUMENTATION__oidc_post_logout = SwaggerDocumentation(
 	security=False,
 	methods=SwaggerMethod(
 		name="OIDC post-logout redirect",
-		description="Receives the OP redirect after logout, validates state, clears the cookie, the app session and the oidc_id_token "
-		            "cookie, and redirects to the final app URL" + DESCRIPTION__head_refused,
+		description="Receives the OP redirect after logout, validates the signed state and redirects to the final app URL the state names. "
+		            "Only when the logout state cookie (oidc_logout) came with the request and holds the same state (the sign-out started on "
+		            "the site itself, or the OP's question was answered there), and Sec-Fetch-Site is same-origin or none or absent, does it "
+		            "also delete that cookie and clear the app session and the oidc_id_token cookie; otherwise, as at the end of a chain a "
+		            "page on another site or another host started, the person lands on the app still signed in. A state that is not one /api/oidc/logout signed, or has expired, is answered 400"
+		            + DESCRIPTION__head_refused,
 		method=REST__GET,
 		arguments=SwaggerArgumentResponse(
 			name="state",
-			description="Opaque state returned by the OP; must match the value set at logout start.",
+			description="The state /api/oidc/logout signed and the OP returns as it was given: where the app lands, and the value of the "
+			            "logout state cookie.",
 			arg_type=str,
 			example=["y3nvJ..."]
 		),
