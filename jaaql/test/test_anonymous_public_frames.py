@@ -21,6 +21,8 @@ from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
 from jaaql.mvc import model, base_model
 from jaaql.mvc.model import JAAQLModel
 from jaaql.mvc.public_frames import PublicFrames, same_sql, view_sql, prepared_sql
+from jaaql.mvc import controller as controller_module
+from jaaql.test.test_slow_queries import SlowQueryCase, StubModel
 
 PUBLIC_QUERY = "SELECT name, price\nFROM product -- only what is on sale\nWHERE on_sale AND price < :most"
 PRIVATE_QUERY = "SELECT email, phone FROM person WHERE number = :number"
@@ -160,6 +162,154 @@ class TestSubmit(AnonymousCase):
         for query in [PRIVATE_QUERY, "SELECT 1"]:
             with self.subTest(query=query):
                 self.assertServed("submit", {"query": query}, anonymous=False, public=None)
+
+
+SIGN_UP = dict(PUBLIC, security_events=[{"name": "sign_up", "type": "C"}])
+SECURITY_EVENT = {"application": "app", "name": "sign_up", "type": "C", "database_procedure": "sign_up.request"}
+
+
+def sign_up_model(public=SIGN_UP, existing=None):
+    stub = stub_model(public)
+    stub.gate = mock.Mock(return_value={"person": 1})
+    stub._gate_run_singleton = stub.gate
+    stub._kc_get_token = lambda: "admin-token"
+    stub._kc_find_user_id_by_username = lambda token, username: existing
+    stub._kc_create_new_user = mock.Mock(return_value="new-user")
+    stub._kc_send_set_password_email = mock.Mock()
+    stub._create_jaaql_account_for_keycloak_user = mock.Mock(return_value="new-account")
+    stub.security_event__sign_up = lambda inputs, account_id, event: JAAQLModel.security_event__sign_up(stub, inputs, account_id, event)
+    return stub
+
+
+class TestSecurityEvent(unittest.TestCase):
+
+    def setUp(self):
+        # Nothing may reach the identity server's admin API but what a test allows
+        self.identity_server = [mock.patch.object(model.requests, verb, side_effect=AssertionError("sent to the identity server"))
+                                for verb in ["get", "post", "put", "delete"]]
+        for patch in self.identity_server:
+            patch.start()
+
+    def tearDown(self):
+        for patch in self.identity_server:
+            patch.stop()
+
+    def assertRefusedBeforeAnything(self, inputs, public=SIGN_UP):
+        stub = sign_up_model(public)
+        with self.assertRaises(RequestForbidden) as caught:
+            JAAQLModel.hold_anonymous_to_a_public_sign_up(stub, inputs)
+        self.assertEqual(HTTPStatus.FORBIDDEN, caught.exception.response_code)
+        stub.gate.assert_not_called()
+        return caught.exception.message
+
+    def test_the_anonymous_account_never_starts_a_reset_or_a_delete_of_a_public_name(self):
+        for kind in ["R", "D", None, "c"]:
+            with self.subTest(kind=kind):
+                self.assertIn("only a sign-up (C)", self.assertRefusedBeforeAnything({"application": "app", "name": "sign_up", "type": kind,
+                                                                                     "parameters": {"email": "victim@example.com"}}))
+        # And whatever queries.json says, the model's reset and delete refuse the anonymous account before the gate runs
+        stub = sign_up_model(dict(PUBLIC, security_events=[{"name": "sign_up", "type": "R"}, {"name": "sign_up", "type": "D"}]))
+        for start in [JAAQLModel.security_event__reset_user_password, JAAQLModel.security_event__delete_user]:
+            with self.subTest(start=start.__name__):
+                with self.assertRaises(RequestForbidden):
+                    start(stub, {"email": "victim@example.com", "parameters": {"email": "victim@example.com"}}, "anonymous-role",
+                          dict(SECURITY_EVENT, type="R"), is_the_anonymous_user=True)
+        stub.gate.assert_not_called()
+
+    def test_the_anonymous_account_starts_only_a_sign_up_its_public_frames_start(self):
+        for name in ["staff", "demo.insert", None]:
+            with self.subTest(name=name):
+                self.assertIn("may start only the sign-ups", self.assertRefusedBeforeAnything({"application": "app", "name": name, "type": "C"}))
+        # A manifest of BATON 1.20.48 named events among the procedures without their type: it starts none
+        self.assertRefusedBeforeAnything({"application": "app", "name": "sign_up", "type": "C"}, public=dict(PUBLIC, procedures=["sign_up"]))
+        self.assertRefusedBeforeAnything({"application": "app", "name": "sign_up", "type": "C"}, public=None)
+
+    def test_the_anonymous_account_starts_a_sign_up_of_the_loaded_application_whichever_it_names(self):
+        stub = sign_up_model()
+        for named in ["other", "app", None]:
+            inputs = {"application": named, "name": "sign_up", "type": "C"}
+            JAAQLModel.hold_anonymous_to_a_public_sign_up(stub, inputs)
+            self.assertEqual("app", inputs["application"])
+        self.assertRefusedBeforeAnything({"application": "app", "name": "sign_up", "type": "C", "database": "jaaql"})
+
+    def test_a_sign_up_for_an_address_with_a_user_runs_nothing_changes_nothing_and_answers_as_for_a_new_one(self):
+        inputs = {"application": "app", "name": "sign_up", "type": "C", "email": "someone@example.com",
+                  "parameters": {"email": "someone@example.com"}}
+        existing = sign_up_model(existing="their-user")
+        answered_existing = JAAQLModel.security_event__create_user(existing, dict(inputs), "anonymous-role", SECURITY_EVENT,
+                                                                   is_the_anonymous_user=True)
+        existing.gate.assert_not_called()
+        existing._kc_create_new_user.assert_not_called()
+        existing._kc_send_set_password_email.assert_not_called()
+        existing._create_jaaql_account_for_keycloak_user.assert_not_called()
+        new = sign_up_model()
+        with mock.patch.object(model, "fetch_account_from_username", side_effect=model.HttpSingletonStatusException("none", 0)):
+            answered_new = JAAQLModel.security_event__create_user(new, dict(inputs), "anonymous-role", SECURITY_EVENT,
+                                                                  is_the_anonymous_user=True)
+        new._create_jaaql_account_for_keycloak_user.assert_called_once_with(SECURITY_EVENT, "new-user", "someone@example.com", True)
+        new.gate.assert_called_once()
+        new._kc_create_new_user.assert_called_once_with("admin-token", "someone@example.com")
+        new._kc_send_set_password_email.assert_called_once_with("admin-token", "new-user")
+        # No password, subject or account in the answer, which is the same for both
+        self.assertEqual({"response": None}, answered_new)
+        self.assertEqual(answered_new, answered_existing)
+
+    def test_a_user_made_meanwhile_is_left_as_it_is(self):
+        stub = sign_up_model()
+        stub._kc_create_new_user = mock.Mock(return_value=None)
+        JAAQLModel.security_event__sign_up(stub, {"email": "someone@example.com", "parameters": {"email": "someone@example.com"}}, "anon",
+                                           SECURITY_EVENT)
+        stub._kc_send_set_password_email.assert_not_called()
+        stub._create_jaaql_account_for_keycloak_user.assert_not_called()
+
+
+class AnonymousStubModel(StubModel):
+    hold_anonymous_to_a_public_sign_up = JAAQLModel.hold_anonymous_to_a_public_sign_up
+
+    def __init__(self):
+        super().__init__(account="anonymous-role")
+        self.query_caches = dict(caches(SIGN_UP))
+        self.security_event__create_user = mock.Mock(return_value={"response": None})
+        self.security_event__reset_user_password = mock.Mock()
+        self.security_event__delete_user = mock.Mock()
+
+    def verify_auth_token(self, auth_token, ip_address):
+        return self.account, "anonymous", None, True, False
+
+    def verify_auth_token_threaded(self, auth_token, ip_address, complete):
+        complete.put((True, None, None))
+        return self.verify_auth_token(auth_token, ip_address)
+
+
+class TestSecurityEventRoute(SlowQueryCase):
+    # POST /security-event with the anonymous account's session, through the controller: what is refused is refused before the event is
+    # even looked up
+
+    def make_model(self):
+        return AnonymousStubModel()
+
+    def send(self, **body):
+        return self.post("/security-event", dict({"name": "sign_up", "type": "C", "parameters": {"email": "victim@example.com"},
+                                                  "explicit_types": {}}, **body), application=body.pop("application", "app"), bypass=False)
+
+    def test_a_reset_a_delete_or_another_event_is_refused_before_it_is_looked_up(self):
+        with mock.patch.object(controller_module, "security_event__select", side_effect=AssertionError("looked up")):
+            for body in [{"type": "R"}, {"type": "D"}, {"name": "staff"}, {"database": "jaaql"}]:
+                with self.subTest(body=body):
+                    self.assertEqual(HTTPStatus.FORBIDDEN, self.send(**body).status_code)
+        model_ = self.controller.model
+        for start in [model_.security_event__create_user, model_.security_event__reset_user_password, model_.security_event__delete_user]:
+            start.assert_not_called()
+
+    def test_a_sign_up_runs_in_the_loaded_application_whichever_it_names_as_the_anonymous_account(self):
+        looked_up = []
+        with mock.patch.object(controller_module, "security_event__select",
+                               side_effect=lambda connection, application, name, type: looked_up.append(application) or
+                               dict(SECURITY_EVENT, application=application)):
+            res = self.send(application="other")
+        self.assertEqual(HTTPStatus.OK, res.status_code, res.get_data(as_text=True))
+        self.assertEqual(["app"], looked_up)
+        self.assertTrue(self.controller.model.security_event__create_user.call_args.kwargs.get("is_the_anonymous_user"))
 
 
 class TestEmail(unittest.TestCase):

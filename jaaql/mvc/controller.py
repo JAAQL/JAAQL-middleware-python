@@ -146,18 +146,20 @@ class JAAQLController(BaseJAAQLController):
             if not isinstance(http_inputs[KEY__parameters], dict) or "email" not in http_inputs[KEY__parameters]:
                 raise HttpStatusException(ERR__security_event_parameters, HTTPStatus.BAD_REQUEST)
             if is_the_anonymous_user:
-                # Only a security event a public frame starts (jaaql/mvc/public_frames.py)
-                self.model.public_frames().check_procedure(http_inputs.get(KG__security_event__name))
+                # Only a sign-up (C) a public frame starts, of the application whose queries.json is loaded, before anything is looked up
+                # (JAAQLModel.hold_anonymous_to_a_public_sign_up)
+                self.model.hold_anonymous_to_a_public_sign_up(http_inputs)
             security_event = security_event__select(self.model.jaaql_lookup_connection, http_inputs[KEY__application],
                                                     name=http_inputs[KG__security_event__name],
                                                     type=http_inputs[KG__security_event__type])
             http_inputs["email"] = http_inputs[KEY__parameters]["email"]
+            anonymous = anonymous_only(is_the_anonymous_user)
             if security_event[KG__security_event__type] == SECURITY_EVENT_TYPE__create:
-                return self.model.security_event__create_user(http_inputs, account_id, security_event)
+                return self.model.security_event__create_user(http_inputs, account_id, security_event, **anonymous)
             elif security_event[KG__security_event__type] == SECURITY_EVENT_TYPE__delete:
-                return self.model.security_event__delete_user(http_inputs, account_id, security_event)
+                return self.model.security_event__delete_user(http_inputs, account_id, security_event, **anonymous)
             elif security_event[KG__security_event__type] == SECURITY_EVENT_TYPE__reset:
-                return self.model.security_event__reset_user_password(http_inputs, account_id, security_event)
+                return self.model.security_event__reset_user_password(http_inputs, account_id, security_event, **anonymous)
             else:
                 raise HttpStatusException("Invalid security event type")
 

@@ -123,6 +123,11 @@ ERR__accounts_refused = "Only jaaql or a superuser may create accounts"
 ERR__anonymous_database_refused = "the database, schema or role a query runs in"
 ERR__anonymous_secure_webhook = "call a secure webhook, which needs a signed-in person"
 ERR__anonymous_prepare = "prepare queries or read the database's domains"
+ERR__anonymous_event_refused = "The anonymous account may start only the sign-ups the application's public frames start, not %s"
+# What Keycloak's mail asks the owner of a new public sign-up's address to do: verify it, and choose a password
+KEYCLOAK__sign_up_actions = ["VERIFY_EMAIL", "UPDATE_PASSWORD"]
+# The answer to the anonymous account's sign-up, the same whether the address was new or not
+ANSWER__sign_up = {"response": None}
 FILE__secure_jaaql_rights = "secure_jaaql_rights.sql"
 FILE__install_super_user_exceptions = "02.install_super_user.exceptions.sql"
 FILE__configure_database = "configure_database_for_use_with_jaaql.sql"
@@ -2901,11 +2906,79 @@ WHERE
             client_sql=True,
         )
 
+    def hold_anonymous_to_a_public_sign_up(self, inputs: dict):
+        # The anonymous account starts only a sign-up (a create, C) a public frame starts, as queries.json names it with its type, and only in
+        # the application whose queries.json is loaded, whichever the request names: never a reset (R), which answers with the account's new
+        # password, nor a delete (D), nor anything a manifest without types names (BATON 1.20.48)
+        if inputs.get(KG__security_event__type) != SECURITY_EVENT__anonymous_type:
+            raise anonymous_refused(ERR__anonymous_route_refused % ("start a security event of type %s, only a sign-up (C)" %
+                                                                    _describe_rejected_value(inputs.get(KG__security_event__type))))
+        if (inputs.get(KG__security_event__name), SECURITY_EVENT__anonymous_type) not in self.public_frames().security_events:
+            raise anonymous_refused(ERR__anonymous_event_refused % _describe_rejected_value(inputs.get(KG__security_event__name)))
+        self._hold_anonymous_to_the_application(inputs)
+
+    def _kc_create_new_user(self, access_token: str, username: str) -> str | None:
+        # A Keycloak user for an address that has none, with no password and its address not yet verified; None when one exists already
+        # (also one made meanwhile), which is then left as it is
+        kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
+        kc_realm = os.environ["KEYCLOAK_REALM"]
+        r = requests.post(
+            f"{kc_base}/admin/realms/{kc_realm}/users",
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json={"username": username, "email": username, "enabled": True, "emailVerified": False},
+            timeout=20,
+        )
+        if r.status_code == HTTPStatus.CONFLICT.value:
+            return None
+        r.raise_for_status()
+        loc = r.headers.get("Location", "").rstrip("/")
+        return loc.split("/")[-1] if loc else self._kc_find_user_id_by_username(access_token, username)
+
+    def _kc_send_set_password_email(self, access_token: str, user_id: str) -> None:
+        # Keycloak mails the address a link through which its owner verifies it and sets their own password (execute-actions-email)
+        kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
+        kc_realm = os.environ["KEYCLOAK_REALM"]
+        r = requests.put(
+            f"{kc_base}/admin/realms/{kc_realm}/users/{user_id}/execute-actions-email",
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json=KEYCLOAK__sign_up_actions,
+            timeout=20,
+        )
+        if 200 <= r.status_code < 300:
+            return
+        print(f"Warning: Keycloak did not send a new account's set-password email: it answered {r.status_code}{_keycloak_error_message(r)}")
+        raise VerificationEmailNotSent()
+
+    def security_event__sign_up(self, inputs: dict, account_id: str, security_event: dict) -> Dict[str, Any]:
+        """
+        A sign-up a public frame starts, for the anonymous account (hold_anonymous_to_a_public_sign_up has checked it): for an address that
+        has no Keycloak user, the gate procedure runs as the anonymous account (one row), a Keycloak user is made with no password and its
+        address unverified, the JAAQL account as a create (C) makes one, and Keycloak mails the address a link to verify it and set a password
+        of the owner's own choosing. For an address that has a Keycloak user nothing runs and nothing changes on that user. Either way the
+        answer is the same, and it holds no password, no subject and no account: whoever sent it learns nothing about the address, nor gets a
+        credential of any account
+        """
+        username = inputs["email"]  # username == email
+        access_token = self._kc_get_token()
+        if not self._kc_find_user_id_by_username(access_token, username):
+            self._gate_run_singleton(inputs, account_id, security_event)
+            user_id = self._kc_create_new_user(access_token, username)
+            if user_id:
+                try:
+                    _ = fetch_account_from_username(self.jaaql_lookup_connection, username)
+                    should_create_user = False
+                except HttpSingletonStatusException:
+                    should_create_user = True
+                self._create_jaaql_account_for_keycloak_user(security_event, user_id, username, should_create_user)
+                self._kc_send_set_password_email(access_token, user_id)
+        return dict(ANSWER__sign_up)
+
     def security_event__reset_user_password(
             self,
             inputs: dict,
             account_id: str,
-            security_event: dict
+            security_event: dict,
+            is_the_anonymous_user: bool = False
     ) -> Dict[str, Any]:
         """
         Gate via DB procedure (must return exactly one row), then:
@@ -2915,6 +2988,9 @@ WHERE
         - end the user's JAAQL sessions,
         - return { temporary_password, response, subject }.
         """
+        if is_the_anonymous_user:
+            # Never, whatever queries.json says: the answer holds the account's new password (hold_anonymous_to_a_public_sign_up)
+            raise anonymous_refused(ERR__anonymous_route_refused % "start a reset")
         # 1) Gate (throws if fails)
         response_obj = self._gate_run_singleton(inputs, account_id, security_event)
 
@@ -2941,7 +3017,8 @@ WHERE
             self,
             inputs: dict,
             account_id: str,
-            security_event: dict
+            security_event: dict,
+            is_the_anonymous_user: bool = False
     ) -> Dict[str, Any]:
         """
         Gate via DB procedure (must return exactly one row), then:
@@ -2950,6 +3027,9 @@ WHERE
         - delete the Keycloak user (which ends its Keycloak sessions).
         Returns { response } (the singleton row from the gate).
         """
+        if is_the_anonymous_user:
+            # Never, whatever queries.json says (hold_anonymous_to_a_public_sign_up)
+            raise anonymous_refused(ERR__anonymous_route_refused % "start a delete")
         # 1) Gate (throws if fails)
         response_obj = self._gate_run_singleton(inputs, account_id, security_event)
 
@@ -3000,6 +3080,7 @@ WHERE
             inputs: dict,
             account_id: str,
             security_event: dict,
+            is_the_anonymous_user: bool = False
     ) -> Dict[str, Any]:
         """
         Executes the configured database function for the security event (must return exactly 1 row),
@@ -3022,6 +3103,9 @@ WHERE
             - HTTP errors from Keycloak (bubbles up).
         """
 
+        if is_the_anonymous_user:
+            # A public sign-up: never a reset of a user that exists, and never a password in the answer
+            return self.security_event__sign_up(inputs, account_id, security_event)
         # 1) Gate: run the configured DB procedure and require exactly one row
         response_obj = self._gate_run_singleton(inputs, account_id, security_event)
 
@@ -3057,6 +3141,18 @@ WHERE
             self._kc_set_temp_password(access_token, user_id, temp_pw)
 
         # 3) Create JAAQL account (postgres role) if it doesn't exist yet
+        new_account_id = self._create_jaaql_account_for_keycloak_user(security_event, user_id, username, should_create_user)
+
+        return {
+            "temporary_password": temp_pw,
+            "response": response_obj,
+            "subject": user_id,
+            "account_id": new_account_id
+        }
+
+    def _create_jaaql_account_for_keycloak_user(self, security_event: dict, user_id: str, username: str, should_create_user: bool):
+        # The JAAQL account (postgres role) of a Keycloak user a create (C) made, and its federation rows in the application's default
+        # database, unless the address has a JAAQL account already
         new_account_id = None
         if should_create_user:
             application = security_event[KG__security_event__application]
@@ -3123,12 +3219,7 @@ WHERE
                 except Exception as e:
                     print("Federation procedure (admin create user) skipped: " + slow_queries.loggable(e))
 
-        return {
-            "temporary_password": temp_pw,
-            "response": response_obj,
-            "subject": user_id,
-            "account_id": new_account_id
-        }
+        return new_account_id
 
     def handle_procedure(self, http_inputs: dict, is_the_anonymous_user: bool, auth_token: str, username: str, ip_address: str, account_id: str,
                          response: JAAQLResponse):
