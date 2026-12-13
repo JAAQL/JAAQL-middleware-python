@@ -1377,7 +1377,7 @@ WHERE
                                                account[KG__account__id], provider, tenant,
                                                id_payload.get('email'), sub, id_payload)
             except Exception as e:
-                print(slow_queries.without_personal(f"Federation procedure (existing-account re-link) skipped: {e}"))
+                print("Federation procedure (existing-account re-link) skipped: " + slow_queries.loggable(e))
 
         except HttpSingletonStatusException:
             # User does not exist, federate it
@@ -2991,7 +2991,7 @@ WHERE
                                                    new_account_id, provider, tenant,
                                                    username, user_id, {"email": username})
                 except Exception as e:
-                    print(slow_queries.without_personal(f"Federation procedure (admin create user) skipped: {e}"))
+                    print("Federation procedure (admin create user) skipped: " + slow_queries.loggable(e))
 
         return {
             "temporary_password": temp_pw,

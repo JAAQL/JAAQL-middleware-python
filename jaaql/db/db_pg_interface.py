@@ -496,7 +496,7 @@ class DBPGInterface(DBInterface):
                         if translated is not None:
                             raise translated
                         if isinstance(ex, InternalError):
-                            traceback.print_exc()
+                            slow_queries.print_exc()
                         raise ex
                     finally:
                         try:

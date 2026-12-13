@@ -1,6 +1,5 @@
 import string
 import time
-import traceback
 import random
 
 from decimal import Decimal
@@ -579,7 +578,7 @@ class InterpretJAAQL:
                             if provenance_savepoint:
                                 self.db_interface.execute_query_fetching_results(conn, "RELEASE SAVEPOINT __jaaql_provenance")
                         except Exception:
-                            traceback.print_exc()
+                            slow_queries.print_exc()
                             provenance_res = None
                             if provenance_savepoint:
                                 self.db_interface.execute_query_fetching_results(conn, "ROLLBACK TO SAVEPOINT __jaaql_provenance")

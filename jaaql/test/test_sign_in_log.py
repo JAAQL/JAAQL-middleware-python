@@ -417,8 +417,13 @@ class TestTheSignInLogAgainstPostgres(SignInLogCase):
         with psycopg.connect(self.test_uri, autocommit=True) as conn:
             conn.execute("DELETE FROM person")
             conn.execute("INSERT INTO person (name, email) VALUES ('Someone Else', %s)", [EMAIL])
-        cases = [("sil.unique", True, "DETAIL:  Key (email)=(<redacted>) already exists."),
-                 ("sil.unique", False, "DETAIL:  Key (email)=(<redacted>) already exists."),
+        # PostgreSQL's error is printed without its DETAIL, which quotes the address it refused (jaaql/utilities/logged_errors.py)
+        unique = ('duplicate key value violates unique constraint "person_email_key" (SQLSTATE 23505; schema public, table person, '
+                  'constraint person_email_key; in PL/pgSQL function "sil.unique"(character varying,character varying,character varying,'
+                  'character varying,character varying,character varying,character varying) line 3 at SQL statement; not logged: DETAIL, the '
+                  'rest of CONTEXT)')
+        cases = [("sil.unique", True, unique),
+                 ("sil.unique", False, unique),
                  ("sil.raises", True, "No person with the e-mail address <redacted> (<redacted>), subject <redacted>"),
                  ("sil.raises", False, "No person with the e-mail address <redacted> (<redacted>), subject <redacted>")]
         for procedure, known, said in cases:
@@ -433,6 +438,7 @@ class TestTheSignInLogAgainstPostgres(SignInLogCase):
                 logged = self.logged()
                 self.assertNothingPersonal(logged)
                 self.assertIn(said, logged)
+                self.assertNotIn("DETAIL:", logged)
                 # The database errors JAAQL logs, as a box has them
                 self.assertIn("Traceback (most recent call last):", logged)
                 self.assertNoReport()

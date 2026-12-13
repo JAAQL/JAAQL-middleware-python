@@ -85,13 +85,14 @@ class DBInterface(ABC):
         return False
 
     def log_warning(self, exc):
-        # Without a sign-in's claims, which a database error can quote (slow_queries.note_personal)
+        # A database error without the values it refused (logged_errors), and without a sign-in's claims, which a procedure's RAISE can
+        # quote (slow_queries.note_personal)
         if self.logging:
-            logging.warning(slow_queries.without_personal(str(exc)), exc_info=False)
+            logging.warning(slow_queries.loggable(exc), exc_info=False)
 
     def log_critical(self, exc):
         if self.logging:
-            logging.warning(slow_queries.without_personal(str(exc)), exc_info=False)
+            logging.warning(slow_queries.loggable(exc), exc_info=False)
 
     def __attempt_commit_rollback(self, conn, err, commit: bool = True):
         # Returns the commit failure rather than swallowing it. A failed commit means the transaction

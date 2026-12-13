@@ -691,8 +691,16 @@ elif [ "$IS_HTTPS" = "TRUE" ] && [ -d "$CERT_DIR" ] ; then
 fi
 
 # max_connections is given here, not only by jaaql.sql's ALTER SYSTEM: that takes effect at the next restart, so a fresh
-# cluster (a first boot, a release that wipes the database) ran at the default 100, which JAAQL's pools fill on their own
-docker-entrypoint.sh postgres -c max_connections=300 $(sh /pg_dev_settings.sh) &
+# cluster (a first boot, a release that wipes the database) ran at the default 100, which JAAQL's pools fill on their own.
+# log_error_verbosity=terse: PostgreSQL's own log, the container's output (a box's journal), writes a failed statement's
+# ERROR line and its STATEMENT, and no longer its DETAIL, HINT, QUERY or CONTEXT, which quote the values it refused
+# (Key (email)=(...), Failing row contains (...)), the statement a procedure EXECUTEd and a deadlock's statements; the client
+# still gets every field of the error, and JAAQL's own log names the constraint, table and column and where in a procedure it
+# failed (jaaql/utilities/logged_errors.py). log_lock_waits=on: a statement that waits for a lock longer than
+# deadlock_timeout (1 s) is logged with its STATEMENT, so the other statement of a deadlock is named again whenever it had
+# waited that long. Given on the command line, which no setting in postgresql.conf or postgresql.auto.conf outranks, so they
+# hold on a data directory an older image made as on a new one: the image never rewrites those files
+docker-entrypoint.sh postgres -c max_connections=300 -c log_error_verbosity=terse -c log_lock_waits=on $(sh /pg_dev_settings.sh) &
 
 # PID 1 is this shell, so the kernel discards any signal whose disposition is still the default:
 # a `docker stop` therefore waited out the full grace period and SIGKILLed the container, taking

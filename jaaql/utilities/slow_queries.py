@@ -29,7 +29,6 @@ import socket
 import sys
 import threading
 import time
-import traceback
 from collections import deque, OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -39,7 +38,7 @@ from urllib.parse import urlsplit
 from jaaql.constants import ENVIRON__sentinel_slow_query_seconds, SLOW_QUERY__default_seconds, SLOW_QUERY__repeat_seconds, \
     SLOW_QUERY__max_reports_per_hour, SLOW_QUERY__max_reports_per_account_per_hour, SLOW_QUERY__max_tracked_queries, \
     SLOW_QUERY__redacted_key, SLOW_QUERY__unreported_without_application, REGEX__dmbs_procedure_name, KEY__application, VERSION
-from jaaql.utilities import sentinel
+from jaaql.utilities import logged_errors, sentinel
 
 WARN__threshold = "WARNING: %s=%r is not a number of seconds, using %s"
 ERR__report_failed = "Slow query report failed: %s: %s"
@@ -216,9 +215,15 @@ def without_personal(text: str) -> str:
 
 
 def print_exc():
-    # traceback.print_exc(), without the personal values the request has noted: a database error quotes the values it refused (DETAIL: Key
-    # (email)=(...)), a procedure's RAISE the ones it was given
-    sys.stderr.write(without_personal(traceback.format_exc()))
+    # traceback.print_exc(), with a database error shown without the values it refused (DETAIL: Key (email)=(...), Failing row contains
+    # (...): jaaql/utilities/logged_errors.py) and without the personal values the request has noted, which a procedure's RAISE can quote
+    sys.stderr.write(without_personal(logged_errors.format_exc()))
+
+
+def loggable(ex) -> str:
+    # str(ex) as JAAQL prints it: a database error without the values it refused (logged_errors), and without the personal values the
+    # request has noted
+    return without_personal(logged_errors.loggable(ex))
 
 
 def _without(text: str, values) -> str:

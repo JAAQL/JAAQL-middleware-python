@@ -229,7 +229,7 @@ class JAAQLController(BaseJAAQLController):
             except Exception as e:
                 # Without the person's claims, which a failure past the ID token can quote (slow_queries.note_personal)
                 slow_queries.print_exc()
-                print(slow_queries.without_personal(f"OIDC code exchange failed: {e}"))
+                print("OIDC code exchange failed: " + slow_queries.loggable(e))
                 # Swallowed into the redirect, so seen here as any failed request would be: a server-side failure is reported, never a refused
                 # login (jaaql/utilities/server_errors.py)
                 server_errors.request_failed(e, ENDPOINT__oidc_get_token, self.model.has_installed, answered=ANSWERED__oidc_exchange)
@@ -293,8 +293,7 @@ class JAAQLController(BaseJAAQLController):
             except HttpStatusException:
                 raise
             except Exception as ex:
-                import traceback
-                traceback.print_exc()
+                slow_queries.print_exc()
                 raise HttpStatusException(str(ex))
             ins_error = (
                 "insert into error (location, source_file, user_agent, ip_address, error_condensed, stacktrace, "
@@ -310,8 +309,7 @@ class JAAQLController(BaseJAAQLController):
                     ROLE__dba, as_objects=True, singleton=True, server_authored_query=True
                 )
             except Exception as ex:
-                import traceback
-                traceback.print_exc()
+                slow_queries.print_exc()
                 raise HttpStatusException(str(ex))
             try:
                 self.model.submit(
@@ -325,5 +323,4 @@ class JAAQLController(BaseJAAQLController):
             except Exception:
                 # The report is stored (the INSERT has committed): an error answer would only make the reporter send it again, as a
                 # second row, so the alert's failure is logged and the report answered as stored
-                import traceback
-                traceback.print_exc()
+                slow_queries.print_exc()
