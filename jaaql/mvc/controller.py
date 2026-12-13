@@ -14,7 +14,8 @@ from jaaql.db.db_interface import DBInterface
 from flask import request
 import queue
 
-from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_OIDC_LOGOUT
+from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_OIDC_LOGOUT, COOKIE_JAAQL_AUTH
+from monitor.main import HEADER__security
 from jaaql.interpreter.interpret_jaaql import KEY_query, KEY_parameters
 from jaaql.utilities import server_errors, sentinel_ingest, slow_queries
 from jaaql.utilities.server_errors import ANSWERED__oidc_exchange
@@ -46,9 +47,11 @@ class JAAQLController(BaseJAAQLController):
         def fetch_oauth_cookie(http_inputs: dict, ip_address: str, response: JAAQLResponse):
             self.model.get_auth_token(**http_inputs, ip_address=ip_address, response=response, cookie=True, is_refresh=False)
 
+        # A sign-out ends the session of the token it is sent with on the server too (jaaql/mvc/ended_sessions.py): the cookie, or the
+        # Authentication-Token header of a tool logged in by /oauth/token
         @self.publish_route('/logout-cookie', DOCUMENTATION__logout_cookie, refuses_other_sites=True)
         def fetch_oauth_cookie(response: JAAQLResponse):
-            self.model.logout_cookie(response)
+            self.model.logout_cookie(response, request.cookies.get(COOKIE_JAAQL_AUTH), request.headers.get(HEADER__security))
 
         @self.publish_route('/oauth/refresh-cookie', DOCUMENTATION__oauth_refresh)
         def refresh_oauth_cookie(auth_token_for_refresh: str, ip_address: str, response: JAAQLResponse):
@@ -268,14 +271,15 @@ class JAAQLController(BaseJAAQLController):
         def begin_oidc_logout(http_inputs: dict, response: JAAQLResponse):
             # inputs: application, tenant, provider, optional schema, redirect_uri, optional id_token_hint
             self.model.begin_oidc_logout(http_inputs, response, request.cookies.get(COOKIE_OIDC_ID_TOKEN),
-                                         started_on_the_site=cross_site.started_on_the_site(request.headers))
+                                         started_on_the_site=cross_site.started_on_the_site(request.headers),
+                                         session_token=request.cookies.get(COOKIE_JAAQL_AUTH))
 
         @self.publish_route(ENDPOINT__oidc_post_logout, DOCUMENTATION__oidc_post_logout, answers_head=False)
         def finish_oidc_logout(http_inputs: dict, response: JAAQLResponse):
             # KC returns ?state=... here; the logout state cookie (SameSite=Strict) comes along only when the sign-out started on the site
             self.model.finish_oidc_logout(
                 {"state": http_inputs["state"], "logout_cookie": request.cookies.get(COOKIE_OIDC_LOGOUT),
-                 "started_on_the_site": cross_site.started_on_the_site(request.headers)},
+                 "started_on_the_site": cross_site.started_on_the_site(request.headers), "session_token": request.cookies.get(COOKIE_JAAQL_AUTH)},
                 response
             )
 

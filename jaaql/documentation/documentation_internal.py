@@ -627,7 +627,9 @@ DOCUMENTATION__oidc_begin_logout = SwaggerDocumentation(
 		            "Otherwise, as when a page on another site sends the browser here, nothing is cleared here, and /api/oidc/post-logout clears "
 		            "the app session only if the logout state cookie comes back to it, which a browser sends only when the sign-out started on "
 		            "the site or the OP's question was answered there, never at the end of a chain a page on another site started, even when "
-		            "the OP had no session and so asked nothing" + DESCRIPTION__head_refused,
+		            "the OP had no session and so asked nothing. Where the app session is cleared, its session ends on the server too: every "
+		            "token of it (the jaaql_auth cookie's value, copies of it and tokens refreshed from it) is refused from then on, on every "
+		            "route and at a refresh" + DESCRIPTION__head_refused,
 		method=REST__GET,
 		arguments=[
 			ARG_RES__tenant,
@@ -654,7 +656,9 @@ DOCUMENTATION__oidc_post_logout = SwaggerDocumentation(
 		            "Only when the logout state cookie (oidc_logout) came with the request and holds the same state (the sign-out started on "
 		            "the site itself, or the OP's question was answered there), and Sec-Fetch-Site is same-origin or none or absent, does it "
 		            "also delete that cookie and clear the app session and the oidc_id_token cookie; otherwise, as at the end of a chain a "
-		            "page on another site or another host started, the person lands on the app still signed in. A state that is not one /api/oidc/logout signed, or has expired, is answered 400"
+		            "page on another site or another host started, the person lands on the app still signed in. Where it clears the app "
+		            "session, its session ends on the server too: every token of it is refused from then on, on every route and at a refresh. "
+		            "A state that is not one /api/oidc/logout signed, or has expired, is answered 400"
 		            + DESCRIPTION__head_refused,
 		method=REST__GET,
 		arguments=SwaggerArgumentResponse(

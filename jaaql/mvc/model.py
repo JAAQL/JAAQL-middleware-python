@@ -64,6 +64,7 @@ from jaaql.mvc.public_frames import PublicFrames, anonymous_refused, grant_publi
     ERR__anonymous_route_refused, ERR__anonymous_sql_refused, ERR__anonymous_procedure_refused, SECURITY_EVENT__anonymous_type
 from jaaql.mvc.jaaql_database_rights import SharedFlag, jaaql_database_guard, LOCK__secure_jaaql_database, SECURE__lock_timeout, \
     SECURE__retry_seconds, QUERY__jaaql_database_state, LINE__secured, ERR__still_open, LINE__unsecured
+from jaaql.mvc import ended_sessions
 
 PREPARE__concurrency = 6
 
@@ -1350,10 +1351,12 @@ WHERE
 
         sub = id_payload.get("sub")
 
+        # A session of its own, which a refresh asks Keycloak about (jaaql/mvc/ended_sessions.py): its user, and when it issued this sign-in
         account, address = self._federate_and_issue_jwt(
             sub, provider, tenant, id_payload, ip_address, response,
             application=application, schema=oidc_state["schema"],
-            database_user_registry=database_user_registry
+            database_user_registry=database_user_registry,
+            session=ended_sessions.new_session(sub, id_payload.get("iat"))
         )
 
         # Kept for the sign-out, which sends it to the identity provider as id_token_hint (begin_oidc_logout)
@@ -1411,7 +1414,7 @@ WHERE
         print("Federated user")
 
     def _federate_and_issue_jwt(self, sub, provider, tenant, id_payload, ip_address, response,
-                                application=None, schema=None, database_user_registry=None):
+                                application=None, schema=None, database_user_registry=None, session: dict = None):
         # The person's subject id and claims: nothing printed or reported for the rest of the sign-in shows them, whatever fails on the way
         # (the account's creation, the federation procedure, the verification email)
         slow_queries.note_personal(sub, *[value for claim, value in id_payload.items() if claim not in ID_TOKEN__protocol_claims])
@@ -1508,7 +1511,8 @@ WHERE
             KEY__ip_id: str(address),
             KEY__created: datetime.now().isoformat(),
             KEY__is_the_anonymous_user: False,
-            KEY__remember_me: True
+            KEY__remember_me: True,
+            **(session or ended_sessions.new_session())
         }
 
         if response is not None:
@@ -1658,9 +1662,11 @@ WHERE
         attributes[COOKIE_ATTR_MAX_AGE] = str(self.oidc_login_expiry_ms // 1000)
         return attributes
 
-    def _end_oidc_application_session(self, response: JAAQLResponse):
-        # Deletes the session cookie and the kept ID token, each under the Path it was set with (the session cookie's is /api in the
+    def _end_oidc_application_session(self, response: JAAQLResponse, session_token: str = None):
+        # Ends the session of the session cookie on the server (jaaql/mvc/ended_sessions.py), so that a copy of it is refused from now on, and
+        # deletes the session cookie and the kept ID token, each under the Path it was set with (the session cookie's is /api in the
         # container): a deletion without one is filed under the folder of the request, /api/oidc, and leaves the cookie
+        self.end_sessions(session_token)
         response.delete_cookie(COOKIE_JAAQL_AUTH, self.is_https, path=get_cookie_attrs(self.vigilant_sessions, False, self.is_container)[COOKIE_ATTR_PATH])
         response.delete_cookie(COOKIE_OIDC_ID_TOKEN, self.is_https, path=self._oidc_logout_path())
 
@@ -1975,7 +1981,10 @@ WHERE
             with _raw_cursor(conn) as cursor:
                 cursor.execute("SET LOCAL lock_timeout = '" + SECURE__lock_timeout + "'")
                 cursor.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK__secure_jaaql_database,))
-            for script in (FILE__configure_database, FILE__install_super_user_exceptions, FILE__secure_jaaql_rights):
+            # ended_sessions.sql: the table of signed-out sessions (jaaql/mvc/ended_sessions.py), which the token check reads, made where it is
+            # missing and kept to the jaaql role, so that a box is never open without it
+            for script in (FILE__configure_database, FILE__install_super_user_exceptions, FILE__secure_jaaql_rights,
+                           ended_sessions.FILE__ended_sessions):
                 _, err = interface.execute_script_file(conn, join(get_jaaql_root(), DIR__scripts, script), commit=False)
                 if err is not None:
                     raise err
@@ -2343,8 +2352,8 @@ WHERE
 
         if decoded[KEY__username] != USERNAME__anonymous:
             try:
-                account = fetch_account_from_id(self.jaaql_lookup_connection, decoded[KEY__account_id], singleton_code=HTTPStatus.UNAUTHORIZED,
-                                                singleton_message=ERR__invalid_token)
+                # The session's account, and whether the session was signed out (jaaql/mvc/ended_sessions.py), in one query
+                account = ended_sessions.session_account(self.jaaql_lookup_connection, decoded, ERR__invalid_token)
                 if (decoded[KEY__password] is not None and decoded[KEY__password] != "None") and account[KG__account__api_key] != decoded[KEY__password]:
                     raise HttpSingletonStatusException(ERR__invalid_token, HTTPStatus.UNAUTHORIZED)
             except HttpSingletonStatusException:
@@ -2364,8 +2373,50 @@ WHERE
         if datetime.fromisoformat(decoded[KEY__created]) + timedelta(milliseconds=self.refresh_expiry_ms) < datetime.now():
             raise UserUnauthorized()
 
+        # The token issued goes on with the session of the one refreshed, unless that session was signed out (jaaql/mvc/ended_sessions.py). A
+        # token issued before sessions had an id is not refreshed: its holder signs in again. get_auth_token then checks the address and asks
+        # whether the session ended since at the account itself (_session_ended_since)
+        if not ended_sessions.is_anonymous(decoded):
+            if ended_sessions.KEY__session not in decoded or ended_sessions.has_ended(self.jaaql_lookup_connection, decoded):
+                raise UserUnauthorized()
+            ended_sessions.purge(self.jaaql_lookup_connection)
+
         return self.get_auth_token(decoded[KEY__username], ip_address, cookie=cookie, remember_me=remember_me, response=response, is_refresh=True, account_id=
-                                   decoded[KEY__account_id])
+                                   decoded[KEY__account_id], refreshed=decoded)
+
+    def ended_session_kept_for_ms(self) -> int:
+        return ended_sessions.kept_for_ms(self.token_expiry_ms, self.refresh_expiry_ms)
+
+    def end_sessions(self, *tokens) -> int:
+        """
+        Ends the session of each token (jaaql/mvc/ended_sessions.py), for a sign-out: from now on every token of it is refused, on every route
+        and at a refresh, in every worker. The anonymous account's, and a token JAAQL did not sign, end nothing
+        """
+        if not any(tokens):
+            return 0
+        return ended_sessions.end(self.jaaql_lookup_connection, self.vault.get_obj(VAULT_KEY__jwt_crypt_key), JWT_PURPOSE__oauth, tokens,
+                                  self.ended_session_kept_for_ms())
+
+    def _session_ended_since(self, refreshed: dict, account: dict):
+        """
+        Why the session of a token being refreshed has ended at its account since it began, or None: the account's api_key (the password of an
+        account made through /accounts) is no longer the one the token carries, which the token check already refuses on every route; or, for
+        a session that began with a sign-in through Keycloak, Keycloak ended it (ended_sessions.identity_provider_verdict, None also when
+        Keycloak cannot be asked), asked on the backchannel host in the realm of the registry the account signed in with
+        """
+        if refreshed.get(KEY__password) not in (None, "None") and account[KG__account__api_key] != refreshed[KEY__password]:
+            return "the account's password was changed"
+        user = refreshed.get(ended_sessions.KEY__identity_provider_user)
+        if not user or self.use_easyauth:
+            return None
+        try:
+            discovery_url = user_registry__select(self.jaaql_lookup_connection, account[KG__account__provider],
+                                                  account[KG__account__tenant])[KG__user_registry__discovery_url]
+        except HttpSingletonStatusException:
+            return None
+        return ended_sessions.identity_provider_verdict(_keycloak_backchannel_origin(discovery_url), ended_sessions.realm_of(discovery_url), user,
+                                                        refreshed.get(ended_sessions.KEY__identity_provider_issued_at),
+                                                        lambda: self._kc_get_token(timeout=ended_sessions.TIMEOUT__identity_provider))
 
     def get_bypass_user(self, username: str, ip_address: str, provider: str = None, tenant: str = None):
         account = fetch_account_from_username(self.jaaql_lookup_connection, username, singleton_code=HTTPStatus.UNAUTHORIZED)
@@ -2379,7 +2430,10 @@ WHERE
 
         return account[KG__account__id], address
 
-    def logout_cookie(self, response: JAAQLResponse):
+    def logout_cookie(self, response: JAAQLResponse, *session_tokens):
+        # The session of the token it was sent with (the cookie, or the Authentication-Token header) ends on the server too, not only in this
+        # browser: a copy of it taken before is refused from now on
+        self.end_sessions(*session_tokens)
         response.delete_cookie(COOKIE_JAAQL_AUTH, self.is_https)
 
     def signed_in_account(self, account_id: str, is_the_anonymous_user: bool, response: JAAQLResponse):
@@ -2398,8 +2452,10 @@ WHERE
         self,
         username: str, ip_address: str, password: str = None,
         response: JAAQLResponse = None, remember_me: bool = False, cookie: bool = False,
-        is_refresh=False, account_id: str = None
+        is_refresh=False, account_id: str = None, refreshed: dict = None
     ):
+        # refreshed: the token a refresh refreshes, whose session the token issued carries on (jaaql/mvc/ended_sessions.py); a log-in starts a
+        # session of its own
         incorrect_credentials = False
         account = None
         encrypted_salted_ip_address = None
@@ -2440,6 +2496,13 @@ WHERE
         if incorrect_credentials:
             raise UserUnauthorized()
 
+        if refreshed is not None and not ended_sessions.is_anonymous(refreshed):
+            ended_since = self._session_ended_since(refreshed, account)
+            if ended_since:
+                ended_sessions.end_decoded(self.jaaql_lookup_connection, refreshed, self.ended_session_kept_for_ms())
+                print("A refresh was refused and its session ended: " + ended_since)
+                raise UserUnauthorized()
+
         self._check_email_confirmation_grace_period(account, email=username)
 
         address = execute_supplied_statement_singleton(self.jaaql_lookup_connection,
@@ -2456,7 +2519,8 @@ WHERE
             KEY__ip_id: str(address),
             KEY__created: datetime.now().isoformat(),
             KEY__is_the_anonymous_user: username == USERNAME__anonymous,
-            KEY__remember_me: remember_me
+            KEY__remember_me: remember_me,
+            **((ended_sessions.carried(refreshed) if refreshed else None) or ended_sessions.new_session())
         }
 
         if response is not None:
@@ -2616,7 +2680,7 @@ WHERE
 
     from typing import Any, Dict
 
-    def _kc_get_token(self) -> str:
+    def _kc_get_token(self, timeout=20) -> str:
         kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
         kc_client_id = os.environ.get("KEYCLOAK_REALM_ADMIN_ID", "admin")
         kc_client_secret = self.vault.get_obj(VAULT_KEY__keycloak_realm_admin_secret) \
@@ -2630,7 +2694,7 @@ WHERE
                 "client_id": kc_client_id,
                 "client_secret": kc_client_secret,
             },
-            timeout=20,
+            timeout=timeout,
         )
         resp.raise_for_status()
         return resp.json()["access_token"]
@@ -3773,7 +3837,8 @@ WHERE
             return False
         return True
 
-    def begin_oidc_logout(self, inputs: dict, response: JAAQLResponse, id_token_cookie: str = None, started_on_the_site: bool = True):
+    def begin_oidc_logout(self, inputs: dict, response: JAAQLResponse, id_token_cookie: str = None, started_on_the_site: bool = True,
+                          session_token: str = None):
         """
 		Start RP-initiated logout: clear app cookies (when the kept ID token came with the request), set the logout state cookie (Strict), and
 		302 to OP end-session.
@@ -3785,12 +3850,17 @@ WHERE
 			- optional: "id_token_hint" (if you persisted the ID token)
 		id_token_cookie: the oidc_id_token cookie the code exchange set, the hint when the inputs carry none
 		started_on_the_site: False when the browser says a page on another site or another host started the request (jaaql/mvc/cross_site.py)
+		session_token: the session cookie (jaaql_auth), whose session ends on the server where the application's session ends here
 		"""
         # In EasyAuth mode, redirect to Azure's built-in logout endpoint
         if self.use_easyauth:
             application = application__select(self.jaaql_lookup_connection, inputs[KEY__application])
             redirect_uri = inputs.get(KEY__redirect_uri, "")
             post_logout_url = application[KG__application__base_url] + "/" + redirect_uri
+            # The session cookie, which every request with it is served on without asking Azure again, ends here too, on the server as well,
+            # when the sign-out was started on the application's own pages (as below)
+            if started_on_the_site:
+                self._end_oidc_application_session(response, session_token)
             response.set_cookie(COOKIE_LOGIN_MARKER, value="", is_https=self.is_https, attributes=get_sloppy_cookie_attrs())
             response.response_code = HTTPStatus.FOUND
             response.raw_headers["Location"] = "/.auth/logout?post_logout_redirect_uri=" + urllib.parse.quote(post_logout_url)
@@ -3853,7 +3923,7 @@ WHERE
         # one click
         on_the_site = bool(id_token_cookie) and started_on_the_site
         if on_the_site:
-            self._end_oidc_application_session(response)
+            self._end_oidc_application_session(response, session_token)
         # Optional: clear the UI helper marker
         response.set_cookie(COOKIE_LOGIN_MARKER, value="", is_https=self.is_https, attributes=get_sloppy_cookie_attrs())
 
@@ -3893,8 +3963,9 @@ WHERE
         """
         Handle the OP redirect after logout: 302 to the final URL in the state it hands back, ending the application's session too when the
         logout state cookie came with it, holding that same state, on a return that started on the site.
-        inputs: 'state' (the query parameter), 'logout_cookie' (the oidc_logout cookie, if the browser sent it) and 'started_on_the_site' (False
-        when the browser says a page on another site or another host started the chain, jaaql/mvc/cross_site.py; True when absent)
+        inputs: 'state' (the query parameter), 'logout_cookie' (the oidc_logout cookie, if the browser sent it), 'started_on_the_site' (False
+        when the browser says a page on another site or another host started the chain, jaaql/mvc/cross_site.py; True when absent) and
+        'session_token' (the session cookie, whose session ends on the server with the application's session)
         """
         state = inputs.get("state")
         logout_state = crypt_utils.jwt_decode(self.vault.get_obj(VAULT_KEY__jwt_crypt_key), state, JWT_PURPOSE__oidc_logout) if state else None
@@ -3911,7 +3982,7 @@ WHERE
         logout_cookie = inputs.get("logout_cookie")
         if logout_cookie and hmac.compare_digest(logout_cookie.encode(), state.encode()) and inputs.get("started_on_the_site", True):
             response.delete_cookie(COOKIE_OIDC_LOGOUT, self.is_https, path=logout_state.get("path") or "/api" + ENDPOINT__oidc_post_logout)
-            self._end_oidc_application_session(response)
+            self._end_oidc_application_session(response, inputs.get("session_token"))
 
         # Redirect to the place the app wanted to land after logout
         response.response_code = HTTPStatus.FOUND

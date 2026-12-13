@@ -111,7 +111,8 @@ class CrossSiteCase(ServerErrorCase):
         stub.refresh_expiry_ms = 604800000
         stub.use_oidc_basic = True
         for name in ["get_auth_token", "logout_cookie", "begin_oidc_logout", "finish_oidc_logout", "_end_oidc_application_session",
-                     "_oidc_logout_path", "_oidc_logout_state_cookie_attrs", "_is_usable_id_token_hint", "_end_identity_provider_session"]:
+                     "_oidc_logout_path", "_oidc_logout_state_cookie_attrs", "_is_usable_id_token_hint", "_end_identity_provider_session",
+                     "end_sessions", "ended_session_kept_for_ms"]:
             self.quiet.enter_context(mock.patch.object(stub, name, getattr(JAAQLModel, name).__get__(stub), create=True))
         # What the sign-out posts to the identity provider itself (the hint, in the body of a request to its end-session endpoint)
         self.posted = []

@@ -20,6 +20,7 @@ import json
 import os
 import unittest
 from datetime import datetime
+from http import HTTPStatus
 from unittest import mock
 
 import psycopg
@@ -31,7 +32,7 @@ from jaaql.db.db_pg_interface import DBPGInterface
 from jaaql.db.db_utils import create_interface
 from jaaql.exceptions.http_status_exception import HttpSingletonStatusException
 from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized
-from jaaql.mvc import base_controller, model
+from jaaql.mvc import base_controller, model, ended_sessions
 from jaaql.mvc.base_model import VAULT_KEY__jwt_crypt_key
 from jaaql.mvc.exception_queries import create_account, fetch_account_from_id, KEY__account_id
 from jaaql.mvc.generated_queries import account__select
@@ -56,6 +57,8 @@ CRYPT_KEY = b"k" * 32
 SALT = "repeatable-salt"
 TEST_DATABASE = "jaaql_test_signed_in"
 TEST_ROLE_PREFIX = "jaaql_test_signed_in_"
+# The token check's one query, before any test stands in for it
+SESSION_ACCOUNT = ended_sessions.session_account
 
 
 def row(account_id, username=None, email=None, sub=None):
@@ -80,6 +83,7 @@ class SignedInCase(ServerErrorCase):
         self.quiet.enter_context(mock.patch.object(self.model, "signed_in_account", JAAQLModel.signed_in_account.__get__(self.model), create=True))
         self.quiet.enter_context(mock.patch.object(self.model, "get_db_crypt_key", lambda: CRYPT_KEY, create=True))
         self.quiet.enter_context(mock.patch.object(model, "fetch_account_from_id", side_effect=self.fetch_account))
+        self.quiet.enter_context(mock.patch.object(model.ended_sessions, "session_account", side_effect=self.session_account))
         self.quiet.enter_context(mock.patch.object(model, "account__select", side_effect=self.select_account))
 
     def fetch_account(self, connection, account_id, singleton_code=None, singleton_message=None):
@@ -87,6 +91,10 @@ class SignedInCase(ServerErrorCase):
         if account_id not in self.account_rows:
             raise HttpSingletonStatusException(singleton_message or "account does not exist", singleton_code)
         return self.account_rows[account_id]
+
+    def session_account(self, connection, decoded, invalid_token_message):
+        # verify_auth_token's one query: the session's account (never signed out here, jaaql/test/test_ended_sessions.py does that)
+        return self.fetch_account(connection, decoded[KEY__account_id], HTTPStatus.UNAUTHORIZED, invalid_token_message)
 
     def select_account(self, connection, encryption_key, account_id):
         self.read.append(account_id)
@@ -228,6 +236,7 @@ class TestSignedInAccountAgainstPostgres(SignedInCase):
             conn.execute("CREATE TABLE identity_provider_service (name text PRIMARY KEY, requires_email_verification boolean)")
             conn.execute("INSERT INTO identity_provider_service VALUES ('keycloak', false)")
             conn.execute(statement_of("04.install_jaaql_data_structures.generated.sql", r"create table account \(.*?\);"))
+            conn.execute(statement_of("ended_sessions.sql", r"CREATE TABLE public\.ended_session \(.*?\);"))
             conn.execute(statement_of("02.install_super_user.exceptions.sql",
                                       r"create (?:or replace )?function create_account\(.*?\$\$ language plpgsql SECURITY DEFINER;"))
 
@@ -249,6 +258,7 @@ class TestSignedInAccountAgainstPostgres(SignedInCase):
         super().setUp()
         # The real lookups, on the scratch database
         self.quiet.enter_context(mock.patch.object(model, "fetch_account_from_id", fetch_account_from_id))
+        self.quiet.enter_context(mock.patch.object(model.ended_sessions, "session_account", SESSION_ACCOUNT))
         self.quiet.enter_context(mock.patch.object(model, "account__select", self.real_select))
         self.interface = create_interface(CONFIG, self.address, self.port, TEST_DATABASE, self.pool_user, self.password)
         self.model.jaaql_lookup_connection = self.interface

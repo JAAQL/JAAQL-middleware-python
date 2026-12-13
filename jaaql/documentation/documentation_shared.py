@@ -133,8 +133,11 @@ DOCUMENTATION__logout_cookie = SwaggerDocumentation(
     security=False,
     methods=SwaggerMethod(
         name="OAuth Logout Cookie",
-        description="Deletes the jaaql_auth cookie, ending the browser's session with JAAQL (not with an identity provider: that is "
-                    "/oidc/logout). A request a page on another site or another host sent (Sec-Fetch-Site: cross-site, or same-site with an Origin "
+        description="Deletes the jaaql_auth cookie and ends its session with JAAQL on the server (not with an identity provider: that is "
+                    "/oidc/logout): the session of the jaaql_auth cookie and of the Authentication-Token header the request carries, so that "
+                    "every token of that session, copies taken before and tokens refreshed from it included, is refused from then on, on every "
+                    "route and at a refresh. Other sessions of the same account are not touched; the anonymous account's are never recorded. "
+                    "A request a page on another site or another host sent (Sec-Fetch-Site: cross-site, or same-site with an Origin "
                     "naming another host, or from a browser that does not send that header an Origin naming another host than the request's "
                     "Host, or null) is answered 403 and deletes nothing",
         method=REST__POST,
@@ -147,7 +150,11 @@ DOCUMENTATION__oauth_refresh = SwaggerDocumentation(
     security=False,
     methods=SwaggerMethod(
         name="OAuth Refresh Token",
-        description="Refresh your token",
+        description="Refresh your token: a new token of the same session. Refused (401) for a session that was signed out, for a token "
+                    "issued before sessions had an id (sign in again), for a session of an account whose password (api_key) was changed "
+                    "since, and for a session that began with a sign-in through Keycloak which Keycloak has ended since (the account deleted, "
+                    "disabled or signed out there, its password changed, or every session of the realm signed out). /oauth/refresh-cookie "
+                    "answers the same, with the new token in the jaaql_auth cookie",
         method=REST__POST,
         response=RES__oauth_token
     )

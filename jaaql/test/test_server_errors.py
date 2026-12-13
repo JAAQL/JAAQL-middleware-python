@@ -48,7 +48,7 @@ from jaaql.db.db_utils import create_interface, execute_supplied_statement
 from jaaql.exceptions.http_status_exception import HttpStatusException
 from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized
 from jaaql.interpreter.interpret_jaaql import InterpretJAAQL
-from jaaql.mvc import model, handmade_queries, exception_queries
+from jaaql.mvc import model, handmade_queries, exception_queries, ended_sessions
 from jaaql.mvc.exception_queries import QUERY__fetch_application_schemas, KEY__is_default, KG__application_schema__application
 from jaaql.mvc.generated_queries import KG__application_schema__name, KG__application__is_live
 from jaaql.mvc.model import JAAQLModel
@@ -1166,8 +1166,9 @@ class TestTheVerifier(ServerErrorCase):
         self.assertEqual(PUBLIC_URL + " (auth-verification)", body["location"])
         self.assertEqual(SOURCE_SYSTEM, body["source_system"])
         self.assertEqual("JAAQL/" + VERSION, body["user_agent"])
-        line = line_of(exception_queries.fetch_account_from_id, "execute_supplied_statement")
-        self.assertEqual(["jaaql/mvc/exception_queries.py", line], [body["source_file"], body["file_line_number"]])
+        # The token check's one query: the session's account, and whether the session was signed out (jaaql/mvc/ended_sessions.py)
+        line = line_of(ended_sessions.session_account, "execute_supplied_statement_singleton")
+        self.assertEqual(["jaaql/mvc/ended_sessions.py", line], [body["source_file"], body["file_line_number"]])
         trace = body["stacktrace"]
         self.assertIn("\nAnswered: 422 to the request waiting for this verification\n", trace)
         self.assertIn("\nBackground: auth-verification on " + PUBLIC_URL + "\n", trace)
