@@ -1,4 +1,4 @@
-create function create_account(
+create or replace function create_account(
     username text, sub text, provider text = NULL, tenant text = NULL,
     email text = NULL, api_key text = NULL, attach_as postgres_role = NULL,
     already_exists boolean = false, allow_already_exists boolean = false
@@ -40,13 +40,17 @@ BEGIN
 
     -- Always grant registered so users have DB access during confirmation grace period.
     -- The Python layer enforces the grace period check at token issue/refresh time.
-    EXECUTE 'GRANT registered TO ' || quote_ident(account_id);
+    -- Never to the anonymous account, the log-in of BATON's public frames that anyone on the internet holds: registered is every person's
+    -- right to the application, and the account gets only what its public frames use (jaaql/mvc/public_frames.py)
+    IF create_account.username IS DISTINCT FROM 'anonymous' THEN
+        EXECUTE 'GRANT registered TO ' || quote_ident(account_id);
+    END IF;
 
     return account_id;
 END
 $$ language plpgsql SECURITY DEFINER;
 
-create function mark_account_registered(id postgres_role) returns void as
+create or replace function mark_account_registered(id postgres_role) returns void as
 $$
 DECLARE
     has_unconfirmed BOOLEAN;
@@ -71,7 +75,7 @@ BEGIN
         AND member = (SELECT oid FROM pg_roles WHERE rolname = mark_account_registered.id)
     ) INTO lacks_registered;
     
-    IF lacks_registered THEN
+    IF lacks_registered AND NOT EXISTS (SELECT 1 FROM account A WHERE A.id = mark_account_registered.id AND A.username = 'anonymous') THEN
         EXECUTE 'GRANT registered TO ' || quote_ident(mark_account_registered.id);
     END IF;
 

@@ -229,7 +229,7 @@ class TestSignedInAccountAgainstPostgres(SignedInCase):
             conn.execute("INSERT INTO identity_provider_service VALUES ('keycloak', false)")
             conn.execute(statement_of("04.install_jaaql_data_structures.generated.sql", r"create table account \(.*?\);"))
             conn.execute(statement_of("02.install_super_user.exceptions.sql",
-                                      r"create function create_account\(.*?\$\$ language plpgsql SECURITY DEFINER;"))
+                                      r"create (?:or replace )?function create_account\(.*?\$\$ language plpgsql SECURITY DEFINER;"))
 
     @classmethod
     def tearDownClass(cls):

@@ -193,7 +193,8 @@ class TestRequestConflicts(AccountCase):
         procs = [{"name": "nightly", "command": "x", "access": "S", "cron": "0 3 * * *"}, {"name": "hook", "command": "y", "access": "W"},
                  {"name": "nightly", "command": "z", "access": "S", "cron": None}]
         stub = mock.patch.object(self.model, "set_procedures", JAAQLModel.set_procedures.__get__(self.model), create=True)
-        with stub, self.connecting(interface):
+        # The route asks the caller's connection whether it may (StubModel lets it) and writes as JAAQL's own connection
+        with stub, self.connecting(RaisingInterface()), mock.patch.object(self.model, "jaaql_lookup_connection", interface):
             (status, headers, data), reports = self.answers(lambda: self.client.post(
                 "/procedures", json={"application": "lesbij", "procs": procs}, headers={HEADER__security_bypass: SUPER_KEY}))
             self.assertEqual((409, []), (status, reports), data)
@@ -456,7 +457,7 @@ class TestRequestConflictsAgainstPostgres(AccountCase):
             conn.execute(statement_of("04.install_jaaql_data_structures.generated.sql", r"create table account \(.*?\);"))
             for function in ["create_account", "mark_account_registered"]:
                 conn.execute(statement_of("02.install_super_user.exceptions.sql",
-                                          r"create function " + function + r"\(.*?\$\$ language plpgsql SECURITY DEFINER;"))
+                                          r"create (?:or replace )?function " + function + r"\(.*?\$\$ language plpgsql SECURITY DEFINER;"))
 
     @classmethod
     def tearDownClass(cls):

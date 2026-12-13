@@ -2,7 +2,8 @@ from http import HTTPStatus
 
 from jaaql.mvc.exception_queries import SECURITY_EVENT_TYPE__create, SECURITY_EVENT_TYPE__delete, \
     SECURITY_EVENT_TYPE__reset
-from jaaql.mvc.model import JAAQLModel
+from jaaql.mvc.model import JAAQLModel, ERR__anonymous_secure_webhook
+from jaaql.mvc.public_frames import anonymous_refused, ERR__anonymous_route_refused
 from jaaql.mvc.base_controller import BaseJAAQLController
 from jaaql.documentation.documentation_internal import *
 from jaaql.documentation.documentation_public import *
@@ -19,6 +20,11 @@ from jaaql.utilities.server_errors import ANSWERED__oidc_exchange
 
 
 ERR__security_event_parameters = "Expected 'parameters' to be an object holding the account's 'email'"
+
+
+def anonymous_only(is_the_anonymous_user: bool) -> dict:
+    # Said to the model only of the anonymous account's session (jaaql/mvc/public_frames.py), which the model holds to the public frames
+    return {"is_the_anonymous_user": True} if is_the_anonymous_user else {}
 
 
 class JAAQLController(BaseJAAQLController):
@@ -86,6 +92,7 @@ class JAAQLController(BaseJAAQLController):
 
         @self.publish_route('/accounts', DOCUMENTATION__create_account)
         def accounts(connection: DBInterface, http_inputs: dict):
+            self.model.require_account_rights(connection)
             registered = http_inputs.get(KEY__registered, True)
             if KEY__registered in http_inputs:
                 http_inputs.pop(KEY__registered)
@@ -97,41 +104,46 @@ class JAAQLController(BaseJAAQLController):
 
         @self.publish_route('/accounts/batch', DOCUMENTATION__create_account_batch)
         def accounts(connection: DBInterface, http_inputs: dict):
+            self.model.require_account_rights(connection)
             self.model.shallow_federate_batch_potential_with_api_key(connection, **http_inputs)
 
         @self.publish_route('/prepare', DOCUMENTATION__prepare)
-        def prepare(http_inputs: dict, account_id: str):
-            return self.model.prepare_queries(http_inputs, account_id)
+        def prepare(http_inputs: dict, account_id: str, is_the_anonymous_user: bool):
+            return self.model.prepare_queries(http_inputs, account_id, **anonymous_only(is_the_anonymous_user))
 
         @self.publish_route('/procedures', DOCUMENTATION__procedures)
         def procedures(connection: DBInterface, http_inputs: dict):
             self.model.set_procedures(http_inputs, connection)
 
         @self.publish_route('/domains', DOCUMENTATION__domains)
-        def prepare(http_inputs: dict, account_id: str):
-            return self.model.fetch_domains(http_inputs, account_id)
+        def prepare(http_inputs: dict, account_id: str, is_the_anonymous_user: bool):
+            return self.model.fetch_domains(http_inputs, account_id, **anonymous_only(is_the_anonymous_user))
 
         @self.publish_route('/submit', DOCUMENTATION__submit)
-        def submit(http_inputs: dict, account_id: str, verification_hook: queue.Queue, ip_address: str):
-            return self.model.submit(http_inputs, account_id, verification_hook=verification_hook, ip_address=ip_address)
+        def submit(http_inputs: dict, account_id: str, verification_hook: queue.Queue, ip_address: str, is_the_anonymous_user: bool):
+            return self.model.submit(http_inputs, account_id, verification_hook=verification_hook, ip_address=ip_address,
+                                     **anonymous_only(is_the_anonymous_user))
 
         @self.publish_route('/execute', DOCUMENTATION__execute)
-        def execute(http_inputs: dict, account_id: str, verification_hook: queue.Queue):
-            return self.model.execute(http_inputs, account_id, verification_hook=verification_hook)
+        def execute(http_inputs: dict, account_id: str, verification_hook: queue.Queue, is_the_anonymous_user: bool):
+            return self.model.execute(http_inputs, account_id, verification_hook=verification_hook, **anonymous_only(is_the_anonymous_user))
 
         @self.publish_route('/call-proc', DOCUMENTATION__execute)
-        def call_proc(http_inputs: dict, account_id: str, verification_hook: queue.Queue):
-            return self.model.call_proc(http_inputs, account_id, verification_hook=verification_hook)
+        def call_proc(http_inputs: dict, account_id: str, verification_hook: queue.Queue, is_the_anonymous_user: bool):
+            return self.model.call_proc(http_inputs, account_id, verification_hook=verification_hook, **anonymous_only(is_the_anonymous_user))
 
         @self.publish_route('/internal/clean', DOCUMENTATION__clean)
         def clean(connection: DBInterface):
             self.model.clean(connection)
 
         @self.publish_route('/security-event', DOCUMENTATION__security_event)
-        def security_event(http_inputs: dict, account_id: str):
+        def security_event(http_inputs: dict, account_id: str, is_the_anonymous_user: bool):
             # Its parameters (any JSON by the documentation) name the account's email address: without, the request is malformed
             if not isinstance(http_inputs[KEY__parameters], dict) or "email" not in http_inputs[KEY__parameters]:
                 raise HttpStatusException(ERR__security_event_parameters, HTTPStatus.BAD_REQUEST)
+            if is_the_anonymous_user:
+                # Only a security event a public frame starts (jaaql/mvc/public_frames.py)
+                self.model.public_frames().check_procedure(http_inputs.get(KG__security_event__name))
             security_event = security_event__select(self.model.jaaql_lookup_connection, http_inputs[KEY__application],
                                                     name=http_inputs[KG__security_event__name],
                                                     type=http_inputs[KG__security_event__type])
@@ -181,7 +193,10 @@ class JAAQLController(BaseJAAQLController):
 
         @self.publish_route('/secure/<application>/<name>', DOCUMENTATION__secure_webhook, answers_head=False, error_body=False)
         def handle_secure_webhook(application: str, name: str, body: bytes, headers: dict, args: dict,
-                                  response: JAAQLResponse, username: str):
+                                  response: JAAQLResponse, username: str, is_the_anonymous_user: bool):
+            # A secure webhook runs as the person who calls it, emulated through the bypass key, which the anonymous account is not
+            if is_the_anonymous_user:
+                raise anonymous_refused(ERR__anonymous_route_refused % ERR__anonymous_secure_webhook)
             # Pass the username, not the account id: the proc runtime forwards this value as the bypass
             # emulation user (dbms_user), which the server resolves via account.username
             self.model.handle_webhook(application, name, body, headers, args, response, username)

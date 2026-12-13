@@ -218,11 +218,25 @@ class StubModel:
     def query_cache_is_stale(self):
         return False
 
-    def call_proc(self, inputs, account_id, verification_hook=None):
-        return JAAQLModel.call_proc(self, inputs, account_id, verification_hook=verification_hook)
+    def call_proc(self, inputs, account_id, verification_hook=None, **kwargs):
+        return JAAQLModel.call_proc(self, inputs, account_id, verification_hook=verification_hook, **kwargs)
 
-    def execute(self, inputs, account_id, verification_hook=None):
-        return JAAQLModel.execute(self, inputs, account_id, verification_hook=verification_hook)
+    def execute(self, inputs, account_id, verification_hook=None, **kwargs):
+        return JAAQLModel.execute(self, inputs, account_id, verification_hook=verification_hook, **kwargs)
+
+    def public_frames(self):
+        return JAAQLModel.public_frames(self)
+
+    def _hold_anonymous_to_the_application(self, inputs):
+        return JAAQLModel._hold_anonymous_to_the_application(self, inputs)
+
+    def require_account_rights(self, connection):
+        # Who may create accounts and configure an application is asked of the database (test_anonymous_public_frames and
+        # test_anonymous_rights_postgres): here every caller may, so that the routes' own answers are what is tested
+        pass
+
+    def require_configuration_rights(self, connection, action):
+        pass
 
     def _lookup_cached_query(self, trimmed, requested=True):
         return JAAQLModel._lookup_cached_query(self, trimmed, requested)
@@ -230,7 +244,7 @@ class StubModel:
     def submit(self, inputs, account_id, verification_hook=None, ip_address=None, **kwargs):
         return JAAQLModel.submit(self, inputs, account_id, verification_hook=verification_hook, ip_address=ip_address, **kwargs)
 
-    def prepare_queries(self, inputs, account_id):
+    def prepare_queries(self, inputs, account_id, **kwargs):
         self.prepared.append(inputs)
         return run("SELECT slow(:t)", {"t": SLOW})
 

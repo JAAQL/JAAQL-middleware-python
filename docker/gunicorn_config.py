@@ -32,6 +32,13 @@ def when_ready(server):
     except Exception:
         import traceback
         traceback.print_exc()
+    # Every boot, the first after an upgrade included: the anonymous account in no role but its own and with only what its public frames
+    # use, registered unable to change JAAQL's own configuration (JAAQLModel.secure_on_bootup)
+    try:
+        server.app.wsgi().model.secure_on_bootup()
+    except Exception:
+        import traceback
+        traceback.print_exc()
 
 
 def post_worker_init(worker):

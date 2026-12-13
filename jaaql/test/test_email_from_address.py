@@ -329,7 +329,8 @@ class TestDispatchersRoute(unittest.TestCase):
     def attach(self, body: dict):
         BaseJAAQLController.validate_data(DOCUMENTATION__dispatchers.methods[0], body)
         with mock.patch.object(generated_queries, "execute_supplied_statement") as execute:
-            JAAQLModel.attach_dispatcher_credentials(SimpleNamespace(get_db_crypt_key=lambda: CRYPT_KEY), None, body)
+            JAAQLModel.attach_dispatcher_credentials(SimpleNamespace(get_db_crypt_key=lambda: CRYPT_KEY, jaaql_lookup_connection=None,
+                                                                     require_configuration_rights=lambda connection, action: None), None, body)
         query, parameters = execute.call_args[0][1:3]
         self.assertEqual(QG__email_dispatcher_update, query)
         return parameters

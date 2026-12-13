@@ -190,7 +190,11 @@ class BaseJAAQLModel:
 
         return ret
 
-    def reload_cache(self):
+    def on_query_cache_loaded(self):
+        pass
+
+    def reload_cache(self, notify: bool = True):
+        # notify: tell on_query_cache_loaded, which brings the anonymous account's rights up to date with the public frames it names
         print("Received cache flush instruction")
         if not os.path.exists(PATH__query_cache):
             return
@@ -216,6 +220,9 @@ class BaseJAAQLModel:
             # Keep the previous good cache. A later flush, or the cache-miss
             # self-heal in Model.execute, will retry once queries.json is whole.
             traceback.print_exc()
+            return
+        if notify:
+            self.on_query_cache_loaded()
 
     def query_cache_is_stale(self):
         # True when queries.json on disk differs from the version currently loaded,

@@ -57,6 +57,8 @@ import random
 import requests
 
 from jaaql.migrations.migrations import run_migrations
+from jaaql.mvc.public_frames import PublicFrames, anonymous_refused, grant_public_frames, report_grant_failure, ERR__anonymous_route_refused, \
+    ERR__anonymous_sql_refused
 
 PREPARE__concurrency = 6
 
@@ -113,6 +115,22 @@ ERR__account_sub_exists = "An account for this user of the identity provider alr
 ERR__procedure_repeated = "The procedure '%s' is named more than once"
 ERR__arbitrary_queries_refused = "Not allowed to send queries to server!"
 ERR__federation_procedure_refused = "A federation procedure cannot be called directly"
+ERR__configuration_refused = "Only the application's dba, jaaql or a superuser may %s"
+ERR__accounts_refused = "Only jaaql or a superuser may create accounts"
+ERR__anonymous_database_refused = "the database, schema or role a query runs in"
+ERR__anonymous_secure_webhook = "call a secure webhook, which needs a signed-in person"
+ERR__anonymous_prepare = "prepare queries or read the database's domains"
+FILE__secure_jaaql_rights = "secure_jaaql_rights.sql"
+FILE__install_super_user_exceptions = "02.install_super_user.exceptions.sql"
+# Whether the caller, as which a request's connection to database jaaql runs, may configure an application: a member of the database's owner
+# (jaaql), a superuser, or a member of dba, the role every application's deploy runs as
+QUERY__may_configure = """SELECT pg_has_role(current_user, (SELECT datdba FROM pg_database WHERE datname = current_database()), 'MEMBER')
+    OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolsuper)
+    OR (to_regrole('dba') IS NOT NULL AND pg_has_role(current_user, 'dba', 'MEMBER')) AS may_configure"""
+QUERY__may_create_accounts = """SELECT pg_has_role(current_user, (SELECT datdba FROM pg_database WHERE datname = current_database()), 'MEMBER')
+    OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolsuper) AS may_create"""
+QUERY__anonymous_account = "SELECT id FROM account WHERE username = %(username)s"
+QUERY__application_databases = "SELECT DISTINCT database FROM application_schema WHERE application = %(application)s"
 
 # The claims of an ID token that name the identity provider and the application, not the person: every other claim's value is the person's,
 # never printed or reported (slow_queries.note_personal)
@@ -416,6 +434,11 @@ def _keycloak_failure_description(ex) -> str:
     return type(ex).__name__ + ("" if status is None else " (Keycloak answered %s)" % status)
 
 
+def _raw_cursor(conn):
+    # A cursor that runs the statements as they are, without JAAQL's pending session authorization
+    return conn.jaaql_raw_cursor() if hasattr(conn, "jaaql_raw_cursor") else conn.cursor()
+
+
 def answer_busy(response: JAAQLResponse, message: str):
     # No place for the node process: 503 with Retry-After, the route's own answer, never a server error (jaaql/utilities/process_slots.py)
     response.response_code = HTTPStatus.SERVICE_UNAVAILABLE.value
@@ -681,7 +704,9 @@ class JAAQLModel(BaseJAAQLModel):
 
         return columns
 
-    def fetch_domains(self, inputs: dict, account_id: str):
+    def fetch_domains(self, inputs: dict, account_id: str, is_the_anonymous_user: bool = False):
+        if is_the_anonymous_user:
+            raise anonymous_refused(ERR__anonymous_route_refused % ERR__anonymous_prepare)
         db_connection = create_interface_for_db(self.vault, self.config, account_id, requested_database(inputs[KEY__database]), None)
         self.is_dba(db_connection)
 
@@ -709,7 +734,9 @@ ORDER BY
 
         return execute_supplied_statement(db_connection, domains_query, as_objects=True)
 
-    def prepare_queries(self, inputs: dict, account_id: str):
+    def prepare_queries(self, inputs: dict, account_id: str, is_the_anonymous_user: bool = False):
+        if is_the_anonymous_user:
+            raise anonymous_refused(ERR__anonymous_route_refused % ERR__anonymous_prepare)
         # The microcompiler's request: the database, and each query with where it is written. Of another shape, it is malformed (400)
         if KEY__database not in inputs:
             raise HttpStatusException(ERR__prepare_database_missing, HTTPStatus.BAD_REQUEST)
@@ -1850,6 +1877,97 @@ WHERE
 
         base_url = get_base_url(self.config, self.is_container)
         run_migrations(base_url, self.local_super_access_key, self.local_jaaql_access_key, self.jaaql_lookup_connection)
+        # A migration may give registered rights in database jaaql again (4.33.12 re-runs the generated grants), so they are taken away again
+        self.secure_jaaql_database()
+
+    def _super_interface(self, database: str):
+        address, port, _, username, password = DBInterface.fracture_uri(self.vault.get_obj(VAULT_KEY__super_db_credentials) + database)
+        return create_interface(self.config, address, port, database, username, password)
+
+    def secure_jaaql_database(self, interface: DBInterface = None):
+        # Database jaaql as jaaql/scripts/secure_jaaql_rights.sql leaves it: the anonymous account in no role but its own, registered unable
+        # to write any of JAAQL's tables or to run their security definer functions. As often as wanted; every boot does it
+        interface = interface or self._super_interface(DB__jaaql)
+        conn = interface.get_conn()
+        try:
+            interface.execute_script_file(conn, join(get_jaaql_root(), DIR__scripts, FILE__install_super_user_exceptions))
+            interface.execute_script_file(conn, join(get_jaaql_root(), DIR__scripts, FILE__secure_jaaql_rights))
+            interface.commit(conn)
+        finally:
+            interface.put_conn(conn)
+
+    def apply_public_frames(self):
+        # In every database of the application whose queries.json is loaded, the anonymous account's role gets the rights its public frames
+        # use (jaaql/mvc/public_frames.py). Without a loaded queries.json, or one that does not say, that is nothing
+        caches = self.query_caches if isinstance(self.query_caches, dict) else {}
+        application = caches.get(KEY__application)
+        public_frames = PublicFrames(caches)
+        jaaql_interface = self._super_interface(DB__jaaql)
+        conn = jaaql_interface.get_conn()
+        try:
+            with _raw_cursor(conn) as cursor:
+                cursor.execute(QUERY__anonymous_account, {KEY__username: USERNAME__anonymous})
+                row = cursor.fetchone()
+                anonymous_role = row[0] if row else None
+                databases = []
+                if application is not None:
+                    cursor.execute(QUERY__application_databases, {KEY__application: application})
+                    databases = [row[0] for row in cursor.fetchall()]
+            jaaql_interface.commit(conn)
+        finally:
+            jaaql_interface.put_conn(conn)
+        if anonymous_role is None:
+            return
+        for database in databases:
+            interface = self._super_interface(database)
+            conn = interface.get_conn()
+            try:
+                with _raw_cursor(conn) as cursor:
+                    granted = grant_public_frames(cursor, anonymous_role, public_frames)
+                interface.commit(conn)
+                if not granted["skipped"]:
+                    print("Public frames: in database %s the anonymous account may read %d relations and execute %d functions of the "
+                          "application's public frames (%d %s of %d not readable)" % (database, granted["relations"], granted["functions"],
+                                                                                     granted["failed"], "query" if granted["failed"] == 1
+                                                                                     else "queries", len(public_frames.queries)))
+            except Exception:
+                interface.rollback(conn)
+                raise
+            finally:
+                interface.put_conn(conn)
+
+    def on_query_cache_loaded(self):
+        # Every load of queries.json (a boot's first request, a deploy's cache flush, a stale cache) brings the anonymous account's rights up
+        # to date with the public frames it names, in a thread of its own so that no request waits for it. Its transaction takes an advisory
+        # lock, so the workers that flush together do it one after the other
+        if not self.is_container or not self.has_installed:
+            return
+
+        def apply():
+            try:
+                self.apply_public_frames()
+            except Exception as ex:
+                report_grant_failure(ex)
+
+        threading.Thread(target=apply, daemon=True).start()
+
+    def secure_on_bootup(self):
+        # Called from the gunicorn master after install_on_bootup, before any worker forks: an existing box is put right by the upgrade
+        # itself, on its first boot and on every later one, with nobody logging in to it
+        if not self.is_container or not self.has_installed:
+            return
+        try:
+            self.secure_jaaql_database()
+        except Exception:
+            traceback.print_exc()
+            print("Securing database jaaql failed; the next boot tries again")
+        try:
+            self.reload_cache(notify=False)
+            self.apply_public_frames()
+        except Exception as ex:
+            report_grant_failure(ex)
+        finally:
+            DBPGInterface.close_all_pools()
 
     def is_installed(self):
         if not self.has_installed:
@@ -1991,6 +2109,9 @@ WHERE
             self.vault.insert_obj(VAULT_KEY__super_db_credentials, super_conn_str)
             jaaql_lookup_str = PROTOCOL__postgres + ROLE__jaaql + ":" + jaaql_db_password + "@" + address + ":" + str(port) + "/" + DB__jaaql
             self.vault.insert_obj(VAULT_KEY__jaaql_lookup_connection, jaaql_lookup_str)
+
+            # The generated scripts gave registered every right to JAAQL's own tables: taken away again before anything is served
+            self.secure_jaaql_database()
 
             if self.is_container and do_reboot:
                 self.jaaql_lookup_connection.close()
@@ -2170,7 +2291,9 @@ WHERE
             return jwt_token
 
     def attach_dispatcher_credentials(self, connection: DBInterface, inputs: dict):
-        email_dispatcher__update(connection, self.get_db_crypt_key(), **inputs)
+        # The mail server's credentials: only the deploy, jaaql or a superuser sets them, and JAAQL writes them
+        self.require_configuration_rights(connection, "attach credentials to an e-mail dispatcher")
+        email_dispatcher__update(self.jaaql_lookup_connection, self.get_db_crypt_key(), **inputs)
 
     def gen_security_event_unlock_code(self, codeset: str, length: int):
         return "".join([codeset[random.randint(0, len(codeset) - 1)] for _ in range(length)])
@@ -3017,7 +3140,21 @@ WHERE
             raise server_errors.remote_procedure_crash(HttpStatusException("Could not interpret webhook procedure result", HTTPStatus.INTERNAL_SERVER_ERROR),
                                                        application, name, result.returncode, result.stdout, result.stderr)
 
+    def require_configuration_rights(self, connection: DBInterface, action: str):
+        # The caller of a route that changes an application's configuration in database jaaql: the deploy (dba), jaaql or a superuser, never
+        # a person or the anonymous account. Asked of the caller's own connection, as which the request runs; the change itself is then
+        # written as the jaaql role, as registered may write none of JAAQL's tables (jaaql/scripts/secure_jaaql_rights.sql)
+        if not execute_supplied_statement_singleton(connection, QUERY__may_configure, as_objects=True)["may_configure"]:
+            raise client_fault(RequestForbidden(ERR__configuration_refused % action))
+
+    def require_account_rights(self, connection: DBInterface):
+        if not execute_supplied_statement_singleton(connection, QUERY__may_create_accounts, as_objects=True)["may_create"]:
+            raise client_fault(RequestForbidden(ERR__accounts_refused))
+
     def set_procedures(self, inputs: dict, connection: DBInterface):
+        # A row of remote_procedure is a shell command JAAQL runs: only the deploy, jaaql or a superuser sets them, and JAAQL writes them
+        self.require_configuration_rights(connection, "set the remote procedures")
+        connection = self.jaaql_lookup_connection
         # A procedure named twice is the request's conflict with itself, answered 409 before anything is deleted: each statement below
         # commits on its own, so its second INSERT, refused by the primary key, left the application with the procedures listed before it
         names = [proc.get(KG__remote_procedure__name) for proc in inputs["procs"]]
@@ -3114,8 +3251,25 @@ WHERE
                                           response_code=HTTPStatus.INTERNAL_SERVER_ERROR)
             raise missing
 
-    def execute(self, inputs: dict, account_id: str, verification_hook: Queue = None, as_objects: bool = False, singleton: bool = False):
-        if not self.query_caches:
+    def public_frames(self) -> PublicFrames:
+        # What the application's public frames use, as the queries.json on disk says now
+        if not self.query_caches or self.query_cache_is_stale():
+            self.reload_cache()
+        return PublicFrames(self.query_caches)
+
+    def _hold_anonymous_to_the_application(self, inputs: dict):
+        # The anonymous account's request runs in the application's own databases, never in one it names, nor as another role it names: a
+        # request naming none would otherwise run in database jaaql
+        if any(inputs.get(key) is not None for key in (KEY__database, KEY__role)):
+            raise anonymous_refused(ERR__anonymous_route_refused % ("choose " + ERR__anonymous_database_refused))
+        application = (self.query_caches or {}).get(KEY__application)
+        if application is None:
+            raise anonymous_refused(ERR__anonymous_route_refused % "run anything in an application whose queries.json is not loaded")
+        inputs[KEY__application] = application
+
+    def execute(self, inputs: dict, account_id: str, verification_hook: Queue = None, as_objects: bool = False, singleton: bool = False,
+                is_the_anonymous_user: bool = False):
+        if not self.query_caches or (is_the_anonymous_user and self.query_cache_is_stale()):
             self.reload_cache()
 
         if self.db_cache == 1:
@@ -3160,6 +3314,14 @@ WHERE
                     refs[key] = val.strip()
                 inputs["query"][key] = self._lookup_cached_query(refs[key])
 
+        if is_the_anonymous_user:
+            # Only the compiled queries of the application's public frames, as queries.json names them (jaaql/mvc/public_frames.py)
+            public_frames = PublicFrames(self.query_caches)
+            for reference in refs.values():
+                public_frames.check_reference(reference)
+            if any(inputs.get(key) is not None for key in (KEY__database, KEY__role)):
+                raise anonymous_refused(ERR__anonymous_route_refused % ("choose " + ERR__anonymous_database_refused))
+
         # The compiled queries belong to the configured application: they run in its databases, never in one the request names
         inputs[KEY__application] = self.query_caches["application"]
 
@@ -3169,11 +3331,16 @@ WHERE
                       self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, db_cache=db_cache, prepare_statements=True,
                       slow_query_label=slow_queries.Label("execute", refs=refs), client_sql=True)
 
-    def call_proc(self, inputs: dict, account_id: str, verification_hook: Queue = None, as_objects: bool = False, singleton: bool = False):
+    def call_proc(self, inputs: dict, account_id: str, verification_hook: Queue = None, as_objects: bool = False, singleton: bool = False,
+                  is_the_anonymous_user: bool = False):
         # What the request sends is read as the client's: a key missing or a value of another type is its malformed request, answered 400
         # (jaaql/utilities/server_errors.py)
         if not isinstance(inputs.get("query"), str):
             raise HttpStatusException(ERR__call_proc_query_malformed % _describe_rejected_value(inputs.get("query")), HTTPStatus.BAD_REQUEST)
+        if is_the_anonymous_user:
+            # Only a procedure the application's public frames call, in the application's own database (jaaql/mvc/public_frames.py)
+            self.public_frames().check_procedure(inputs["query"])
+            self._hold_anonymous_to_the_application(inputs)
         if not isinstance(inputs.get("parameters"), dict):
             raise HttpStatusException(ERR__call_proc_parameters_malformed % _describe_rejected_value(inputs.get("parameters")),
                                       HTTPStatus.BAD_REQUEST)
@@ -3222,12 +3389,28 @@ WHERE
                       slow_query_label=slow_queries.Label("call-proc", query_name), client_sql=True)
 
     def submit(self, inputs: dict, account_id: str, verification_hook: Queue = None, as_objects: bool = False, singleton: bool = False, ip_address: str = None,
-               server_authored_query: bool = False):
+               server_authored_query: bool = False, is_the_anonymous_user: bool = False):
         # server_authored_query asserts the query text is a code literal, not client input. It exempts the caller from the
         # PREVENT_ARBITRARY_QUERIES guard, which exists to stop remote clients supplying their own query text
         if not server_authored_query and ip_address not in IPS__local and self.prevent_arbitrary_queries:
             # The client's: it sent a query from where none may be sent, which is refused (403), never JAAQL's server error
             raise client_fault(RequestForbidden(ERR__arbitrary_queries_refused))
+
+        if is_the_anonymous_user and not server_authored_query:
+            # A development site's frames send their SQL itself: the anonymous account may send only the text of a public frame's query
+            # (jaaql/mvc/public_frames.py), from wherever it comes, as plain queries, in the application's own databases
+            public_frames = self.public_frames()
+            if not isinstance(inputs, dict) or any(key in inputs for key in (KEY__restrictions, KEY__file, KEY__position)):
+                raise anonymous_refused(ERR__anonymous_sql_refused)
+            queries = inputs.get(KEY_query)
+            texts = [queries] if isinstance(queries, str) else list(queries.values()) if isinstance(queries, dict) else [None]
+            for text in texts:
+                if isinstance(text, dict):
+                    if KEY_store in text:
+                        raise anonymous_refused(ERR__anonymous_sql_refused)
+                    text = text.get(KEY_query)
+                public_frames.check_sql(text)
+            self._hold_anonymous_to_the_application(inputs)
 
         return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
                       self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, client_sql=not server_authored_query)

@@ -967,8 +967,8 @@ class TestWhatIsNeverReported(ServerErrorCase):
             ("/prepare", {"database": "lesbij", "queries": "x"}, "Expected 'queries' to be a list of objects"),
             ("/prepare", {"database": "lesbij"}, "Expected 'queries' to be a list of objects"),
         ]
-        with stub as stubs, mock.patch.object(self.model, "prepare_queries", lambda inputs, account_id: JAAQLModel.prepare_queries(
-                self.model, inputs, account_id)), mock.patch("jaaql.mvc.controller.security_event__select") as select:
+        with stub as stubs, mock.patch.object(self.model, "prepare_queries", lambda inputs, account_id, **kwargs: JAAQLModel.prepare_queries(
+                self.model, inputs, account_id, **kwargs)), mock.patch("jaaql.mvc.controller.security_event__select") as select:
             for route, body, message in cases:
                 with self.subTest(route=route, body=body):
                     (status, headers, data), reports = self.answers(lambda: self.raw(route, body if isinstance(body, bytes) else json.dumps(body)))
