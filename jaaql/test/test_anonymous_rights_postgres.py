@@ -18,6 +18,8 @@ Runs only when JAAQL_TEST_POSTGRES_URI is set to postgresql://<superuser>:<passw
 database jaaql and no role registered, unconfirmed, jaaql or dba exists (the JAAQL image run as plain Postgres, as the suite's runner does);
 it creates and drops the databases jaaql and jaaql_test_public_frames and those roles
 """
+import contextlib
+import io
 import os
 import threading
 import time
@@ -43,7 +45,12 @@ SCRIPTS = join(get_jaaql_root(), "scripts")
 CLUSTER_ROLES = ["registered", "unconfirmed", "jaaql", "dba"]
 APP_DATABASE = "jaaql_test_public_frames"
 ANONYMOUS_ROLE = "jaaql_test_anonymous_role"
+HELPER_ROLE = "jaaql_test_helper_role"
 JAAQL_PASSWORD = "jaaql-test-password"
+SITE_DATABASE = "jaaql_test_site"
+OTHER_SITE_DATABASE = "jaaql_test_other_site"
+MISSING_DATABASE = "jaaql_test_aa_gone"
+CONFIGURED_DATABASES = [SITE_DATABASE, OTHER_SITE_DATABASE]
 
 
 # Database jaaql as the image's docker/jaaql.sql makes it at a box's first boot, before JAAQL installs into it
@@ -119,6 +126,8 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
         # Database jaaql as the image left it, for whatever runs after
         make_jaaql_database(cls.admin_uri)
         with psycopg.connect(cls.admin_uri, autocommit=True) as admin:
+            for database in CONFIGURED_DATABASES:
+                admin.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)")
             accounts = [role for (role,) in admin.execute(
                 "SELECT r.rolname FROM pg_roles r JOIN pg_auth_members m ON m.member = r.oid JOIN pg_roles g ON g.oid = m.roleid "
                 "WHERE g.rolname = 'registered' OR r.rolname = %s", (getattr(cls, "anonymous", ""),)).fetchall()]
@@ -264,6 +273,82 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
             for right in [("remote_procedure", "INSERT"), ("email_dispatcher", "SELECT")]:
                 self.assertFalse(db.execute("SELECT has_table_privilege(%s, %s, %s)", (self.person,) + right).fetchone()[0], right)
 
+    def site(self, caches):
+        # JAAQLModel.apply_public_frames with this queries.json loaded, against the real database jaaql and the sites' databases
+        stub = SimpleNamespace(query_caches=caches)
+        stub._super_interface = lambda database: create_interface(CONFIG, self.address, self.port, database, self.user, self.password)
+        stub._apply_public_frames_in = lambda *args: JAAQLModel._apply_public_frames_in(stub, *args)
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
+            JAAQLModel.apply_public_frames(stub)
+        return printed.getvalue()
+
+    def anonymous_may(self, database, check, *arguments):
+        with psycopg.connect(self.admin_uri.rsplit("/", 1)[0] + "/" + database, autocommit=True) as db:
+            return db.execute("SELECT " + check + "(%s" + ", %s" * len(arguments) + ")", (self.anonymous,) + arguments).fetchone()[0]
+
+    def test_the_anonymous_account_gets_its_public_frames_e_mail_and_sign_up_in_each_database_of_the_site_and_nothing_elsewhere(self):
+        with psycopg.connect(self.admin_uri, autocommit=True) as admin:
+            for database in [SITE_DATABASE, OTHER_SITE_DATABASE]:
+                admin.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)")
+                admin.execute("CREATE DATABASE " + database)
+        with psycopg.connect(self.admin_uri.rsplit("/", 1)[0] + "/" + SITE_DATABASE, autocommit=True) as db:
+            db.execute("""
+                CREATE TABLE notice (title text); CREATE TABLE contact (id int, message text); CREATE TABLE staff_note (body text);
+                CREATE VIEW contact_mail AS SELECT id, message FROM contact;
+                CREATE FUNCTION "notice.insert"(title text) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+                CREATE FUNCTION "signup.request"(email text) RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;
+                CREATE FUNCTION "signup.reset"(email text) RETURNS int LANGUAGE sql AS $$ SELECT 3 $$;
+                CREATE FUNCTION "staff.make"(email text) RETURNS int LANGUAGE sql AS $$ SELECT 4 $$;
+                REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
+                GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO registered;
+                GRANT SELECT ON notice, contact_mail, staff_note TO registered;
+            """)
+        with psycopg.connect(self.admin_uri.rsplit("/", 1)[0] + "/" + OTHER_SITE_DATABASE, autocommit=True) as db:
+            db.execute("CREATE TABLE ledger (amount int)")
+            db.execute('GRANT SELECT ON ledger TO "%s"' % self.anonymous)
+        with self.connect() as db:
+            db.execute("SET ROLE jaaql")
+            db.execute("DELETE FROM application WHERE name IN ('site', 'other')")
+            db.execute("INSERT INTO application (name, base_url) VALUES ('site', 'http://site'), ('other', 'http://other')")
+            # The site's second schema is a database that no longer exists, which sorts first
+            db.execute("INSERT INTO application_schema (application, name, database) VALUES ('site', 'default', %s), ('site', 'gone', %s), "
+                       "('other', 'default', %s)", (SITE_DATABASE, MISSING_DATABASE, OTHER_SITE_DATABASE))
+            db.execute("UPDATE application SET default_schema = 'default', is_live = true WHERE name IN ('site', 'other')")
+            db.execute("INSERT INTO email_dispatcher (application, name, display_name) VALUES ('site', 'mail', 'Site')")
+            db.execute("INSERT INTO email_template (application, dispatcher, name, content_url, data_view, can_be_sent_anonymously) VALUES "
+                       "('site', 'mail', 'contact', 'contact', 'contact_mail', true), ('site', 'mail', 'staff', 'staff', 'staff_note', false)")
+            db.execute("INSERT INTO security_event (application, name, type, database_procedure) VALUES ('site', 'sign_up', 'C', 'signup.request'), "
+                       "('site', 'sign_up', 'R', 'signup.reset'), ('site', 'staff', 'C', 'staff.make')")
+            db.execute("RESET ROLE")
+        queries = {"index.frame.ts": ["SELECT title FROM notice"], "staff.frame.ts": ["SELECT body FROM staff_note"]}
+        public = {"files": ["index.frame.ts"], "procedures": ["notice.insert"],
+                  "security_events": [{"name": "sign_up", "type": "C"}, {"name": "sign_up", "type": "R"}]}
+        printed = self.site({"application": "site", "queries": queries, "public": public})
+        self.assertIn("database %s could not be reached" % MISSING_DATABASE, printed)
+        self.assertIn("in database %s the anonymous account may read 2 relations and execute 2 functions" % SITE_DATABASE, printed)
+        self.assertTrue(self.anonymous_may(SITE_DATABASE, "has_table_privilege", "notice", "SELECT"))
+        self.assertTrue(self.anonymous_may(SITE_DATABASE, "has_table_privilege", "contact_mail", "SELECT"))
+        self.assertTrue(self.anonymous_may(SITE_DATABASE, "has_function_privilege", '"notice.insert"(text)', "EXECUTE"))
+        self.assertTrue(self.anonymous_may(SITE_DATABASE, "has_function_privilege", '"signup.request"(text)', "EXECUTE"))
+        for function in ['"signup.reset"(text)', '"staff.make"(text)']:
+            self.assertFalse(self.anonymous_may(SITE_DATABASE, "has_function_privilege", function, "EXECUTE"), function)
+        self.assertFalse(self.anonymous_may(SITE_DATABASE, "has_table_privilege", "staff_note", "SELECT"))
+        # In the database of an application whose queries.json is not loaded the account keeps nothing of its own
+        self.assertFalse(self.anonymous_may(OTHER_SITE_DATABASE, "has_table_privilege", "ledger", "SELECT"))
+
+        # Built by a BATON that does not say: no public frame, but the anonymous templates are JAAQL's own configuration
+        printed = self.site({"application": "site", "queries": queries})
+        self.assertIn("does not say which frames are public, as the site was built by a BATON older than 1.20.48", printed)
+        self.assertFalse(self.anonymous_may(SITE_DATABASE, "has_table_privilege", "notice", "SELECT"))
+        self.assertFalse(self.anonymous_may(SITE_DATABASE, "has_function_privilege", '"signup.request"(text)', "EXECUTE"))
+        self.assertTrue(self.anonymous_may(SITE_DATABASE, "has_table_privilege", "contact_mail", "SELECT"))
+
+        # No queries.json at all (a boot without one): nothing anywhere
+        printed = self.site({})
+        self.assertIn("no queries.json is loaded", printed)
+        self.assertFalse(self.anonymous_may(SITE_DATABASE, "has_table_privilege", "contact_mail", "SELECT"))
+
     def test_database_jaaql_runs_queries_only_for_jaaql_a_superuser_and_dba(self):
         interface = create_interface(CONFIG, self.address, self.port, "jaaql", "jaaql", JAAQL_PASSWORD)
         try:
@@ -295,32 +380,53 @@ class TestPublicFrameGrants(unittest.TestCase):
         cls.admin_uri = os.environ[ENVIRON__test_postgres_uri]
         cls.app_uri = cls.admin_uri.rsplit("/", 1)[0] + "/" + APP_DATABASE
         with psycopg.connect(cls.admin_uri, autocommit=True) as admin:
-            cls.made_registered = not admin.execute("SELECT 1 FROM pg_roles WHERE rolname = 'registered'").fetchall()
-            if cls.made_registered:
-                admin.execute("CREATE ROLE registered")
+            cls.made_roles = [role for role in ["registered", "dba"] if not admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s",
+                                                                                         (role,)).fetchall()]
+            for role in cls.made_roles:
+                admin.execute("CREATE ROLE " + role)
             admin.execute("DROP DATABASE IF EXISTS " + APP_DATABASE + " WITH (FORCE)")
-            admin.execute("DROP ROLE IF EXISTS " + ANONYMOUS_ROLE)
-            admin.execute("CREATE ROLE " + ANONYMOUS_ROLE)
+            for role in [ANONYMOUS_ROLE, HELPER_ROLE]:
+                admin.execute("DROP ROLE IF EXISTS " + role)
+                admin.execute("CREATE ROLE " + role)
             admin.execute("CREATE DATABASE " + APP_DATABASE)
         with psycopg.connect(cls.app_uri, autocommit=True) as db:
             db.execute("""
+                REVOKE TEMPORARY ON DATABASE """ + APP_DATABASE + """ FROM PUBLIC;
+                GRANT TEMPORARY ON DATABASE """ + APP_DATABASE + """ TO dba;
                 CREATE TABLE product (name text, price numeric, on_sale boolean);
                 CREATE TABLE person (email text, phone text);
                 CREATE TABLE site (title text);
+                CREATE TABLE secret (payload text);
+                CREATE TABLE contact (id int, message text);
+                CREATE VIEW contact_mail AS SELECT id, message FROM contact;
                 CREATE FUNCTION price_band(price numeric) RETURNS text LANGUAGE sql AS $$ SELECT CASE WHEN price < 10 THEN 'low' ELSE 'high' END $$;
                 REVOKE EXECUTE ON FUNCTION price_band(numeric) FROM PUBLIC;
                 GRANT EXECUTE ON FUNCTION price_band(numeric) TO registered;
                 CREATE VIEW on_sale_product AS SELECT name, price, price_band(price) AS band FROM product WHERE on_sale;
                 CREATE FUNCTION "demo.insert"(email text) RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;
                 CREATE FUNCTION "person.update"(email text) RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 2 $$;
-                REVOKE EXECUTE ON FUNCTION "demo.insert"(text), "person.update"(text) FROM PUBLIC;
-                GRANT EXECUTE ON FUNCTION "demo.insert"(text), "person.update"(text) TO registered;
-                GRANT SELECT ON product, person, site, on_sale_product TO registered;
+                CREATE FUNCTION "signup.request"(email text) RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 3 $$;
+                CREATE PROCEDURE "notice.purge"() LANGUAGE sql AS $$ DELETE FROM site WHERE false $$;
+                REVOKE EXECUTE ON FUNCTION "demo.insert"(text), "person.update"(text), "signup.request"(text) FROM PUBLIC;
+                REVOKE EXECUTE ON PROCEDURE "notice.purge"() FROM PUBLIC;
+                GRANT EXECUTE ON FUNCTION "demo.insert"(text), "person.update"(text), "signup.request"(text) TO registered;
+                GRANT EXECUTE ON PROCEDURE "notice.purge"() TO registered;
+                GRANT SELECT ON product, person, site, on_sale_product, contact_mail TO registered;
+                CREATE SCHEMA admin;
+                GRANT USAGE ON SCHEMA admin TO registered;
+                CREATE FUNCTION admin."demo.insert"(email text) RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ DELETE FROM secret RETURNING 9 $$;
+                REVOKE EXECUTE ON FUNCTION admin."demo.insert"(text) FROM PUBLIC;
+                GRANT EXECUTE ON FUNCTION admin."demo.insert"(text) TO registered;
+                CREATE SCHEMA hidden;
+                CREATE TABLE hidden.note (body text);
+                CREATE FUNCTION hidden.leak() RETURNS text LANGUAGE sql AS $$ SELECT 'leaked' $$;
                 INSERT INTO product VALUES ('pen', 2, true), ('ink', 30, false);
                 INSERT INTO person VALUES ('someone@example.com', '0123');
                 INSERT INTO site VALUES ('Shop');
+                INSERT INTO secret VALUES ('kept');
+                INSERT INTO contact VALUES (1, 'hello');
             """)
-            db.execute("GRANT SELECT ON person TO " + ANONYMOUS_ROLE)
+            db.execute("GRANT SELECT ON site TO " + HELPER_ROLE + " WITH GRANT OPTION")
         cls.frames = PublicFrames({"application": "app", "public": {"files": ["index.frame.ts"], "procedures": ["demo.insert"]}, "queries": {
             "index.frame.ts": ["SELECT name, band\nFROM on_sale_product -- what is on sale\nWHERE price < :most::numeric",
                                "SELECT title FROM site WHERE title <> #'hidden' AND length(title) > #shortest",
@@ -331,17 +437,21 @@ class TestPublicFrameGrants(unittest.TestCase):
     def tearDownClass(cls):
         with psycopg.connect(cls.admin_uri, autocommit=True) as admin:
             admin.execute("DROP DATABASE IF EXISTS " + APP_DATABASE + " WITH (FORCE)")
-            admin.execute("DROP ROLE IF EXISTS " + ANONYMOUS_ROLE)
-            if cls.made_registered:
-                admin.execute("DROP ROLE IF EXISTS registered")
+            for role in [ANONYMOUS_ROLE, HELPER_ROLE] + cls.made_roles:
+                admin.execute("DROP ROLE IF EXISTS " + role)
 
-    def grant(self):
+    def grant(self, frames=None, cursor_class=None, **kwargs):
         lines = []
         with psycopg.connect(self.app_uri) as db:
             with db.cursor() as cursor:
-                granted = grant_public_frames(cursor, ANONYMOUS_ROLE, self.frames, log=lines.append)
+                granted = grant_public_frames(cursor if cursor_class is None else cursor_class(cursor), ANONYMOUS_ROLE, frames or self.frames,
+                                              log=lines.append, **kwargs)
             db.commit()
         return granted, lines
+
+    def frames_with(self, queries=(), procedures=("demo.insert",)):
+        return PublicFrames({"application": "app", "public": {"files": ["index.frame.ts"], "procedures": list(procedures)},
+                             "queries": {"index.frame.ts": list(queries)}})
 
     def as_anonymous(self, sql):
         with psycopg.connect(self.app_uri) as db:
@@ -351,9 +461,17 @@ class TestPublicFrameGrants(unittest.TestCase):
             except psycopg.errors.InsufficientPrivilege as ex:
                 return "refused: " + str(ex).splitlines()[0]
 
+    def privilege(self, check, *arguments):
+        with psycopg.connect(self.app_uri) as db:
+            return db.execute("SELECT " + check + "(%s" + ", %s" * len(arguments) + ")", (ANONYMOUS_ROLE,) + arguments).fetchone()[0]
+
+    def admin(self, sql):
+        with psycopg.connect(self.app_uri, autocommit=True) as db:
+            db.execute(sql)
+
     def test_the_anonymous_account_reads_and_calls_exactly_what_its_public_frames_use(self):
         granted, lines = self.grant()
-        self.assertEqual({"relations": 2, "functions": 2, "failed": 1, "skipped": False}, granted)
+        self.assertEqual({"relations": 2, "functions": 2, "failed": 1}, {key: granted[key] for key in ["relations", "functions", "failed"]})
         self.assertEqual(1, len(lines), lines)
         self.assertEqual([("pen", "low")], self.as_anonymous("SELECT name, band FROM on_sale_product WHERE price < 10"))
         self.assertEqual([("Shop",)], self.as_anonymous("SELECT title FROM site"))
@@ -369,24 +487,141 @@ class TestPublicFrameGrants(unittest.TestCase):
 
     def test_granting_again_changes_nothing(self):
         self.grant()
+
         def acl():
             with psycopg.connect(self.app_uri) as db:
                 return db.execute("SELECT string_agg(relname || '=' || coalesce(relacl::text, ''), ' ' ORDER BY relname) FROM pg_class "
-                                  "WHERE relnamespace = 'public'::regnamespace").fetchone()
+                                  "WHERE relnamespace = 'public'::regnamespace").fetchone(), \
+                    db.execute("SELECT datacl::text FROM pg_database WHERE datname = current_database()").fetchone()
         once = acl()
         self.grant()
         self.assertEqual(once, acl())
 
     def test_without_public_frames_the_anonymous_account_reads_nothing(self):
-        with psycopg.connect(self.app_uri) as db:
-            with db.cursor() as cursor:
-                granted = grant_public_frames(cursor, ANONYMOUS_ROLE, PublicFrames({"queries": {}}), log=lambda line: None)
-            db.commit()
-        self.assertEqual({"relations": 0, "functions": 0, "failed": 0, "skipped": False}, granted)
+        granted, _ = self.grant(PublicFrames({"queries": {}}))
+        self.assertEqual({"relations": 0, "functions": 0, "failed": 0}, {key: granted[key] for key in ["relations", "functions", "failed"]})
         for refused in ["SELECT title FROM site", "SELECT name FROM on_sale_product", "SELECT \"demo.insert\"('a')", "SELECT email FROM person"]:
             with self.subTest(refused=refused):
                 self.assertTrue(str(self.as_anonymous(refused)).startswith("refused: permission denied"))
-        self.grant()
+
+    def test_a_query_of_more_than_one_statement_is_left_out_and_its_other_statements_never_run(self):
+        # The reviewers' query: as the superuser's simple-protocol text its second statement made a table owned by postgres at every flush
+        granted, lines = self.grant(self.frames_with(["SELECT 1 AS a; CREATE TABLE revb_marker (x int)", "SELECT title FROM site"]))
+        self.assertEqual(1, granted["relations"])
+        self.assertEqual(1, len(lines), lines)
+        self.assertIn("query 0 of the public frames could not be read for its rights and is left out", lines[0])
+        with psycopg.connect(self.app_uri) as db:
+            self.assertIsNone(db.execute("SELECT to_regclass('revb_marker')").fetchone()[0])
+
+    def test_the_queries_are_read_with_no_more_rights_than_registered(self):
+        # Read as the superuser, a query naming a schema registered may not use made its function the anonymous account's
+        granted, lines = self.grant(self.frames_with(["SELECT hidden.leak()", "SELECT body FROM hidden.note"]))
+        self.assertEqual((0, 0), (granted["relations"], granted["functions"] - 1))
+        self.assertEqual(2, len(lines), lines)
+        self.assertTrue(all("permission denied for schema hidden" in line for line in lines), lines)
+        with psycopg.connect(self.app_uri) as db:
+            self.assertEqual(0, db.execute("SELECT count(*) FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.oid = "
+                                           "'hidden.leak()'::regprocedure AND a.grantee = %s::regrole", (ANONYMOUS_ROLE,)).fetchone()[0])
+            self.assertEqual(0, db.execute("SELECT count(*) FROM pg_database WHERE datname = current_database() AND "
+                                           "has_database_privilege('registered', oid, 'TEMPORARY')").fetchone()[0])
+
+    def test_nothing_registered_may_not_read_is_granted(self):
+        granted, _ = self.grant(self.frames_with(["SELECT payload FROM secret", "SELECT title FROM site"]),
+                                extra_queries=["SELECT * FROM secret", "SELECT * FROM contact_mail"])
+        self.assertEqual(2, granted["relations"])
+        self.assertTrue(str(self.as_anonymous("SELECT payload FROM secret")).startswith("refused: permission denied"))
+        self.assertEqual([(1, "hello")], self.as_anonymous("SELECT * FROM contact_mail"))
+
+    def test_a_procedure_of_postgresql_named_by_a_public_frame_stops_no_grant(self):
+        # A PROCEDURE matched by name aborted the whole grant transaction ("is not a function"), leaving the older rights in place
+        self.admin("GRANT EXECUTE ON FUNCTION \"person.update\"(text) TO " + ANONYMOUS_ROLE)
+        granted, lines = self.grant(self.frames_with(["SELECT title FROM site"], procedures=["demo.insert", "notice.purge"]))
+        self.assertEqual([], lines)
+        self.assertEqual((1, 1, 0), (granted["relations"], granted["functions"], granted["failed"]))
+        self.assertFalse(self.privilege("has_function_privilege", "\"person.update\"(text)", "EXECUTE"))
+        self.assertTrue(self.privilege("has_function_privilege", "\"demo.insert\"(text)", "EXECUTE"))
+
+    def test_every_right_given_to_the_role_directly_is_taken_back_wherever_it_is(self):
+        self.grant(PublicFrames({"queries": {}}))
+        for grant in ["GRANT USAGE ON SCHEMA hidden TO %s", "GRANT SELECT ON hidden.note TO %s", "GRANT TEMPORARY ON DATABASE " + APP_DATABASE +
+                      " TO %s", "GRANT SELECT (payload) ON secret TO %s", "GRANT EXECUTE ON PROCEDURE \"notice.purge\"() TO %s",
+                      "GRANT USAGE ON SCHEMA admin TO %s", "SET ROLE " + HELPER_ROLE + "; GRANT SELECT ON site TO %s; RESET ROLE"]:
+            self.admin(grant.replace("%s", ANONYMOUS_ROLE))
+        granted, _ = self.grant(PublicFrames({"queries": {}}))
+        self.assertEqual(7, granted["revoked"])
+        for check, arguments in [("has_schema_privilege", ("hidden", "USAGE")), ("has_table_privilege", ("hidden.note", "SELECT")),
+                                 ("has_database_privilege", (APP_DATABASE, "TEMPORARY")), ("has_column_privilege", ("secret", "payload", "SELECT")),
+                                 ("has_function_privilege", ("\"notice.purge\"()", "EXECUTE")), ("has_schema_privilege", ("admin", "USAGE")),
+                                 ("has_table_privilege", ("site", "SELECT"))]:
+            with self.subTest(check=check, arguments=arguments):
+                self.assertFalse(self.privilege(check, *arguments))
+
+    def test_a_procedure_is_granted_only_as_call_proc_would_find_it(self):
+        # admin."demo.insert" has the name of the public procedure but is in no schema /call-proc's search path reaches
+        granted, _ = self.grant(self.frames_with([], procedures=["demo.insert"]))
+        self.assertEqual(1, granted["functions"])
+        self.assertTrue(self.privilege("has_function_privilege", "\"demo.insert\"(text)", "EXECUTE"))
+        self.assertFalse(self.privilege("has_function_privilege", "admin.\"demo.insert\"(text)", "EXECUTE"))
+        self.assertFalse(self.privilege("has_schema_privilege", "admin", "USAGE"))
+
+    def test_the_database_procedure_of_a_public_security_event_is_granted(self):
+        # The public list holds the event's name (sign_up), /security-event runs its database procedure as the caller
+        granted, _ = self.grant(self.frames_with([], procedures=["sign_up"]), procedures=["signup.request"])
+        self.assertEqual(1, granted["functions"])
+        self.assertEqual([(3,)], self.as_anonymous("SELECT \"signup.request\"('a@b.c')"))
+
+    def test_an_earlier_failure_between_prepare_and_deallocate_leaves_no_query_out(self):
+        # PREPARE outlives the rollback of a failed step: the statement it left made every later query that needs typed arguments fail
+        # with "already exists" on that connection
+        frames = self.frames_with(["SELECT name FROM product ORDER BY :sort", "SELECT title FROM site ORDER BY :sort"])
+
+        class FailingOnce:
+            failed = False
+
+            def __init__(self, cursor):
+                self.cursor = cursor
+
+            def execute(self, sql, *args, **kwargs):
+                if "pg_prepared_statements WHERE name = " in sql and not FailingOnce.failed:
+                    FailingOnce.failed = True
+                    raise psycopg.errors.QueryCanceled("canceling statement due to lock timeout")
+                return self.cursor.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self.cursor, name)
+
+        lines = []
+        with psycopg.connect(self.app_uri) as db:
+            db.execute("PREPARE jaaql_public_frame_query AS SELECT 1")
+            with db.cursor() as cursor:
+                granted = grant_public_frames(FailingOnce(cursor), ANONYMOUS_ROLE, frames, log=lines.append)
+                db.commit()
+                self.assertEqual([], db.execute("SELECT name FROM pg_prepared_statements WHERE name LIKE 'jaaql%'").fetchall())
+                granted_again = grant_public_frames(cursor, ANONYMOUS_ROLE, frames, log=lines.append)
+            db.commit()
+        self.assertEqual((1, 1), (granted["relations"], granted["failed"]), lines)
+        self.assertEqual((2, 0), (granted_again["relations"], granted_again["failed"]), lines)
+
+    def test_a_public_procedure_with_more_than_one_function_of_its_name_is_granted_none(self):
+        # Another signature of a public name, which no public frame calls, ran for the anonymous account and wrote what the public call cannot
+        self.admin('CREATE FUNCTION "notice.add"(title text) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$; '
+                   'CREATE FUNCTION "notice.add"(title text, internal_note text) RETURNS int LANGUAGE sql AS $$ SELECT 2 $$; '
+                   'GRANT EXECUTE ON FUNCTION "notice.add"(text), "notice.add"(text, text) TO registered')
+        try:
+            granted, lines = self.grant(self.frames_with([], procedures=["notice.add", "demo.insert"]))
+            self.assertEqual(1, granted["functions"])
+            self.assertEqual(1, len(lines), lines)
+            self.assertIn('notice.add has 2 functions of that name on the search path', lines[0])
+            for signature in ['"notice.add"(text)', '"notice.add"(text, text)']:
+                with psycopg.connect(self.app_uri) as db:
+                    self.assertEqual(0, db.execute("SELECT count(*) FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.oid = "
+                                                   "%s::regprocedure AND a.grantee = %s::regrole", (signature, ANONYMOUS_ROLE)).fetchone()[0])
+        finally:
+            self.admin('DROP FUNCTION "notice.add"(text); DROP FUNCTION "notice.add"(text, text)')
+
+    def test_a_load_of_queries_json_overtaken_by_a_newer_one_grants_nothing(self):
+        granted, _ = self.grant(still_current=lambda: False)
+        self.assertTrue(granted["skipped"])
 
 
 if __name__ == "__main__":

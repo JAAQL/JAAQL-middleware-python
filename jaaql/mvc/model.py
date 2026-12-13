@@ -58,8 +58,8 @@ import random
 import requests
 
 from jaaql.migrations.migrations import run_migrations
-from jaaql.mvc.public_frames import PublicFrames, anonymous_refused, grant_public_frames, report_grant_failure, ERR__anonymous_route_refused, \
-    ERR__anonymous_sql_refused
+from jaaql.mvc.public_frames import PublicFrames, anonymous_refused, grant_public_frames, revoke_only, report_grant_failure, \
+    ERR__anonymous_route_refused, ERR__anonymous_sql_refused, SECURITY_EVENT__anonymous_type
 from jaaql.mvc.jaaql_database_rights import SharedFlag, jaaql_database_guard, LOCK__secure_jaaql_database, SECURE__lock_timeout, \
     SECURE__retry_seconds, QUERY__jaaql_database_state, LINE__secured, ERR__still_open, LINE__unsecured
 
@@ -133,7 +133,19 @@ QUERY__may_configure = """SELECT pg_has_role(current_user, (SELECT datdba FROM p
 QUERY__may_create_accounts = """SELECT pg_has_role(current_user, (SELECT datdba FROM pg_database WHERE datname = current_database()), 'MEMBER')
     OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolsuper) AS may_create"""
 QUERY__anonymous_account = "SELECT id FROM account WHERE username = %(username)s"
-QUERY__application_databases = "SELECT DISTINCT database FROM application_schema WHERE application = %(application)s"
+QUERY__application_databases = "SELECT DISTINCT database FROM application_schema WHERE application = %(application)s ORDER BY database"
+QUERY__all_application_databases = "SELECT DISTINCT database FROM application_schema ORDER BY database"
+# The data view of each template the anonymous account may e-mail, with the database send_email reads it in: its validation schema's, or else
+# the application's only schema's, or else its default schema's (get_required_db)
+QUERY__anonymous_email_views = """SELECT DISTINCT T.data_view, S.database FROM email_template T JOIN application A ON A.name = T.application
+    JOIN application_schema S ON S.application = T.application AND S.name = COALESCE(T.validation_schema,
+        (SELECT min(O.name) FROM application_schema O WHERE O.application = T.application HAVING count(*) = 1), A.default_schema)
+    WHERE T.application = %(application)s AND T.can_be_sent_anonymously AND T.data_view IS NOT NULL ORDER BY 1, 2"""
+# The database procedure /security-event runs, as the caller, for each event a public frame starts
+QUERY__public_security_event_procedures = """SELECT DISTINCT database_procedure FROM security_event
+    WHERE application = %(application)s AND type = 'C' AND name = ANY(%(names)s) ORDER BY 1"""
+LINE__no_public_key = ("Public frames: the queries.json of application %s does not say which frames are public, as the site was built by a BATON "
+                       "older than 1.20.48: its public pages are closed to visitors until it is deployed again with BATON 1.20.48 or later")
 
 # The claims of an ID token that name the identity provider and the application, not the person: every other claim's value is the person's,
 # never printed or reported (slow_queries.note_personal)
@@ -1984,7 +1996,10 @@ WHERE
 
     def apply_public_frames(self):
         # In every database of the application whose queries.json is loaded, the anonymous account's role gets the rights its public frames
-        # use (jaaql/mvc/public_frames.py). Without a loaded queries.json, or one that does not say, that is nothing
+        # use, and those of the templates it may e-mail and the security events they start (jaaql/mvc/public_frames.py); in the databases of
+        # every other application it keeps nothing. Without a loaded queries.json that is nothing anywhere, and with one that does not say
+        # it is nothing but the e-mail. Each database on its own: one that cannot be reached, or whose grants fail, is logged and left with
+        # nothing of the role's own, and the others are done all the same
         caches = self.query_caches if isinstance(self.query_caches, dict) else {}
         application = caches.get(KEY__application)
         public_frames = PublicFrames(caches)
@@ -1995,32 +2010,75 @@ WHERE
                 cursor.execute(QUERY__anonymous_account, {KEY__username: USERNAME__anonymous})
                 row = cursor.fetchone()
                 anonymous_role = row[0] if row else None
-                databases = []
+                cursor.execute(QUERY__all_application_databases)
+                databases = [row[0] for row in cursor.fetchall()]
+                own, emailed, events = set(), {}, []
                 if application is not None:
                     cursor.execute(QUERY__application_databases, {KEY__application: application})
-                    databases = [row[0] for row in cursor.fetchall()]
+                    own = {row[0] for row in cursor.fetchall()}
+                    cursor.execute(QUERY__anonymous_email_views, {KEY__application: application})
+                    for data_view, database in cursor.fetchall():
+                        emailed.setdefault(database, []).append("SELECT * FROM " + data_view)
+                    # Only the creates (C) a public frame starts: the anonymous account never starts any other (controller.security_event)
+                    cursor.execute(QUERY__public_security_event_procedures, {KEY__application: application, "names": sorted(
+                        name for name, kind in public_frames.security_events if kind == SECURITY_EVENT__anonymous_type)})
+                    events = [row[0] for row in cursor.fetchall()]
             jaaql_interface.commit(conn)
         finally:
             jaaql_interface.put_conn(conn)
         if anonymous_role is None:
             return
+        if application is None:
+            print("Public frames: no queries.json is loaded, so the anonymous account may read and run nothing in any application's database")
+        elif not public_frames.written:
+            print(LINE__no_public_key % application)
         for database in databases:
+            if database in own:
+                extra = emailed.get(database, [])
+                self._apply_public_frames_in(database, lambda cursor: grant_public_frames(
+                    cursor, anonymous_role, public_frames, extra_queries=extra, procedures=events,
+                    still_current=lambda: self.query_caches is caches), anonymous_role, len(public_frames.queries) + len(extra))
+            else:
+                self._apply_public_frames_in(database, lambda cursor: revoke_only(cursor, anonymous_role), anonymous_role, 0)
+
+    def _apply_public_frames_in(self, database: str, apply, anonymous_role: str, queries: int):
+        try:
             interface = self._super_interface(database)
             conn = interface.get_conn()
+        except Exception as ex:
+            print("Public frames: database %s could not be reached, so the anonymous account's rights there were not brought up to date (%s)" %
+                  (database, str(ex).strip().splitlines()[0] if str(ex).strip() else type(ex).__name__))
+            return
+        try:
             try:
                 with _raw_cursor(conn) as cursor:
-                    granted = grant_public_frames(cursor, anonymous_role, public_frames)
+                    granted = apply(cursor)
                 interface.commit(conn)
-                if not granted["skipped"]:
-                    print("Public frames: in database %s the anonymous account may read %d relations and execute %d functions of the "
-                          "application's public frames (%d %s of %d not readable)" % (database, granted["relations"], granted["functions"],
-                                                                                     granted["failed"], "query" if granted["failed"] == 1
-                                                                                     else "queries", len(public_frames.queries)))
-            except Exception:
+            except Exception as ex:
                 interface.rollback(conn)
-                raise
-            finally:
-                interface.put_conn(conn)
+                report_grant_failure(ex, database)
+                # Never older rights kept alive: what the role was given directly goes, in a transaction of its own
+                with _raw_cursor(conn) as cursor:
+                    granted = revoke_only(cursor, anonymous_role)
+                interface.commit(conn)
+                print("Public frames: in database %s the anonymous account was left with nothing of its own (%d rights taken back)" %
+                      (database, granted["revoked"]))
+                return
+            if granted["skipped"]:
+                return
+            if queries:
+                print("Public frames: in database %s the anonymous account may read %d relations and execute %d functions of the "
+                      "application's public frames (%d of %d %s or grants left out)" % (database, granted["relations"], granted["functions"],
+                                                                                    granted["failed"], queries,
+                                                                                    "query" if queries == 1 else "queries"))
+            elif granted["revoked"] or granted["relations"] or granted["functions"]:
+                print("Public frames: in database %s the anonymous account may read %d relations and execute %d functions (%d rights taken "
+                      "back)" % (database, granted["relations"], granted["functions"], granted["revoked"]))
+        except Exception as ex:
+            interface.rollback(conn)
+            report_grant_failure(ex, database)
+        finally:
+            interface.put_conn(conn)
 
     def on_query_cache_loaded(self):
         # Every load of queries.json (a boot's first request, a deploy's cache flush, a stale cache) brings the anonymous account's rights up
@@ -2433,6 +2491,10 @@ WHERE
                                                     as_objects=True)
 
     def send_email(self, is_the_anonymous_user: bool, account_id: str, inputs: dict, username: str, auth_token: str):
+        if is_the_anonymous_user:
+            # A template of the application whose queries.json is loaded, whichever the request names: its anonymous templates' data views
+            # are what the anonymous account's role may read (JAAQLModel.apply_public_frames)
+            self._hold_anonymous_to_the_application(inputs)
         app = application__select(self.jaaql_lookup_connection, inputs[KEY__application])
 
         fetched_template = email_template__select(self.jaaql_lookup_connection, inputs[KEY__application], inputs[KEY__template])

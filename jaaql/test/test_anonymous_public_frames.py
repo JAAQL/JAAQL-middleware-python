@@ -162,6 +162,27 @@ class TestSubmit(AnonymousCase):
                 self.assertServed("submit", {"query": query}, anonymous=False, public=None)
 
 
+class TestEmail(unittest.TestCase):
+
+    def test_the_anonymous_account_e_mails_a_template_of_the_loaded_application_whichever_it_names(self):
+        stub = stub_model()
+        looked_up = []
+
+        def template(connection, application, name):
+            looked_up.append(application)
+            raise StopIteration
+        with mock.patch.object(model, "application__select", lambda connection, application: looked_up.append(application)), \
+                mock.patch.object(model, "email_template__select", template):
+            for anonymous in [True, False]:
+                with self.assertRaises(StopIteration):
+                    JAAQLModel.send_email(stub, anonymous, "account", {"application": "other", "template": "contact", "parameters": {}},
+                                          "anonymous", None)
+        self.assertEqual(["app", "app", "other", "other"], looked_up)
+        with self.assertRaises(RequestForbidden):
+            JAAQLModel.send_email(stub, True, "account", {"application": "app", "template": "contact", "parameters": {}, "database": "jaaql"},
+                                  "anonymous", None)
+
+
 class TestPublicFrames(unittest.TestCase):
 
     def test_what_queries_json_says(self):
@@ -174,6 +195,12 @@ class TestPublicFrames(unittest.TestCase):
             with self.subTest(nothing=nothing):
                 frames = PublicFrames(nothing)
                 self.assertEqual((frozenset(), frozenset(), []), (frames.files, frames.procedures, frames.queries))
+
+    def test_the_security_events_a_public_frame_starts_are_named_with_their_type(self):
+        events = [{"name": "sign_up", "type": "C"}, {"name": "x"}, {"type": "C"}, "sign_up", {"name": 1, "type": "C"}]
+        self.assertEqual({("sign_up", "C")}, set(PublicFrames(caches(dict(PUBLIC, security_events=events))).security_events))
+        # A manifest of BATON 1.20.48 named the events among the procedures, without a type: it starts none
+        self.assertEqual(frozenset(), PublicFrames(caches()).security_events)
 
     def test_a_query_is_compared_line_by_line(self):
         self.assertEqual(same_sql(PUBLIC_QUERY), same_sql("\n\t\t" + PUBLIC_QUERY.replace("\n", "\n\t\t\t") + " ;;\n"))

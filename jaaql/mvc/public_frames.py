@@ -6,15 +6,18 @@ POST /api/oauth/cookie from outside the box into it, so whoever reaches the site
 by the BATON microcompiler into the application's compiled query cache, queries.json, beside the queries themselves:
 
     "public": {"files": [<the queries keys a public frame runs: its own file and the abstract frames it extends>],
-               "procedures": [<the procedures and security events a public frame calls>]}
+               "procedures": [<the procedures a public frame calls through /call-proc>],
+               "security_events": [{"name": <a security event a public frame starts>, "type": <its type, C>}, ...]}
 
-A queries.json without that key comes from a microcompiler that does not say, and the anonymous account is then refused everything.
+A queries.json without that key comes from a microcompiler that does not say, and the anonymous account is then refused everything; one
+without "security_events" (BATON 1.20.48 named the events among the procedures, without their type) starts no security event.
 
 JAAQL holds the anonymous account to it twice. Every route that runs SQL or a procedure for a session refuses it what is not a public frame's
 (PublicFrames below, used by the model's routes). And in the application's database the account's own role has no role registered, which
-every person's role has, but only SELECT on the relations its public frames' queries name and EXECUTE on the functions they call and the
-procedures they call, never more than registered itself may (grant_public_frames below, applied at every boot and whenever queries.json is
-loaded again).
+every person's role has, but only SELECT on the relations its public frames' queries name, EXECUTE on the functions they call and on the one
+function /call-proc runs for each procedure they call, and what the templates it may e-mail and the sign-ups it may start read and run, never
+more than registered itself may (grant_public_frames below, applied at every boot and whenever queries.json is loaded again). PostgreSQL
+reads each query into a view built as registered, one statement only, so nothing in queries.json ever runs as the superuser that grants.
 """
 import re
 import traceback
@@ -26,7 +29,12 @@ from jaaql.interpreter.interpret_jaaql import tokenize_statement, REGEX_query_ar
 KEY__public = "public"
 KEY__public_files = "files"
 KEY__public_procedures = "procedures"
+KEY__public_security_events = "security_events"
+KEY__public_security_event_name = "name"
+KEY__public_security_event_type = "type"
 KEY__queries = "queries"
+# The one type of security event the anonymous account may ever start: a create (C, a sign-up). Never a reset (R) or a delete (D)
+SECURITY_EVENT__anonymous_type = "C"
 
 ROLE__registered = "registered"
 
@@ -67,6 +75,13 @@ class PublicFrames:
         procedures = public.get(KEY__public_procedures)
         self.files = frozenset(item for item in (files if isinstance(files, list) else []) if isinstance(item, str))
         self.procedures = frozenset(item for item in (procedures if isinstance(procedures, list) else []) if isinstance(item, str))
+        # (name, type) of each security event a public frame starts, as BATON 1.20.50 and later write it; a manifest without the key (BATON
+        # 1.20.48 named events among the procedures, without their type) starts none
+        events = public.get(KEY__public_security_events)
+        self.security_events = frozenset((event[KEY__public_security_event_name], event[KEY__public_security_event_type])
+                                         for event in (events if isinstance(events, list) else []) if isinstance(event, dict)
+                                         and isinstance(event.get(KEY__public_security_event_name), str)
+                                         and isinstance(event.get(KEY__public_security_event_type), str))
         queries = query_caches.get(KEY__queries)
         queries = queries if isinstance(queries, dict) else {}
         self.queries = [query for key in sorted(self.files) for query in (queries.get(key) or []) if isinstance(query, str)]
@@ -124,11 +139,14 @@ def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-QUERY__parameter_types = "SELECT parameter_types::text[] FROM pg_prepared_statements WHERE name = 'jaaql_public_frame_query'"
+PREPARED__prefix = "jaaql_public_frame_query_"
+QUERY__parameter_types = "SELECT parameter_types::text[] FROM pg_prepared_statements WHERE name = %s"
+# Those an earlier run left on this pooled connection (before this version every query's had the one name jaaql_public_frame_query)
+QUERY__left_prepared = "SELECT name FROM pg_prepared_statements WHERE name LIKE 'jaaql\\_public\\_frame\\_query%'"
 
 # What the temporary views depend on, read from pg_depend through their rewrite rules: the relations they name themselves, and the functions
 # they call, also inside the views they read (a function a view calls is executed with the reader's rights, the relations it reads with the
-# view owner's)
+# view owner's). depth 0 is what a query names itself, so the anonymous account needs USAGE on its schema; what a view reads it does not
 QUERY__dependencies = """
 WITH RECURSIVE named AS (
 	SELECT c.oid FROM pg_class c WHERE c.relnamespace = pg_my_temp_schema() AND c.relname LIKE 'jaaql\\_public\\_frame\\_%'
@@ -144,106 +162,243 @@ WITH RECURSIVE named AS (
 	JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid AND d.refobjid <> v.oid
 	WHERE reached.depth < 32
 )
-SELECT DISTINCT 'relation', c.oid::regclass::text, n.nspname
+SELECT DISTINCT 'relation', c.oid::regclass::text, n.nspname, true
 FROM reached JOIN pg_class c ON reached.classid = 'pg_class'::regclass AND c.oid = reached.objid JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE NOT reached.through_view AND c.relkind IN ('r', 'v', 'm', 'f', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
 	AND n.oid <> pg_my_temp_schema()
 UNION
-SELECT DISTINCT 'function', p.oid::regprocedure::text, n.nspname
+SELECT DISTINCT 'function', p.oid::regprocedure::text, n.nspname, bool_or(NOT reached.through_view) OVER (PARTITION BY p.oid)
 FROM reached JOIN pg_proc p ON reached.classid = 'pg_proc'::regclass AND p.oid = reached.objid JOIN pg_namespace n ON n.oid = p.pronamespace
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
 """
 
+# The functions /call-proc would run for these names: SELECT * FROM "<name>"(...) resolves an unqualified name through the search path, so
+# only the functions (prokind f: a PROCEDURE cannot be called by SELECT) of that name in the schemas on it, read as registered sees them
 QUERY__procedures = """
-SELECT p.oid::regprocedure::text, n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-WHERE p.proname = ANY(%s) AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+SELECT p.proname::text, p.oid::regprocedure::text, n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE p.proname = ANY(%s) AND p.prokind = 'f' AND n.nspname = ANY(%s)
+"""
+LINE__overloaded = ("Public frames: %s has %d functions of that name on the search path (%s), so none is granted and the anonymous account may "
+                    "not call it: a public procedure must have one")
+
+# Every right given to the role directly in this database, with who gave it: tables, views and sequences (with their columns), functions and
+# procedures, schemas, types, large objects and the database itself, in every schema, also those the role cannot use
+QUERY__direct_rights = """
+SELECT 'TABLE', c.oid::regclass::text, a.grantor::regrole::text FROM pg_class c
+	CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE c.relkind <> 'S' AND a.grantee = %(role)s::regrole
+UNION SELECT 'TABLE', c.oid::regclass::text, a.grantor::regrole::text FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid
+	CROSS JOIN LATERAL aclexplode(t.attacl) a WHERE a.grantee = %(role)s::regrole
+UNION SELECT 'SEQUENCE', c.oid::regclass::text, a.grantor::regrole::text FROM pg_class c
+	CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE c.relkind = 'S' AND a.grantee = %(role)s::regrole
+UNION SELECT 'ROUTINE', p.oid::regprocedure::text, a.grantor::regrole::text FROM pg_proc p
+	CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE a.grantee = %(role)s::regrole
+UNION SELECT 'SCHEMA', quote_ident(n.nspname), a.grantor::regrole::text FROM pg_namespace n
+	CROSS JOIN LATERAL aclexplode(n.nspacl) a WHERE a.grantee = %(role)s::regrole
+UNION SELECT CASE WHEN t.typtype = 'd' THEN 'DOMAIN' ELSE 'TYPE' END, t.oid::regtype::text, a.grantor::regrole::text FROM pg_type t
+	CROSS JOIN LATERAL aclexplode(t.typacl) a WHERE a.grantee = %(role)s::regrole
+UNION SELECT 'LARGE OBJECT', l.oid::text, a.grantor::regrole::text FROM pg_largeobject_metadata l
+	CROSS JOIN LATERAL aclexplode(l.lomacl) a WHERE a.grantee = %(role)s::regrole
+UNION SELECT 'DATABASE', quote_ident(d.datname), a.grantor::regrole::text FROM pg_database d
+	CROSS JOIN LATERAL aclexplode(d.datacl) a WHERE d.datname = current_database() AND a.grantee = %(role)s::regrole
+ORDER BY 1, 2, 3
 """
 
-QUERY__anonymous_schemas = """
-SELECT n.nspname FROM pg_namespace n
-WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%%'
-	AND has_schema_privilege(%s, n.oid, 'USAGE')
-"""
+GRANT__lock_timeout = "10s"
 
 
-def grant_public_frames(cursor, anonymous_role: str, public_frames: PublicFrames, log=print) -> dict:
+def _one_statement(cursor, sql: str):
+    # Through the extended query protocol, which runs one statement and refuses a text holding more ("cannot insert multiple commands into a
+    # prepared statement"): psycopg sends a text with no parameters by the simple protocol, which runs every statement in it, unless the
+    # result is asked for in binary
+    cursor.execute(sql, binary=True)
+
+
+def revoke_public_frames(cursor, anonymous_role: str, log=print) -> int:
+    """
+    Takes from the anonymous account's role every right given to it directly in this database, whoever gave it, as a superuser: what is left
+    is what PUBLIC holds. Only where it holds one, so no other ACL is rewritten. A right is revoked as the role that gave it, as only the
+    giver's own grant goes (REVOKE's GRANTED BY takes only the current role); one that cannot be is logged. Returns how many were taken.
+    Names and grantors come quoted from the catalogs (regclass, regprocedure, regtype, regrole, quote_ident)
+    """
+    cursor.execute(QUERY__direct_rights, {"role": _quote_ident(anonymous_role)})
+    rights = cursor.fetchall()
+    role = _quote_ident(anonymous_role)
+    revoked = 0
+    for kind, name, grantor in rights:
+        cursor.execute("SAVEPOINT jaaql_public_frame_revoke")
+        try:
+            cursor.execute("SET ROLE " + grantor)
+            cursor.execute("REVOKE ALL ON " + kind + " " + name + " FROM " + role + " CASCADE")
+            cursor.execute("RESET ROLE")
+            cursor.execute("RELEASE SAVEPOINT jaaql_public_frame_revoke")
+            revoked += 1
+        except Exception as ex:
+            cursor.execute("ROLLBACK TO SAVEPOINT jaaql_public_frame_revoke")
+            log("Public frames: what %s gave the anonymous account on %s %s could not be taken back (%s)" % (grantor, kind.lower(), name,
+                                                                                                             _first_line(ex)))
+    return revoked
+
+
+def revoke_only(cursor, anonymous_role: str) -> dict:
+    # In a database of no loaded application, or where the grants failed: the role is left with nothing of its own
+    cursor.execute("SET LOCAL lock_timeout = '" + GRANT__lock_timeout + "'")
+    cursor.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK__public_frames,))
+    cursor.execute("SELECT to_regrole(%s) IS NOT NULL", (_quote_ident(anonymous_role),))
+    if not cursor.fetchone()[0]:
+        return {"relations": 0, "functions": 0, "failed": 0, "skipped": True, "revoked": 0}
+    return {"relations": 0, "functions": 0, "failed": 0, "skipped": False, "revoked": revoke_public_frames(cursor, anonymous_role)}
+
+
+def grant_public_frames(cursor, anonymous_role: str, public_frames: PublicFrames, log=print, extra_queries: list = (),
+                        procedures: list = (), still_current=None) -> dict:
     """
     In the application database cursor is connected to, as a superuser and in a transaction the caller commits: takes from the anonymous
-    account's role every right given to it directly, then gives it SELECT on each relation a public frame's query names and EXECUTE on each
-    function such a query calls (also inside the views it reads) and on each procedure a public frame calls, each only where registered
-    holds that right itself. Rights PUBLIC holds stay PUBLIC's. A query PostgreSQL cannot read into a view is left out and named in the log
+    account's role every right given to it directly (revoke_public_frames), then gives it SELECT on each relation a public frame's query (or
+    one of extra_queries, the data views of the templates that may be e-mailed anonymously) names and EXECUTE on each function such a query
+    calls (also inside the views it reads), and EXECUTE on each function /call-proc would run for a procedure a public frame calls (or one of
+    procedures, the database procedures of the security events they start), each only where registered holds that right itself, and USAGE on
+    the schemas a query names or such a function lives in where registered has it and the role has not. Rights PUBLIC holds stay PUBLIC's.
+
+    Each query is read by PostgreSQL into a temporary view built as registered, one statement only: a query that cannot be, or holds more
+    than one statement, is left out and named in the log, and so is a grant that fails. still_current, when given, is asked once the lock is
+    held: False leaves everything to the load of queries.json that made it so
     """
+    cursor.execute("SET LOCAL lock_timeout = '" + GRANT__lock_timeout + "'")
     cursor.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK__public_frames,))
+    if still_current is not None and not still_current():
+        return {"relations": 0, "functions": 0, "failed": 0, "skipped": True, "revoked": 0}
     cursor.execute("SELECT to_regrole(%s) IS NOT NULL, to_regrole(%s) IS NOT NULL", (_quote_ident(anonymous_role), ROLE__registered))
     anonymous_exists, registered_exists = cursor.fetchone()
-    if not anonymous_exists or not registered_exists:
-        return {"relations": 0, "functions": 0, "failed": 0, "skipped": True}
+    if not anonymous_exists:
+        return {"relations": 0, "functions": 0, "failed": 0, "skipped": True, "revoked": 0}
+    revoked = revoke_public_frames(cursor, anonymous_role, log)
+    if not registered_exists:
+        return {"relations": 0, "functions": 0, "failed": 0, "skipped": False, "revoked": revoked}
     role = _quote_ident(anonymous_role)
 
-    cursor.execute(QUERY__anonymous_schemas, (anonymous_role,))
-    for (schema,) in cursor.fetchall():
-        quoted = _quote_ident(schema)
-        cursor.execute("REVOKE ALL ON ALL TABLES IN SCHEMA " + quoted + " FROM " + role)
-        cursor.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA " + quoted + " FROM " + role)
-        cursor.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA " + quoted + " FROM " + role)
-        if schema != SCHEMA__public:
-            cursor.execute("REVOKE ALL ON SCHEMA " + quoted + " FROM " + role)
+    cursor.execute(QUERY__left_prepared)
+    for (name,) in cursor.fetchall():
+        cursor.execute("DEALLOCATE " + _quote_ident(name))
 
+    # The views are built as registered, so that a query can do no more than registered may while it is read, and registered may need to
+    # create temporary objects for that here, which configure_database_for_use_with_jaaql gives only dba: given and taken back within this
+    # transaction, which no other session sees
+    cursor.execute("SELECT has_database_privilege(%s, current_database(), 'TEMPORARY'), quote_ident(current_database())", (ROLE__registered,))
+    registered_has_temporary, database = cursor.fetchone()
+    if not registered_has_temporary:
+        cursor.execute("GRANT TEMPORARY ON DATABASE " + database + " TO " + ROLE__registered)
+    cursor.execute("SET ROLE " + ROLE__registered)
     failed = 0
-    for index, query in enumerate(public_frames.queries):
-        view = "pg_temp." + _quote_ident("jaaql_public_frame_%d" % index)
-        cursor.execute("SAVEPOINT jaaql_public_frame_query")
-        try:
-            cursor.execute("CREATE TEMP VIEW " + view + " AS " + view_sql(query))
-            cursor.execute("RELEASE SAVEPOINT jaaql_public_frame_query")
-            continue
-        except Exception:
-            cursor.execute("ROLLBACK TO SAVEPOINT jaaql_public_frame_query")
-        try:
-            # Typed NULLs where a bare NULL leaves PostgreSQL without a type to choose (an overloaded function, an array): the types
-            # PREPARE infers for the arguments, as it does when the query runs
-            text, count = prepared_sql(query)
-            cursor.execute("PREPARE jaaql_public_frame_query AS " + text)
-            cursor.execute(QUERY__parameter_types)
-            types = (cursor.fetchone() or [[]])[0] or []
-            cursor.execute("DEALLOCATE jaaql_public_frame_query")
-            typed = re.sub(r"\$(\d+)\b", lambda match: "NULL::" + types[int(match.group(1)) - 1] if int(match.group(1)) <= len(types)
-                           else match.group(0), text) if count else text
-            cursor.execute("CREATE TEMP VIEW " + view + " AS " + typed)
-            cursor.execute("RELEASE SAVEPOINT jaaql_public_frame_query")
-        except Exception as ex:
-            cursor.execute("ROLLBACK TO SAVEPOINT jaaql_public_frame_query")
-            failed += 1
-            log("Public frames: query %d of the public frames could not be read for its rights and is left out (%s)" %
-                (index, str(ex).strip().splitlines()[0] if str(ex).strip() else type(ex).__name__))
+    try:
+        cursor.execute("SELECT current_schemas(false)")
+        search_path = cursor.fetchone()[0]
+        for index, query in enumerate(list(public_frames.queries) + list(extra_queries)):
+            failed += 0 if _read_into_a_view(cursor, index, query, log) else 1
+    finally:
+        cursor.execute("RESET ROLE")
 
     granted_relations, granted_functions, schemas = 0, 0, set()
     cursor.execute(QUERY__dependencies)
-    dependencies = cursor.fetchall()
-    cursor.execute(QUERY__procedures, (sorted(public_frames.procedures),))
-    dependencies += [("function", signature, schema) for signature, schema in cursor.fetchall()]
-    for kind, name, schema in sorted(set(dependencies)):
+    rows = cursor.fetchall()
+    names = sorted(set(public_frames.procedures) | set(procedures))
+    cursor.execute(QUERY__procedures, (names, search_path))
+    found = {}
+    for name, signature, schema in cursor.fetchall():
+        found.setdefault(name, []).append((signature, schema))
+    for name, functions in sorted(found.items()):
+        # /call-proc picks among several functions of one name by the arguments the caller sends, so a name with more than one would let
+        # the anonymous account run one no public frame calls: none of them is granted (and the route refuses the name, JAAQLModel.call_proc)
+        if len(functions) > 1:
+            log(LINE__overloaded % (name, len(functions), ", ".join(sorted(signature for signature, _ in functions))))
+            continue
+        rows += [("function", signature, schema, True) for signature, schema in functions]
+    dependencies = {}
+    for kind, name, schema, named in rows:
+        dependencies[(kind, name)] = (schema, named or dependencies.get((kind, name), (schema, False))[1])
+    for (kind, name), (schema, named) in sorted(dependencies.items()):
         if kind == "relation":
             cursor.execute("SELECT has_table_privilege(%s, %s::regclass, 'SELECT')", (ROLE__registered, name))
-            if cursor.fetchone()[0]:
-                cursor.execute("GRANT SELECT ON " + name + " TO " + role)
-                granted_relations += 1
-                schemas.add(schema)
+            grant = "GRANT SELECT ON " + name + " TO " + role
         else:
             cursor.execute("SELECT has_function_privilege(%s, %s::regprocedure, 'EXECUTE')", (ROLE__registered, name))
-            if cursor.fetchone()[0]:
-                cursor.execute("GRANT EXECUTE ON FUNCTION " + name + " TO " + role)
-                granted_functions += 1
-                schemas.add(schema)
-    for schema in sorted(schemas - {SCHEMA__public}):
-        cursor.execute("SELECT has_schema_privilege(%s, %s, 'USAGE')", (ROLE__registered, schema))
-        if cursor.fetchone()[0]:
-            cursor.execute("GRANT USAGE ON SCHEMA " + _quote_ident(schema) + " TO " + role)
+            grant = "GRANT EXECUTE ON FUNCTION " + name + " TO " + role
+        if not cursor.fetchone()[0]:
+            continue
+        if not _granted(cursor, grant, log):
+            failed += 1
+            continue
+        if kind == "relation":
+            granted_relations += 1
+        else:
+            granted_functions += 1
+        if named:
+            schemas.add(schema)
+    for schema in sorted(schemas):
+        cursor.execute("SELECT has_schema_privilege(%s, %s, 'USAGE'), has_schema_privilege(%s, %s, 'USAGE')",
+                       (ROLE__registered, schema, anonymous_role, schema))
+        registered_may, anonymous_may = cursor.fetchone()
+        if registered_may and not anonymous_may and not _granted(cursor, "GRANT USAGE ON SCHEMA " + _quote_ident(schema) + " TO " + role, log):
+            failed += 1
     cursor.execute("DISCARD TEMP")
-    return {"relations": granted_relations, "functions": granted_functions, "failed": failed, "skipped": False}
+    if not registered_has_temporary:
+        cursor.execute("REVOKE TEMPORARY ON DATABASE " + database + " FROM " + ROLE__registered)
+    return {"relations": granted_relations, "functions": granted_functions, "failed": failed, "skipped": False, "revoked": revoked}
 
 
-def report_grant_failure(ex: Exception):
-    # The grants are never in the way of serving: a failure leaves the account with what it had, which is never more than its public frames'
+def _read_into_a_view(cursor, index: int, query: str, log) -> bool:
+    view = "pg_temp." + _quote_ident("jaaql_public_frame_%d" % index)
+    cursor.execute("SAVEPOINT jaaql_public_frame_query")
+    try:
+        _one_statement(cursor, "CREATE TEMP VIEW " + view + " AS " + view_sql(query))
+        cursor.execute("RELEASE SAVEPOINT jaaql_public_frame_query")
+        return True
+    except Exception:
+        cursor.execute("ROLLBACK TO SAVEPOINT jaaql_public_frame_query")
+    # Typed NULLs where a bare NULL leaves PostgreSQL without a type to choose (an overloaded function, an array): the types PREPARE infers
+    # for the arguments, as it does when the query runs. PREPARE outlives a rollback, so the statement, named for this query alone, is
+    # deallocated whatever happens
+    name = PREPARED__prefix + str(index)
+    prepared = False
+    try:
+        text, count = prepared_sql(query)
+        _one_statement(cursor, "PREPARE " + _quote_ident(name) + " AS " + text)
+        prepared = True
+        cursor.execute(QUERY__parameter_types, (name,))
+        types = (cursor.fetchone() or [[]])[0] or []
+        typed = re.sub(r"\$(\d+)\b", lambda match: "NULL::" + types[int(match.group(1)) - 1] if int(match.group(1)) <= len(types)
+                       else match.group(0), text) if count else text
+        _one_statement(cursor, "CREATE TEMP VIEW " + view + " AS " + typed)
+        cursor.execute("RELEASE SAVEPOINT jaaql_public_frame_query")
+        return True
+    except Exception as ex:
+        cursor.execute("ROLLBACK TO SAVEPOINT jaaql_public_frame_query")
+        log("Public frames: query %d of the public frames could not be read for its rights and is left out (%s)" % (index, _first_line(ex)))
+        return False
+    finally:
+        if prepared:
+            cursor.execute("DEALLOCATE " + _quote_ident(name))
+
+
+def _granted(cursor, grant: str, log) -> bool:
+    # One grant that fails (an object dropped meanwhile, a name PostgreSQL refuses) is logged and skipped, never the others' undoing
+    cursor.execute("SAVEPOINT jaaql_public_frame_grant")
+    try:
+        cursor.execute(grant)
+        cursor.execute("RELEASE SAVEPOINT jaaql_public_frame_grant")
+        return True
+    except Exception as ex:
+        cursor.execute("ROLLBACK TO SAVEPOINT jaaql_public_frame_grant")
+        log("Public frames: %s failed and is skipped (%s)" % (grant, _first_line(ex)))
+        return False
+
+
+def _first_line(ex: Exception) -> str:
+    return str(ex).strip().splitlines()[0] if str(ex).strip() else type(ex).__name__
+
+
+def report_grant_failure(ex: Exception, database: str = None):
+    # The grants are never in the way of serving: a database whose grants fail is left with nothing of the role's own (JAAQLModel), and the
+    # routes hold the anonymous account to the public frames whatever the database grants
     traceback.print_exc()
-    print("Public frames: the anonymous account's rights were not brought up to date (%s)" % ex)
+    print("Public frames: the anonymous account's rights %swere not brought up to date (%s)" %
+          ("in database %s " % database if database else "", _first_line(ex)))
