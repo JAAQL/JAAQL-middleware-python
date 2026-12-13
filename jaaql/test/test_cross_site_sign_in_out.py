@@ -29,6 +29,7 @@ import os
 import re
 import unittest
 import urllib.parse
+from types import SimpleNamespace
 from unittest import mock
 
 from jaaql.constants import USERNAME__anonymous, PASSWORD__anonymous
@@ -110,8 +111,13 @@ class CrossSiteCase(ServerErrorCase):
         stub.refresh_expiry_ms = 604800000
         stub.use_oidc_basic = True
         for name in ["get_auth_token", "logout_cookie", "begin_oidc_logout", "finish_oidc_logout", "_end_oidc_application_session",
-                     "_oidc_logout_path", "_oidc_logout_state_cookie_attrs", "_is_usable_id_token_hint"]:
+                     "_oidc_logout_path", "_oidc_logout_state_cookie_attrs", "_is_usable_id_token_hint", "_end_identity_provider_session"]:
             self.quiet.enter_context(mock.patch.object(stub, name, getattr(JAAQLModel, name).__get__(stub), create=True))
+        # What the sign-out posts to the identity provider itself (the hint, in the body of a request to its end-session endpoint)
+        self.posted = []
+        self.quiet.enter_context(mock.patch.object(stub, "idp_session", SimpleNamespace(
+            post=lambda url, data=None, **kwargs: self.posted.append((url, data)) or SimpleNamespace(status_code=200)), create=True))
+        self.quiet.enter_context(mock.patch.dict(os.environ, {"KEYCLOAK_URL": ""}))
         self.quiet.enter_context(mock.patch.object(stub, "get_db_crypt_key", lambda: CRYPT_KEY, create=True))
         self.quiet.enter_context(mock.patch.object(stub, "get_repeatable_salt", lambda addition=None: b"salt" * 4, create=True))
         self.quiet.enter_context(mock.patch.object(stub, "_check_email_confirmation_grace_period", lambda account, email=None: None, create=True))
@@ -204,11 +210,16 @@ class TestTheSignOutByCookie(CrossSiteCase):
 class TestTheSignOutThroughTheIdentityProvider(CrossSiteCase):
 
     def begin(self, headers, cookies):
+        self.posted.clear()
         res = self.send("GET", "/oidc/logout", headers, cookies=cookies, query=LOGOUT_QUERY)
         self.assertEqual(302, res.status_code, res.get_data())
         location = urllib.parse.urlsplit(res.headers["Location"])
         self.assertEqual(END_SESSION, urllib.parse.urlunsplit((location.scheme, location.netloc, location.path, "", "")))
-        return res, dict(urllib.parse.parse_qsl(location.query))
+        query = dict(urllib.parse.parse_qsl(location.query))
+        # The browser is sent there with the client_id, never with an ID token
+        self.assertEqual(CLIENT_ID, query["client_id"])
+        self.assertNotIn("id_token_hint", query)
+        return res, query
 
     def back(self, state, cookies, headers):
         # Keycloak's redirect to /oidc/post-logout, with the cookies and Sec-Fetch-Site the browser sends there
@@ -261,16 +272,20 @@ class TestTheSignOutThroughTheIdentityProvider(CrossSiteCase):
 
     def test_a_caller_s_id_token_hint_is_sent_only_for_a_sign_out_started_on_the_site(self):
         # With a token of a session of its own choosing, a page elsewhere would have Keycloak end that session without asking, and a client of
-        # it with front-channel logout would return from a page on the application's origin, which carries the logout state cookie
+        # it with front-channel logout would return from a page on the application's origin, which carries the logout state cookie. When it is
+        # sent, JAAQL posts it to the identity provider itself; the browser goes on with the client_id either way
         hint = "an.id-token.of-a-session-the-caller-chose"
         for name, headers, sent in [("a link on another site", LINK_ON_ANOTHER_SITE, False), ("a link on another host", LINK_ON_A_SIBLING_HOST, False),
                                     ("the application's own page", CHROMIUM_ANSWERED, True), ("a browser that does not say", OLD_BROWSER_NAVIGATION, True)]:
             with self.subTest(name):
+                self.posted.clear()
                 res = self.send("GET", "/oidc/logout", headers, cookies={COOKIE_JAAQL_AUTH: A_SESSION},
                                 query=LOGOUT_QUERY + "&" + urllib.parse.urlencode({"id_token_hint": hint}))
                 query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(res.headers["Location"]).query))
-                self.assertEqual(hint if sent else None, query.get("id_token_hint"))
-                self.assertEqual(None if sent else CLIENT_ID, query.get("client_id"))
+                self.assertNotIn("id_token_hint", query)
+                self.assertNotIn(hint, urllib.parse.unquote(res.headers["Location"]))
+                self.assertEqual(CLIENT_ID, query.get("client_id"))
+                self.assertEqual([(END_SESSION, {"id_token_hint": hint, "client_id": CLIENT_ID})] if sent else [], self.posted)
 
     def test_the_question_answered_on_the_site_ends_the_application_session(self):
         # Keycloak had a session and asked; the person answered on its page, on the application's origin, so the browser sends the logout
@@ -297,8 +312,13 @@ class TestTheSignOutThroughTheIdentityProvider(CrossSiteCase):
             with self.subTest(name):
                 with mock.patch.object(self.model, "_is_usable_id_token_hint", lambda *args: True):
                     res, query = self.begin(headers, {COOKIE_JAAQL_AUTH: A_SESSION, COOKIE_OIDC_ID_TOKEN: id_token})
-                self.assertEqual(id_token, query["id_token_hint"])
+                self.assertEqual([(END_SESSION, {"id_token_hint": id_token, "client_id": CLIENT_ID})], self.posted)
+                self.assertNotIn(id_token, urllib.parse.unquote(res.headers["Location"]))
                 self.assertSessionEnded(set_cookies(res))
+                # Keycloak, its session ended by that post, asks nothing and returns at once; the chain started on the site, so the logout
+                # state cookie comes back
+                state = set_cookies(res)[COOKIE_OIDC_LOGOUT][0]
+                self.assertSessionEnded(self.back(query["state"], {COOKIE_OIDC_LOGOUT: state}, headers))
 
     def test_a_leftover_logout_state_cookie_of_another_sign_out_ends_nothing(self):
         _, first = self.begin(LINK_ON_ANOTHER_SITE, {COOKIE_JAAQL_AUTH: A_SESSION})

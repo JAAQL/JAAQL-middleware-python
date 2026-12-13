@@ -6,12 +6,16 @@ cookie; their other attributes are unchanged.
 The code exchange (/exchange-auth-code, exchange_auth_code) keeps the verified ID token of the login in the oidc_id_token cookie: HttpOnly,
 sent only to the logout route (/api/oidc/logout behind the container's nginx), with the Secure of the other OIDC cookies, SameSite=Strict
 (the others are Lax) and for as long as the login can be refreshed (token_refresh_expiry_ms). The sign-out (/oidc/logout,
-begin_oidc_logout) sends it to the identity provider as id_token_hint, so Keycloak ends the session without asking "Do you want to log
-out?", and deletes it. With one Keycloak would refuse (signed with a key the realm does not have, issued to another client, no JWT), it
-sends the client_id instead and Keycloak asks, as it always did. An ID token past its expiry is still sent: Keycloak takes it. With the
-cookie, the sign-out also deletes the application's own session cookie, jaaql_auth, under the Path it was set with (/api in the container).
-Without the cookie, as when a page on another site sends the browser to the sign-out (a Strict cookie does not come with that), it sends
-the client_id, so Keycloak asks when it has a session, and deletes neither cookie.
+begin_oidc_logout) posts it to the identity provider's end-session endpoint itself, as id_token_hint in the body of a request to the
+backchannel host (KEYCLOAK_URL, or the discovery document's host), so Keycloak ends the session without asking "Do you want to log out?",
+and deletes it; the browser is sent to the end-session page with the client_id, never with the token, so the token is in no address and so in
+no nginx log, also when the identity server cannot be reached and nginx writes the request into its error log. Keycloak, its session ended,
+then asks nothing there either. When that post fails (refused, timed out, a certificate that fails verification, an error answer) the browser
+is sent on all the same and Keycloak asks if it still has the session; the line JAAQL prints names no token. With a token Keycloak would refuse
+(signed with a key the realm does not have, issued to another client, no JWT), nothing is posted and Keycloak asks, as it always did. An ID
+token past its expiry is still posted: Keycloak takes it. With the cookie, the sign-out also deletes the application's own session cookie,
+jaaql_auth, under the Path it was set with (/api in the container). Without the cookie, as when a page on another site sends the browser to
+the sign-out (a Strict cookie does not come with that), it posts nothing, so Keycloak asks when it has a session, and deletes neither cookie.
 
 The sign-out's state goes to Keycloak signed (JWT purpose oidc_logout: where the application lands, and a nonce) and the same value into the
 logout state cookie, oidc_logout: HttpOnly, SameSite=Strict, sent only to /oidc/post-logout, as long as a login's state. The login's own state
@@ -26,6 +30,8 @@ session, and so asks nothing, ends nothing either. A state JAAQL did not sign, o
 Needs only the package's requirements: the jaaql lookups, the discovery document, the realm's keys and the identity provider are replaced,
 so no database or identity provider is reached
 """
+import contextlib
+import io
 import os
 import time
 import unittest
@@ -34,6 +40,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import jwt
+import requests
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized
@@ -48,6 +55,8 @@ JWT_KEY = "jwt-secret-of-thirty-two-bytes!!"
 BASE_URL = "http://localhost"
 ISSUER = BASE_URL + "/realms/MfaTest"
 END_SESSION = ISSUER + "/protocol/openid-connect/logout"
+# Where JAAQL posts the hint: the end-session endpoint on the discovery document's host (user_registry's discovery_url) without KEYCLOAK_URL
+BACKCHANNEL_END_SESSION = "http://localhost:8080/realms/MfaTest/protocol/openid-connect/logout"
 CLIENT_ID = "mfatest"
 REFRESH_EXPIRY_MS = 604800000
 REALM_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -77,6 +86,20 @@ class RealmKeys:
         return SimpleNamespace(key=REALM_KEY.public_key())
 
 
+class IdentityProvider:
+    # JAAQL's requests session to the identity provider (idp_session): records each post, and answers with a status or raises
+    def __init__(self, status=200, raises=None):
+        self.status = status
+        self.raises = raises
+        self.posts = []
+
+    def post(self, url, data=None, **kwargs):
+        self.posts.append({"url": url, "data": data, **kwargs})
+        if self.raises is not None:
+            raise self.raises
+        return SimpleNamespace(status_code=self.status, headers={}, text="")
+
+
 def a_model(is_container=True, is_https=False):
     jaaql_model = JAAQLModel.__new__(JAAQLModel)
     jaaql_model.use_easyauth = False
@@ -92,6 +115,7 @@ def a_model(is_container=True, is_https=False):
     jaaql_model.vigilant_sessions = False
     jaaql_model.fetch_discovery_content = lambda *args: DISCOVERY
     jaaql_model.fetch_jwks_client = lambda *args: RealmKeys()
+    jaaql_model.idp_session = IdentityProvider()
     return jaaql_model
 
 
@@ -178,16 +202,38 @@ class TestIdTokenCookie(unittest.TestCase):
             jaaql_model.exchange_auth_code({"code": "the-code", "state": "s1"}, "oidc-cookie", "127.0.0.1", response)
         return response
 
-    def logout(self, cookie=None, inputs=None, is_container=True, is_https=False, started_on_the_site=True):
+    def logout(self, cookie=None, inputs=None, is_container=True, is_https=False, started_on_the_site=True, identity_provider=None,
+               keycloak_url=""):
+        # /oidc/logout; what JAAQL posted to the identity provider is left in self.posted, and what it printed in self.printed
         response = JAAQLResponse()
-        with Patched(registry_lookups()):
-            a_model(is_container, is_https).begin_oidc_logout(
+        jaaql_model = a_model(is_container, is_https)
+        jaaql_model.idp_session = identity_provider or IdentityProvider()
+        printed = io.StringIO()
+        with Patched(registry_lookups() + [mock.patch.dict(os.environ, {"KEYCLOAK_URL": keycloak_url})]), contextlib.redirect_stdout(printed):
+            jaaql_model.begin_oidc_logout(
                 {"application": "mfatest", "provider": "Relay Systems", "tenant": "default", "redirect_uri": "index.html", **(inputs or {})},
                 response, cookie, started_on_the_site=started_on_the_site)
+        self.posted, self.printed = jaaql_model.idp_session.posts, printed.getvalue()
         location = urllib.parse.urlsplit(response.raw_headers["Location"])
         self.assertEqual(302, response.response_code)
         self.assertEqual(END_SESSION, urllib.parse.urlunsplit((location.scheme, location.netloc, location.path, "", "")))
+        # Whatever the case, no token is ever in the address the browser is sent to, nor in what JAAQL printed
+        for token in [cookie, (inputs or {}).get("id_token_hint")]:
+            if token:
+                for written in [response.raw_headers["Location"], urllib.parse.unquote(response.raw_headers["Location"]), self.printed]:
+                    self.assertNotIn(token, written)
+                    self.assertNotIn(token.split(".")[1] if "." in token else token, written)
         return response, dict(urllib.parse.parse_qsl(location.query))
+
+    def assertPosted(self, token, url=BACKCHANNEL_END_SESSION):
+        # One post of the token to the end-session endpoint, in the body, not followed, with a timeout
+        self.assertEqual([{"url": url, "data": {"id_token_hint": token, "client_id": CLIENT_ID}, "allow_redirects": False,
+                           "timeout": model.TIMEOUT__end_identity_provider_session}], self.posted)
+
+    def assertSentWithTheClientIdOnly(self, query):
+        self.assertEqual(CLIENT_ID, query["client_id"])
+        self.assertNotIn("id_token_hint", query)
+        self.assertEqual({"post_logout_redirect_uri", "state", "client_id"}, set(query))
 
     def assertDeleted(self, response, path="/api/oidc/logout", secure=False, name=COOKIE_OIDC_ID_TOKEN):
         (cookie_name, value), rest = attributes(response.cookies[name])
@@ -241,32 +287,62 @@ class TestIdTokenCookie(unittest.TestCase):
 
     # The sign-out, with the cookie
 
-    def test_the_logout_sends_the_kept_id_token_as_id_token_hint_and_deletes_it(self):
+    def test_the_logout_posts_the_kept_id_token_to_the_identity_provider_and_deletes_it(self):
         token = id_token()
         response, query = self.logout(cookie=token)
-        self.assertEqual(token, query["id_token_hint"])
-        self.assertNotIn("client_id", query)
+        self.assertPosted(token)
+        self.assertSentWithTheClientIdOnly(query)
         self.assertEqual(BASE_URL + "/api/oidc/post-logout", query["post_logout_redirect_uri"])
         self.assertDeleted(response)
+        self.assertEqual("", self.printed)
 
-    def test_an_id_token_past_its_expiry_is_still_sent(self):
+    def test_the_post_goes_to_the_backchannel_host_with_keycloak_url(self):
+        # As the token request does (_keycloak_backchannel_origin): KEYCLOAK_URL's scheme and host, the end-session endpoint's path
+        token = id_token()
+        self.logout(cookie=token, keycloak_url="https://identity.relay-systems.com/")
+        self.assertPosted(token, url="https://identity.relay-systems.com/realms/MfaTest/protocol/openid-connect/logout")
+
+    def test_an_id_token_past_its_expiry_is_still_posted(self):
         token = id_token(expires_in=-3600)
         response, query = self.logout(cookie=token)
-        self.assertEqual(token, query["id_token_hint"])
+        self.assertPosted(token)
         self.assertDeleted(response)
 
     def test_the_deletion_names_the_path_the_cookie_was_set_with(self):
-        response, query = self.logout(cookie=id_token(), is_container=False, is_https=True)
-        self.assertIn("id_token_hint", query)
+        token = id_token()
+        response, query = self.logout(cookie=token, is_container=False, is_https=True)
+        self.assertPosted(token)
         self.assertDeleted(response, path="/oidc/logout", secure=True)
+
+    def test_when_the_identity_provider_cannot_end_its_session_the_sign_out_goes_on_and_names_no_token(self):
+        # The identity server refuses the connection, does not answer, presents a certificate that fails verification, or answers with an
+        # error (Keycloak's 400 for a hint it cannot verify, the identity server's nginx's 502 while Keycloak is down): the application's
+        # session still ends at once and the browser is still sent to the end-session page with the client_id, where Keycloak asks if it still
+        # has its session. The printed line says why, without the token
+        for name, identity_provider, reason in [
+                ("connection refused", IdentityProvider(raises=requests.exceptions.ConnectionError("[Errno 111] Connection refused")), "ConnectionError"),
+                ("timed out", IdentityProvider(raises=requests.exceptions.ConnectTimeout("timed out")), "ConnectTimeout"),
+                ("certificate verification failed", IdentityProvider(raises=requests.exceptions.SSLError("CERTIFICATE_VERIFY_FAILED")), "SSLError"),
+                ("the hint refused", IdentityProvider(status=400), "answered 400"),
+                ("Keycloak down behind the identity server's nginx", IdentityProvider(status=502), "answered 502")]:
+            with self.subTest(name):
+                token = id_token()
+                response, query = self.logout(cookie=token, identity_provider=identity_provider)
+                self.assertPosted(token)
+                self.assertSentWithTheClientIdOnly(query)
+                self.assertDeleted(response)
+                self.assertDeleted(response, path="/api", name=COOKIE_JAAQL_AUTH)
+                self.assertIn(COOKIE_OIDC_LOGOUT, response.cookies)
+                self.assertIn("The identity provider's session was not ended from the server", self.printed)
+                self.assertIn(reason, self.printed)
 
     # The sign-out, without a usable cookie: the client_id, as before
 
     def test_without_the_cookie_the_logout_sends_the_client_id_as_before(self):
         response, query = self.logout()
-        self.assertEqual(CLIENT_ID, query["client_id"])
-        self.assertNotIn("id_token_hint", query)
+        self.assertSentWithTheClientIdOnly(query)
         self.assertEqual(BASE_URL + "/api/oidc/post-logout", query["post_logout_redirect_uri"])
+        self.assertEqual([], self.posted)
 
     def test_without_the_cookie_the_logout_ends_neither_session_before_keycloak_asked(self):
         # As when a page on another site sends the browser to the sign-out: the Strict cookie does not come with it, so the application's
@@ -286,8 +362,8 @@ class TestIdTokenCookie(unittest.TestCase):
                              ("no JWT", "not-a-token")]:
             with self.subTest(name):
                 response, query = self.logout(cookie=cookie)
-                self.assertEqual(CLIENT_ID, query["client_id"])
-                self.assertNotIn("id_token_hint", query)
+                self.assertSentWithTheClientIdOnly(query)
+                self.assertEqual([], self.posted)
                 self.assertDeleted(response)
 
     # The application's own session
@@ -416,8 +492,8 @@ class TestIdTokenCookie(unittest.TestCase):
         for inputs in [None, {"id_token_hint": id_token(audience="a-session-the-caller-chose")}]:
             with self.subTest(caller_hint=inputs is not None):
                 response, query = self.logout(cookie=token, inputs=inputs, started_on_the_site=False)
-                self.assertEqual(CLIENT_ID, query["client_id"])
-                self.assertNotIn("id_token_hint", query)
+                self.assertSentWithTheClientIdOnly(query)
+                self.assertEqual([], self.posted)
                 self.assertNotIn(COOKIE_JAAQL_AUTH, response.cookies)
                 self.assertNotIn(COOKIE_OIDC_ID_TOKEN, response.cookies)
                 (_, state_cookie), _ = attributes(response.cookies[COOKIE_OIDC_LOGOUT])
@@ -435,10 +511,11 @@ class TestIdTokenCookie(unittest.TestCase):
                 self.assertNotIn(COOKIE_OIDC, response.cookies)
 
     def test_an_id_token_hint_sent_by_the_caller_is_used_as_before(self):
+        # In place of the kept token, and posted as it is, never in the address
         sent = id_token(audience="as-the-caller-sends-it")
         response, query = self.logout(cookie=id_token(), inputs={"id_token_hint": sent})
-        self.assertEqual(sent, query["id_token_hint"])
-        self.assertNotIn("client_id", query)
+        self.assertPosted(sent)
+        self.assertSentWithTheClientIdOnly(query)
 
 
 if __name__ == "__main__":

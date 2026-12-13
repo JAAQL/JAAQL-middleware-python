@@ -3448,6 +3448,29 @@ WHERE
             print(f"The kept ID token is not sent as id_token_hint: {type(ex).__name__}: {ex}")
             return False
 
+    def _end_identity_provider_session(self, end_session: str, id_token: str, client_id: str, discovery_url: str) -> bool:
+        # The ID token goes to the identity provider from here, in the body of a POST to its end-session endpoint on the backchannel host
+        # (KEYCLOAK_URL, as the token request), and never in an address: nginx writes the request line and the upstream address of a request
+        # whose upstream cannot be reached into its error log, the box's for the application's /realms/ proxy and the identity server's for
+        # Keycloak behind it, and no configuration shortens them. Keycloak, given the hint without a browser of its own, ends the session the
+        # token names (it answers 200 with its logged-out page, or 400 for a hint it cannot verify); the browser then goes on to the
+        # end-session page with the client_id only, which asks nothing when Keycloak has no session any more, so the sign-out stays one click.
+        # When this fails (the identity server refuses, times out or presents a certificate that fails verification, or refuses the hint) the
+        # browser goes on all the same, and Keycloak asks there if it still has the session
+        try:
+            answer = self.idp_session.post(
+                _rewrite_endpoint_to_origin(end_session, _keycloak_backchannel_origin(discovery_url)),
+                data={"id_token_hint": id_token, "client_id": client_id}, allow_redirects=False, timeout=TIMEOUT__end_identity_provider_session)
+        except requests.RequestException as ex:
+            print(f"The identity provider's session was not ended from the server, so its sign-out page asks if it still has one: "
+                  f"{type(ex).__name__}: {ex}")
+            return False
+        if answer.status_code >= 400:
+            print(f"The identity provider's session was not ended from the server, so its sign-out page asks if it still has one: it answered "
+                  f"{answer.status_code}")
+            return False
+        return True
+
     def begin_oidc_logout(self, inputs: dict, response: JAAQLResponse, id_token_cookie: str = None, started_on_the_site: bool = True):
         """
 		Start RP-initiated logout: clear app cookies (when the kept ID token came with the request), set the logout state cookie (Strict), and
@@ -3532,27 +3555,29 @@ WHERE
         # Optional: clear the UI helper marker
         response.set_cookie(COOKIE_LOGIN_MARKER, value="", is_https=self.is_https, attributes=get_sloppy_cookie_attrs())
 
-        # Build front-channel logout URL (Keycloak requires either id_token_hint OR client_id with post_logout_redirect_uri)
+        # Build front-channel logout URL (Keycloak requires either id_token_hint OR client_id with post_logout_redirect_uri). It carries the
+        # client_id, never the ID token (_end_identity_provider_session)
         url = urllib.parse.urlsplit(end_session)
         q = dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
 
         q["post_logout_redirect_uri"] = post_logout
         q["state"] = state
+        q["client_id"] = db_user_registry[KG__database_user_registry__client_id]  # KC >= 18 accepts this fallback
 
         # With the ID token of the login (the one the code exchange kept, unless the caller sent one), Keycloak ends that session
-        # without asking whether to log out; with only the client_id it asks on its logout-confirm page, as it did before the token was kept.
-        # Neither is sent for a sign-out a page elsewhere started: with a token of a session of its own choosing in the hint, Keycloak, having
-        # none in this browser, would end that one without asking, and a client of it with front-channel logout would make Keycloak return
-        # from a page of its own, on the application's origin, from which the browser does send the logout state cookie
+        # without asking whether to log out, and then the end-session page asks nothing either; with only the client_id it asks on its
+        # logout-confirm page when it has a session, as it did before the token was kept. Neither is used for a sign-out a page elsewhere
+        # started: with a token of a session of its own choosing in the hint, Keycloak would end that one without asking, and a client of it
+        # with front-channel logout would make Keycloak return from a page of its own, on the application's origin, from which the browser
+        # does send the logout state cookie
         id_token_hint = inputs.get("id_token_hint") if started_on_the_site else None
         if not id_token_hint and on_the_site and self._is_usable_id_token_hint(
                 id_token_cookie, discovery, database[KG__application_schema__database], inputs[KG__user_registry__provider],
                 inputs[KG__user_registry__tenant], db_user_registry[KG__database_user_registry__client_id]):
             id_token_hint = id_token_cookie
         if id_token_hint:
-            q["id_token_hint"] = id_token_hint
-        else:
-            q["client_id"] = db_user_registry[KG__database_user_registry__client_id]  # KC >= 18 accepts this fallback
+            self._end_identity_provider_session(end_session, id_token_hint, db_user_registry[KG__database_user_registry__client_id],
+                                                user_registry[KG__user_registry__discovery_url])
 
         logout_url = urllib.parse.urlunsplit((
             url.scheme, url.netloc, url.path,

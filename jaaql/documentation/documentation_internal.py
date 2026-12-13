@@ -598,8 +598,9 @@ DOCUMENTATION__procedures = SwaggerDocumentation(
 
 ARG_RES__id_token_hint = SwaggerArgumentResponse(
 	name="id_token_hint",
-	description="Optional ID Token previously issued to the user; recommended for OIDC RP-initiated logout. Without it, the ID token that "
-	            "the code exchange kept in the oidc_id_token cookie is sent as the hint.",
+	description="Optional ID Token previously issued to the user. Without it, the ID token that the code exchange kept in the oidc_id_token "
+	            "cookie is the hint. JAAQL sends the hint to the OP itself, never in the redirect; a caller that puts it in this route's own "
+	            "address puts it in that address's logs, so BATON never sends one.",
 	arg_type=str,
 	required=False,
     condition="Recommended",
@@ -612,14 +613,17 @@ DOCUMENTATION__oidc_begin_logout = SwaggerDocumentation(
 	methods=SwaggerMethod(
 		name="Begin OIDC logout",
 		description="Sets a logout state cookie (oidc_logout, SameSite=Strict, sent only to /api/oidc/post-logout) and redirects the browser to "
-		            "the OP end-session endpoint with the same signed state. After logout, the OP redirects to /api/oidc/post-logout. "
-		            "The end-session request carries the ID token of the login as id_token_hint (the id_token_hint argument, or else the "
-		            "oidc_id_token cookie that the code exchange set), so the OP ends that session without asking whether to log out; without "
-		            "either, or with a kept token that does not verify against the realm's keys or was issued to another client, it carries "
-		            "the client_id and the OP asks when it has a session. The oidc_id_token cookie is SameSite=Strict, so it comes only with a "
+		            "the OP end-session endpoint with the same signed state and the client_id. After logout, the OP redirects to "
+		            "/api/oidc/post-logout. Before the redirect, JAAQL itself posts the ID token of the login as id_token_hint (the "
+		            "id_token_hint argument, or else the oidc_id_token cookie that the code exchange set) to the OP's end-session endpoint on "
+		            "the backchannel host (KEYCLOAK_URL), in the body of the request, so the OP ends that session without asking whether to log "
+		            "out and the end-session page then has nothing to ask either; the token is never in the redirect's address, and so never in "
+		            "an nginx log of the application's box or the identity server, also when the OP cannot be reached. Without a hint, with a "
+		            "kept token that does not verify against the realm's keys or was issued to another client, or when that post fails, the OP "
+		            "asks on its end-session page when it has a session. The oidc_id_token cookie is SameSite=Strict, so it comes only with a "
 		            "sign-out started on the site (a page on another host of the same site gets it too, which Sec-Fetch-Site: same-site gives "
 		            "away); only for one started on the application's own pages (Sec-Fetch-Site same-origin or none, or no Sec-Fetch-Site) "
-		            "does this route also clear the app session and delete the cookie at once, and only then is an id_token_hint argument sent. "
+		            "does this route also clear the app session and delete the cookie at once, and only then is an id_token_hint argument used. "
 		            "Otherwise, as when a page on another site sends the browser here, nothing is cleared here, and /api/oidc/post-logout clears "
 		            "the app session only if the logout state cookie comes back to it, which a browser sends only when the sign-out started on "
 		            "the site or the OP's question was answered there, never at the end of a chain a page on another site started, even when "
