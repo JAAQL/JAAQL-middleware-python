@@ -3590,15 +3590,17 @@ WHERE
             if any(inputs.get(key) is not None for key in (KEY__database, KEY__role)):
                 raise anonymous_refused(ERR__anonymous_route_refused % ("choose " + ERR__anonymous_database_refused))
 
-        # The compiled queries belong to the configured application: they run in its databases, never in one the request names
+        # The compiled queries belong to the configured application: they run in its databases, never in one the request names, which only
+        # jaaql, a superuser or dba may send at all
         inputs[KEY__application] = self.query_caches["application"]
+        named_database = inputs.get(KEY__database)
 
         # Queries here come from the compiled application query cache (server-authored, single
         # statements), so let postgres execute them as prepared statements
         return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
                       self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, db_cache=db_cache, prepare_statements=True,
                       slow_query_label=slow_queries.Label("execute", refs=refs), client_sql=True,
-                      database_guard=jaaql_database_guard(self.jaaql_lookup_connection, account_id))
+                      database_guard=jaaql_database_guard(self.jaaql_lookup_connection, account_id, named_database))
 
     def call_proc(self, inputs: dict, account_id: str, verification_hook: Queue = None, as_objects: bool = False, singleton: bool = False,
                   is_the_anonymous_user: bool = False):
@@ -3653,7 +3655,7 @@ WHERE
             "_jaaql_procedure": query
         }
 
-        guard = jaaql_database_guard(self.jaaql_lookup_connection, account_id)
+        guard = jaaql_database_guard(self.jaaql_lookup_connection, account_id, inputs.get(KEY__database))
         if is_the_anonymous_user:
             guard = self._one_function_guard(guard, query_name)
         return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
@@ -3702,7 +3704,8 @@ WHERE
         # are its own
         return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
                       self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, client_sql=not server_authored_query,
-                      database_guard=None if server_authored_query else jaaql_database_guard(self.jaaql_lookup_connection, account_id))
+                      database_guard=None if server_authored_query else jaaql_database_guard(
+                          self.jaaql_lookup_connection, account_id, inputs.get(KEY__database) if isinstance(inputs, dict) else None))
 
 
     def _is_usable_id_token_hint(self, id_token: str, discovery: dict, database: str, provider: str, tenant: str, client_id: str):

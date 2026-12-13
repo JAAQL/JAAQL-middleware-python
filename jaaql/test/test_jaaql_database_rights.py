@@ -25,7 +25,8 @@ from jaaql.constants import DB__jaaql, ENDPOINT__is_alive
 from jaaql.db import db_utils_no_circ
 from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
 from jaaql.mvc import model, jaaql_database_rights
-from jaaql.mvc.jaaql_database_rights import SharedFlag, jaaql_database_guard, ERR__jaaql_database_unsecured, ERR__jaaql_database_refused
+from jaaql.mvc.jaaql_database_rights import SharedFlag, jaaql_database_guard, ERR__jaaql_database_unsecured, ERR__jaaql_database_refused, \
+    ERR__database_choice_refused
 from jaaql.mvc.model import JAAQLModel
 from jaaql.test.test_slow_queries import SlowQueryCase
 
@@ -206,6 +207,18 @@ class TestJaaqlDatabaseGuard(unittest.TestCase):
             # Any other database is not asked about at all
             jaaql_database_guard(None, "person-role")("database")
         self.assertEqual(["person-role", "anonymous-role", "jaaql", "dba", "postgres"], asked)
+
+    def test_a_request_that_names_a_database_itself_is_refused_to_a_person_whichever_it_is(self):
+        patch, asked = self.may_use({"dba"})
+        with patch:
+            for database in ["database", "other_site", DB__jaaql]:
+                with self.subTest(database=database):
+                    with self.assertRaises(RequestForbidden) as caught:
+                        jaaql_database_guard(None, "person-role", named_database=database)(database)
+                    self.assertEqual(ERR__jaaql_database_refused if database == DB__jaaql else ERR__database_choice_refused,
+                                     caught.exception.message)
+            jaaql_database_guard(None, "dba", named_database="other_site")("other_site")
+        self.assertEqual(["person-role"] * 3 + ["dba"], asked)
 
     def test_a_request_naming_no_application_resolves_to_database_jaaql_and_is_refused_before_it_connects(self):
         patch, asked = self.may_use(set())

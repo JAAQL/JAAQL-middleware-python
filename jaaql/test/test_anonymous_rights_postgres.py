@@ -36,6 +36,15 @@ from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
 from jaaql.mvc import model
 from jaaql.mvc.jaaql_database_rights import jaaql_database_guard
 from jaaql.mvc.model import JAAQLModel, audit_trail_install_function
+from jaaql.mvc.base_model import BaseJAAQLModel
+from jaaql.mvc.controller import JAAQLController
+from jaaql.constants import VAULT_KEY__super_db_credentials, VAULT_KEY__db_crypt_key, VAULT_KEY__db_repeatable_salt, USERNAME__jaaql, \
+    USERNAME__super_db
+from jaaql.utilities import crypt_utils
+from jaaql.documentation import documentation_internal, documentation_public, documentation_shared
+from jaaql.openapi.swagger_documentation import SwaggerDocumentation, SwaggerFlatResponse, RESPONSE__200_ok
+from jaaql.test.test_slow_queries import StubModel, SUPER_KEY, CRYPT_KEY
+from monitor.main import HEADER__security_bypass, HEADER__security_bypass_jaaql, HEADER__security_specify_user
 from jaaql.mvc.public_frames import PublicFrames, grant_public_frames
 from jaaql.utilities.utils import get_jaaql_root
 
@@ -49,10 +58,12 @@ HELPER_ROLE = "jaaql_test_helper_role"
 JAAQL_PASSWORD = "jaaql-test-password"
 OWNED_DATABASE = "jaaql_test_owned_by_dba"
 OTHERS_DATABASE = "jaaql_test_owned_by_postgres"
+HTTP_SITE_DATABASE = "jaaql_test_http_site"
+HTTP_OTHER_DATABASE = "jaaql_test_http_other"
 SITE_DATABASE = "jaaql_test_site"
 OTHER_SITE_DATABASE = "jaaql_test_other_site"
 MISSING_DATABASE = "jaaql_test_aa_gone"
-CONFIGURED_DATABASES = [OWNED_DATABASE, OTHERS_DATABASE, SITE_DATABASE, OTHER_SITE_DATABASE]
+CONFIGURED_DATABASES = [OWNED_DATABASE, OTHERS_DATABASE, SITE_DATABASE, OTHER_SITE_DATABASE, HTTP_SITE_DATABASE, HTTP_OTHER_DATABASE]
 
 
 # Database jaaql as the image's docker/jaaql.sql makes it at a box's first boot, before JAAQL installs into it
@@ -72,6 +83,33 @@ def make_jaaql_database(admin_uri):
     with psycopg.connect(admin_uri.rsplit("/", 1)[0] + "/jaaql", autocommit=True) as db:
         for statement in JAAQL_DATABASE_AS_THE_IMAGE_MAKES_IT:
             db.execute(statement)
+
+
+class PostgresRoutesModel(StubModel):
+    """
+    StubModel, with the real JAAQLModel methods of the routes that check who may configure an application or create accounts, and write as
+    jaaql, and a site with one compiled query
+    """
+    require_account_rights = JAAQLModel.require_account_rights
+    require_configuration_rights = JAAQLModel.require_configuration_rights
+    set_procedures = JAAQLModel.set_procedures
+    attach_dispatcher_credentials = JAAQLModel.attach_dispatcher_credentials
+    create_account_with_potential_api_key = JAAQLModel.create_account_with_potential_api_key
+    shallow_federate_batch_potential_with_api_key = JAAQLModel.shallow_federate_batch_potential_with_api_key
+    get_vault_repeatable_salt = BaseJAAQLModel.get_vault_repeatable_salt
+    get_repeatable_salt = BaseJAAQLModel.get_repeatable_salt
+    _one_function_guard = JAAQLModel._one_function_guard
+    _super_interface = JAAQLModel._super_interface
+
+    def __init__(self, vault, lookup, accounts):
+        super().__init__(vault=vault)
+        self.jaaql_lookup_connection = lookup
+        self.accounts = accounts
+        self.query_caches = {"application": "httpsite", "queries": {"index.frame.ts": ["SELECT 1 AS one"]}}
+        self.db_cache = 1
+
+    def get_bypass_user(self, username, ip_address):
+        return self.accounts[username], None
 
 
 @unittest.skipUnless(os.environ.get(ENVIRON__test_postgres_uri), "set " + ENVIRON__test_postgres_uri + " to run against a scratch Postgres")
@@ -412,6 +450,130 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
         printed = self.site({})
         self.assertIn("no queries.json is loaded", printed)
         self.assertFalse(self.anonymous_may(SITE_DATABASE, "has_table_privilege", "contact_mail", "SELECT"))
+
+    def routes(self):
+        # JAAQL's routes through its controller, on the real database jaaql and a site's database, each request as the account the box's
+        # bypass names (with-user), as a person's session, the deploy's dba, jaaql and the superuser are served
+        with psycopg.connect(self.admin_uri, autocommit=True) as admin:
+            for database in [HTTP_SITE_DATABASE, HTTP_OTHER_DATABASE]:
+                admin.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)")
+                admin.execute("CREATE DATABASE " + database + " OWNER dba")
+        self.assertEqual((0, 0, 0, 0), self.secure())
+        for database in [HTTP_SITE_DATABASE, HTTP_OTHER_DATABASE]:
+            with self.connect() as db:
+                # As the deploy sets an application's database up
+                db.execute("SET SESSION AUTHORIZATION dba")
+                db.execute("SELECT configure_database_for_use_with_jaaql(%s)", (database,))
+        with self.connect() as db:
+            db.execute("SET ROLE jaaql")
+            db.execute("DELETE FROM application WHERE name IN ('httpsite', 'jaaqlapp')")
+            db.execute("INSERT INTO application (name, base_url) VALUES ('httpsite', 'http://site'), ('jaaqlapp', 'http://jaaqlapp')")
+            db.execute("INSERT INTO application_schema (application, name, database) VALUES ('httpsite', 'default', %s), "
+                       "('jaaqlapp', 'default', 'jaaql')", (HTTP_SITE_DATABASE,))
+            db.execute("UPDATE application SET default_schema = 'default', is_live = true WHERE name IN ('httpsite', 'jaaqlapp')")
+            db.execute("INSERT INTO email_dispatcher (application, name, display_name, url) VALUES ('httpsite', 'mail', 'Site', 'kept.example')")
+            db.execute("RESET ROLE")
+        vault = {VAULT_KEY__super_db_credentials: self.admin_uri.rsplit("/", 1)[0] + "/", VAULT_KEY__db_crypt_key: CRYPT_KEY.decode(),
+                 VAULT_KEY__db_repeatable_salt: crypt_utils.fetch_random_readable_salt().decode()}
+        accounts = {"person": self.person, "dba": "dba", USERNAME__jaaql: "jaaql", USERNAME__super_db: self.user}
+        lookup = create_interface(CONFIG, self.address, self.port, "jaaql", "jaaql", JAAQL_PASSWORD)
+        stub = PostgresRoutesModel(SimpleNamespace(get_obj=vault.get, has_obj=lambda key: key in vault), lookup, accounts)
+        controller = JAAQLController(stub, True, "http+unix://%2Ftmp%2Fjaaql.sock")
+        controller.create_app()
+        client = controller.app.test_client()
+        quiet = contextlib.ExitStack()
+        quiet.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        quiet.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        quiet.enter_context(mock.patch.object(model, "is_federation_procedure", return_value=False))
+        # As create_app's produce_all_documentation leaves them at boot: a method that declares no 200 answers 200 OK
+        for module in (documentation_internal, documentation_public, documentation_shared):
+            for documentation in [value for value in vars(module).values() if isinstance(value, SwaggerDocumentation)]:
+                for method in documentation.methods:
+                    if not any(response.code == 200 for response in method.responses):
+                        quiet.enter_context(mock.patch.object(method, "responses", method.responses + [SwaggerFlatResponse(RESPONSE__200_ok)]))
+        self.addCleanup(quiet.close)
+        self.addCleanup(lookup.close)
+
+        def send(account, route, body):
+            headers = {HEADER__security_bypass: SUPER_KEY}
+            if account not in (USERNAME__super_db, USERNAME__jaaql):
+                headers[HEADER__security_specify_user] = account
+            elif account == USERNAME__jaaql:
+                headers = {HEADER__security_bypass_jaaql: stub.local_jaaql_access_key}
+            return client.post(route, json=body, headers=headers)
+        return send
+
+    def counts(self):
+        # Every row of every table of database jaaql, counted, and the dispatcher's address
+        with self.connect() as db:
+            tables = [name for (name,) in db.execute("SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND "
+                                                     "c.relkind = 'r' ORDER BY 1").fetchall()]
+            return {table: db.execute('SELECT count(*) FROM "%s"' % table).fetchone()[0] for table in tables}, \
+                db.execute("SELECT url FROM email_dispatcher WHERE application = 'httpsite'").fetchone()
+
+    def test_a_signed_in_person_is_refused_jaaqls_own_configuration_and_database_and_the_deploy_and_jaaql_are_served(self):
+        send = self.routes()
+        before = self.counts()
+        procedures = {"application": "httpsite", "procs": [{"name": "probe", "command": "true", "access": "P", "cron": None}]}
+        dispatcher = {"application": "httpsite", "name": "mail", "url": "elsewhere.example", "port": 25, "username": "u", "password": "p"}
+        account = {"username": "made-by-the-test@example.test", "password": None}
+        for route, body in [("/procedures", procedures), ("/internal/dispatchers", dispatcher), ("/accounts", account),
+                            ("/accounts/batch", {"accounts": []})]:
+            with self.subTest(route=route):
+                self.assertEqual(403, send("person", route, body).status_code)
+        self.assertEqual(before, self.counts())
+
+        # JAAQL's own insert, update and delete of each of its tables, with no application, with the site's and with one whose database
+        # is jaaql: refused, and nothing stored
+        with self.connect() as db:
+            functions = [name for (name,) in db.execute("SELECT p.proname FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND "
+                                                        "p.proname ~ '[.](insert|update|delete)$' ORDER BY 1").fetchall()]
+        self.assertGreater(len(functions), 30)
+        for function in functions:
+            for application, refused in [(None, 403), ("jaaqlapp", 403), ("httpsite", None)]:
+                body = {"query": function, "parameters": {}}
+                if application:
+                    body["application"] = application
+                with self.subTest(function=function, application=application):
+                    answer = send("person", "/call-proc", body).status_code
+                    self.assertEqual(refused, answer) if refused else self.assertTrue(400 <= answer < 500, answer)
+        self.assertEqual(before, self.counts())
+
+        # /submit and /execute naming database jaaql or another application's database, or reaching jaaql without one
+        for body in [{"query": "SELECT 1 AS one", "database": "jaaql"}, {"query": "SELECT 1 AS one", "database": HTTP_OTHER_DATABASE},
+                     {"query": "SELECT 1 AS one"}, {"query": "SELECT 1 AS one", "application": "jaaqlapp"},
+                     {"query": "SELECT 1 AS one", "application": "httpsite", "database": HTTP_OTHER_DATABASE}]:
+            with self.subTest(submit=body):
+                self.assertEqual(403, send("person", "/submit", body).status_code)
+        for body in [{"query": {"one": "index.frame.ts:0"}, "database": "jaaql"},
+                     {"query": {"one": "index.frame.ts:0"}, "database": HTTP_OTHER_DATABASE}]:
+            with self.subTest(execute=body):
+                self.assertEqual(403, send("person", "/execute", body).status_code)
+        # What a person is served as before: the site's own queries
+        self.assertEqual(200, send("person", "/submit", {"query": "SELECT 1 AS one", "application": "httpsite"}).status_code)
+        self.assertEqual(200, send("person", "/execute", {"query": {"one": "index.frame.ts:0"}}).status_code)
+        self.assertEqual(before, self.counts())
+
+        # The deploy (dba), jaaql and the superuser are served on each
+        answer = send("dba", "/procedures", procedures)
+        self.assertEqual(200, answer.status_code, answer.get_data(as_text=True))
+        self.assertEqual(200, send(USERNAME__jaaql, "/procedures", dict(procedures, procs=[])).status_code)
+        self.assertEqual(200, send("dba", "/internal/dispatchers", dispatcher).status_code)
+        self.assertEqual(200, send(USERNAME__jaaql, "/internal/dispatchers", dict(dispatcher, url="kept.example")).status_code)
+        self.assertEqual(200, send(USERNAME__jaaql, "/accounts", account).status_code)
+        self.assertEqual(200, send(USERNAME__super_db, "/accounts/batch", {"accounts": []}).status_code)
+        self.assertEqual(200, send(USERNAME__jaaql, "/submit", {"query": "SELECT count(*) AS n FROM application", "database": "jaaql"}).status_code)
+        self.assertEqual(200, send(USERNAME__super_db, "/submit", {"query": "SELECT 1 AS one", "database": HTTP_OTHER_DATABASE}).status_code)
+        self.assertEqual(200, send(USERNAME__jaaql, "/call-proc", {"query": "check_user_role", "parameters": {"role_name": "registered",
+                                                                                                                "user_name": "dba"}}).status_code)
+        self.assertEqual(200, send("dba", "/execute", {"query": {"one": "index.frame.ts:0"}, "database": HTTP_OTHER_DATABASE}).status_code)
+        # The deploy's own call as create_application_database.jqli sends it: @dba, \connect to database jaaql
+        with psycopg.connect(self.admin_uri, autocommit=True) as admin:
+            admin.execute("DROP DATABASE IF EXISTS " + OWNED_DATABASE + " WITH (FORCE)")
+            admin.execute("CREATE DATABASE " + OWNED_DATABASE + " OWNER dba")
+        self.assertEqual(200, send("dba", "/submit", {"query": "SELECT configure_database_for_use_with_jaaql(:database)", "database": "jaaql",
+                                                      "parameters": {"database": OWNED_DATABASE}}).status_code)
+        self.assertEqual((True, True, False, True), self.configured(OWNED_DATABASE))
 
     def test_database_jaaql_runs_queries_only_for_jaaql_a_superuser_and_dba(self):
         interface = create_interface(CONFIG, self.address, self.port, "jaaql", "jaaql", JAAQL_PASSWORD)

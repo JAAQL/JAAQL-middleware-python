@@ -20,6 +20,7 @@ from jaaql.exceptions.http_status_exception import client_fault
 from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
 
 ERR__jaaql_database_refused = "Only jaaql, a superuser or dba may run queries and procedures in JAAQL's own database"
+ERR__database_choice_refused = "Only jaaql, a superuser or dba may name the database a query runs in; name the application"
 ERR__jaaql_database_unsecured = ("JAAQL is temporarily unavailable: the rights in its own database are being put right. Please try again in a "
                                  "minute")
 
@@ -76,15 +77,17 @@ class SharedFlag:
         return self._memory[0] == 1
 
 
-def jaaql_database_guard(jaaql_connection, account_id: str):
+def jaaql_database_guard(jaaql_connection, account_id: str, named_database=None):
     """
     For the database a request of /submit, /call-proc or /execute resolves to (db_utils_no_circ.get_required_db): database jaaql is refused,
-    403, to every account but jaaql, a superuser and dba. Asked of the jaaql role's own connection, and only when the request does go there
+    403, to every account but jaaql, a superuser and dba, and so is a request that names a database itself (named_database, its "database"),
+    which only the box's tools send: BATON's runtime always names the application, whose databases a person's request runs in. Asked of the
+    jaaql role's own connection, and only for such a request
     """
     def guard(database: str):
-        if database != DB__jaaql:
+        if database != DB__jaaql and named_database is None:
             return
         if not execute_supplied_statement_singleton(jaaql_connection, QUERY__may_use_jaaql_database, {"role": account_id},
                                                     as_objects=True)["may_use"]:
-            raise client_fault(RequestForbidden(ERR__jaaql_database_refused))
+            raise client_fault(RequestForbidden(ERR__jaaql_database_refused if database == DB__jaaql else ERR__database_choice_refused))
     return guard

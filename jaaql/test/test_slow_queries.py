@@ -37,7 +37,7 @@ from jaaql.db.db_pg_interface import DBPGInterface
 from jaaql.db.db_utils import create_interface_for_db, execute_supplied_statement
 from jaaql.exceptions.http_status_exception import HttpStatusException
 from jaaql.interpreter.interpret_jaaql import InterpretJAAQL
-from jaaql.mvc import model
+from jaaql.mvc import model, jaaql_database_rights
 from jaaql.mvc.controller import JAAQLController
 from jaaql.mvc.exception_queries import QUERY__fetch_application_schemas, KEY__is_default
 from jaaql.mvc.generated_queries import KG__application_schema__name, KG__application__is_live
@@ -273,6 +273,11 @@ class SlowQueryCase(unittest.TestCase):
     def setUp(self):
         self.threshold = mock.patch.object(slow_queries, "THRESHOLD_SECONDS", 3.0)
         self.threshold.start()
+        # A request that names its database is the box's tools', the monitor's, which log in as dba, jaaql or the superuser: the stub's account
+        # is taken for one (who may is asked of the database, test_jaaql_database_rights and test_anonymous_rights_postgres)
+        tools = mock.patch.object(jaaql_database_rights, "execute_supplied_statement_singleton", return_value={"may_use": True})
+        tools.start()
+        self.addCleanup(tools.stop)
         slow_queries.reset_throttle()
         self.stub.reset()
         self.controller = self.make_controller(self.make_model())

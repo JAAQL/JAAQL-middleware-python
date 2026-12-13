@@ -370,6 +370,27 @@ class TestSecurityEventRoute(SlowQueryCase):
         self.assertTrue(self.controller.model.security_event__create_user.call_args.kwargs.get("is_the_anonymous_user"))
 
 
+class TestAnonymousRoutes(SlowQueryCase):
+    # Through the controller with the anonymous account's session: what it may never do is refused before the model does anything
+
+    def make_model(self):
+        stub = AnonymousStubModel()
+        stub.prepare_queries = lambda inputs, account_id, **kwargs: JAAQLModel.prepare_queries(stub, inputs, account_id, **kwargs)
+        stub.fetch_domains = lambda inputs, account_id, **kwargs: JAAQLModel.fetch_domains(stub, inputs, account_id, **kwargs)
+        stub.handle_webhook = mock.Mock(side_effect=AssertionError("ran"))
+        return stub
+
+    def test_prepare_domains_and_a_secure_webhook_are_refused(self):
+        for route, body in [("/prepare", {"database": "database", "queries": []}), ("/domains", {"database": "database"})]:
+            with self.subTest(route=route):
+                with mock.patch.object(model, "create_interface_for_db", side_effect=AssertionError("connected")):
+                    self.assertEqual(HTTPStatus.FORBIDDEN, self.post(route, body, application=None, bypass=False).status_code)
+        for method in [self.client.get, self.client.post]:
+            with self.subTest(method=method.__name__):
+                self.assertEqual(HTTPStatus.FORBIDDEN, method("/secure/app/report", json={}, headers={"Authentication-Token": "a.token"}).status_code)
+        self.controller.model.handle_webhook.assert_not_called()
+
+
 class TestEmail(unittest.TestCase):
 
     def test_the_anonymous_account_e_mails_a_template_of_the_loaded_application_whichever_it_names(self):
