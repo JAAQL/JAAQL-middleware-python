@@ -49,15 +49,93 @@ LOCK__public_frames = 4830201
 SCHEMA__public = "public"
 
 
+_LINE_BREAK = re.compile(r"\r\n|\r")
+_AROUND_LINE_BREAKS = re.compile(r"[ \t]*\n[ \t]*")
+_BLANK_LINES = re.compile(r"\n{2,}")
+_DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z\u0080-\uffff_][A-Za-z\u0080-\uffff_0-9]*)?\$")
+
+
+def _identifier_character(character: str) -> bool:
+    return character.isalnum() or character in "_$" or ord(character) >= 0x80
+
+
+def sql_segments(text: str) -> list:
+    """
+    The text cut, as PostgreSQL's lexer cuts it (standard_conforming_strings on), into its literals, where every character counts ('...' with
+    '' inside, E'...' with backslash escapes too, "..." identifiers, $tag$...$tag$), and the code around them, comments included: a "--"
+    comment ends only at a line feed or carriage return, a "/*" comment at its matching "*/", and no quote inside a comment starts a literal.
+    Returns [(is_literal, text), ...] in order; an unterminated literal runs to the end
+    """
+    segments, code_start, i, n = [], 0, 0, len(text)
+    while i < n:
+        character = text[i]
+        if text.startswith("--", i):
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if text.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            continue
+        end = None
+        if character in "'\"":
+            escapes = character == "'" and i > 0 and text[i - 1] in "eE" and (i < 2 or not _identifier_character(text[i - 2]))
+            j = i + 1
+            while j < n:
+                if escapes and text[j] == "\\":
+                    j += 2
+                elif text[j] == character:
+                    if text.startswith(character * 2, j):
+                        j += 2
+                    else:
+                        break
+                else:
+                    j += 1
+            end = min(j + 1, n)
+        elif character == "$" and not (i > 0 and _identifier_character(text[i - 1])):
+            tag = _DOLLAR_QUOTE.match(text, i)
+            if tag:
+                closing = text.find(tag.group(0), tag.end())
+                end = n if closing < 0 else closing + len(tag.group(0))
+        if end is None:
+            i += 1
+            continue
+        if code_start < i:
+            segments.append((False, text[code_start:i]))
+        segments.append((True, text[i:end]))
+        code_start = i = end
+    if code_start < n:
+        segments.append((False, text[code_start:]))
+    return segments
+
+
 def same_sql(text: str) -> str:
-    # The text a query is compared by: each line without the indentation around it, and without blank lines or a closing semicolon. The
-    # browser of a development site sends a frame's query as the frame's script holds it, each line indented again, where queries.json holds
-    # it trimmed. The lines stay lines: joining them would make a line comment swallow the line after it
-    lines = [line.strip() for line in text.strip().splitlines()]
-    joined = "\n".join(line for line in lines if line)
-    while joined.endswith(";"):
-        joined = joined[:-1].rstrip()
-    return joined
+    """
+    The text a query is compared by. The browser of a development site sends a frame's query as the frame's script holds it, each line indented
+    again and with the script's line endings, where queries.json holds it trimmed. So outside its literals each line break is a line feed, the
+    spaces and tabs around one go, and so do blank lines, the text's own leading and trailing white space and a closing semicolon. Only line
+    feeds and carriage returns count as line breaks, as for PostgreSQL, which ends a "--" comment at them alone, and nothing inside a literal
+    or a quoted identifier is touched: a text that compares equal is the same statement to PostgreSQL
+    """
+    segments = [(literal, part if literal else _BLANK_LINES.sub("\n", _AROUND_LINE_BREAKS.sub("\n", _LINE_BREAK.sub("\n", part))))
+                for literal, part in sql_segments(text)]
+    if segments and not segments[0][0]:
+        segments[0] = (False, segments[0][1].lstrip(" \t\n"))
+    while segments and not segments[-1][0]:
+        trimmed = segments[-1][1].rstrip(" \t\n")
+        while trimmed.endswith(";"):
+            trimmed = trimmed[:-1].rstrip(" \t\n")
+        if trimmed:
+            segments[-1] = (False, trimmed)
+            break
+        segments.pop()
+    return "".join(part for _, part in segments)
 
 
 def anonymous_refused(message: str):

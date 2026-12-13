@@ -59,7 +59,7 @@ import requests
 
 from jaaql.migrations.migrations import run_migrations
 from jaaql.mvc.public_frames import PublicFrames, anonymous_refused, grant_public_frames, revoke_only, report_grant_failure, \
-    ERR__anonymous_route_refused, ERR__anonymous_sql_refused, SECURITY_EVENT__anonymous_type
+    ERR__anonymous_route_refused, ERR__anonymous_sql_refused, ERR__anonymous_procedure_refused, SECURITY_EVENT__anonymous_type
 from jaaql.mvc.jaaql_database_rights import SharedFlag, jaaql_database_guard, LOCK__secure_jaaql_database, SECURE__lock_timeout, \
     SECURE__retry_seconds, QUERY__jaaql_database_state, LINE__secured, ERR__still_open, LINE__unsecured
 
@@ -123,6 +123,8 @@ ERR__accounts_refused = "Only jaaql or a superuser may create accounts"
 ERR__anonymous_database_refused = "the database, schema or role a query runs in"
 ERR__anonymous_secure_webhook = "call a secure webhook, which needs a signed-in person"
 ERR__anonymous_prepare = "prepare queries or read the database's domains"
+ERR__template_not_anonymous = "Cannot send this template anonymously"
+ERR__remote_procedure_not_public = "Cannot call a private remote procedure as the public user"
 ERR__anonymous_event_refused = "The anonymous account may start only the sign-ups the application's public frames start, not %s"
 # What Keycloak's mail asks the owner of a new public sign-up's address to do: verify it, and choose a password
 KEYCLOAK__sign_up_actions = ["VERIFY_EMAIL", "UPDATE_PASSWORD"]
@@ -150,6 +152,9 @@ QUERY__anonymous_email_views = """SELECT DISTINCT T.data_view, S.database FROM e
 # The database procedure /security-event runs, as the caller, for each event a public frame starts
 QUERY__public_security_event_procedures = """SELECT DISTINCT database_procedure FROM security_event
     WHERE application = %(application)s AND type = 'C' AND name = ANY(%(names)s) ORDER BY 1"""
+# The functions /call-proc could run for a name: those of that name on the search path (a PROCEDURE cannot be called by SELECT)
+QUERY__functions_named = """SELECT count(*) AS functions FROM pg_catalog.pg_proc p WHERE p.proname = :name AND p.prokind = 'f'
+    AND p.pronamespace IN (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = ANY(pg_catalog.current_schemas(false)))"""
 LINE__no_public_key = ("Public frames: the queries.json of application %s does not say which frames are public, as the site was built by a BATON "
                        "older than 1.20.48: its public pages are closed to visitors until it is deployed again with BATON 1.20.48 or later")
 
@@ -2504,9 +2509,15 @@ WHERE
             self._hold_anonymous_to_the_application(inputs)
         app = application__select(self.jaaql_lookup_connection, inputs[KEY__application])
 
-        fetched_template = email_template__select(self.jaaql_lookup_connection, inputs[KEY__application], inputs[KEY__template])
+        try:
+            fetched_template = email_template__select(self.jaaql_lookup_connection, inputs[KEY__application], inputs[KEY__template])
+        except HttpSingletonStatusException:
+            if is_the_anonymous_user:
+                # As for a template that may not be sent anonymously: the answer tells a visitor nothing of which templates exist
+                raise HttpStatusException(ERR__template_not_anonymous)
+            raise
         if is_the_anonymous_user and not fetched_template[KG__email_template__can_be_sent_anonymously]:
-            raise HttpStatusException("Cannot send this template anonymously")
+            raise HttpStatusException(ERR__template_not_anonymous)
 
         if fetched_template[KG__email_template__fixed_address]:
             username = fetched_template[KG__email_template__fixed_address]
@@ -3223,7 +3234,20 @@ WHERE
 
     def handle_procedure(self, http_inputs: dict, is_the_anonymous_user: bool, auth_token: str, username: str, ip_address: str, account_id: str,
                          response: JAAQLResponse):
-        rpc = remote_procedure__select(self.jaaql_lookup_connection, http_inputs[KG__remote_procedure__application], http_inputs[KG__remote_procedure__name])
+        if is_the_anonymous_user:
+            # A procedure of the application whose queries.json is loaded, whichever the request names, and one answer for a procedure that
+            # does not exist, a private one and one of another kind, so that a visitor learns nothing of which exist
+            self._hold_anonymous_to_the_application(http_inputs)
+            try:
+                rpc = remote_procedure__select(self.jaaql_lookup_connection, http_inputs[KG__remote_procedure__application],
+                                               http_inputs[KG__remote_procedure__name])
+            except HttpSingletonStatusException:
+                raise HttpStatusException(ERR__remote_procedure_not_public)
+            if rpc[KG__remote_procedure__access] != RPC_ACCESS__public:
+                raise HttpStatusException(ERR__remote_procedure_not_public)
+        else:
+            rpc = remote_procedure__select(self.jaaql_lookup_connection, http_inputs[KG__remote_procedure__application],
+                                           http_inputs[KG__remote_procedure__name])
 
         args = http_inputs[KEY__args]
         if args is None:
@@ -3231,9 +3255,6 @@ WHERE
 
         if rpc[KG__remote_procedure__access] not in [RPC_ACCESS__private, RPC_ACCESS__public]:
             raise HttpStatusException(f"Cannot call procedure with type '{rpc[KG__remote_procedure__access]}'")
-
-        if rpc[KG__remote_procedure__access] == RPC_ACCESS__private and is_the_anonymous_user:
-            raise HttpStatusException("Cannot call a private remote procedure as the public user")
 
         encoded_args = base64.b64encode(json.dumps(args).encode(ENCODING__utf)).decode(ENCODING__utf)
         encoded_access_token = base64.b64encode(auth_token.encode(ENCODING__utf)).decode(ENCODING__utf)
@@ -3527,6 +3548,14 @@ WHERE
         # snapshot - the reload still forces a schema refetch on the next execute.
         db_cache = self.db_cache
 
+        if is_the_anonymous_user and isinstance(inputs.get("query"), dict):
+            # Before any is looked up, so that a file that does not exist and one no public frame runs get the same answer
+            public_frames = PublicFrames(self.query_caches)
+            for val in inputs["query"].values():
+                reference = val.get("query") if isinstance(val, dict) else val
+                if isinstance(reference, str):
+                    public_frames.check_reference(reference.strip())
+
         # The compiled query each key names ("<file>:<index>"), which is what a slow-query report calls it
         refs = {}
         # What the request names is read as the client's: a key missing or a value of another type is its malformed request, answered 400
@@ -3624,10 +3653,26 @@ WHERE
             "_jaaql_procedure": query
         }
 
+        guard = jaaql_database_guard(self.jaaql_lookup_connection, account_id)
+        if is_the_anonymous_user:
+            guard = self._one_function_guard(guard, query_name)
         return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
                       self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, db_cache=None,
-                      slow_query_label=slow_queries.Label("call-proc", query_name), client_sql=True,
-                      database_guard=jaaql_database_guard(self.jaaql_lookup_connection, account_id))
+                      slow_query_label=slow_queries.Label("call-proc", query_name), client_sql=True, database_guard=guard)
+
+    def _one_function_guard(self, guard, name: str):
+        # For the anonymous account's /call-proc, in the database the call resolves to: SELECT * FROM "<name>"(...) picks among the functions
+        # of that name by the arguments the caller sends, so a public name with more than one would run one no public frame calls. Refused,
+        # and none of them is granted either (grant_public_frames)
+        def one_function(database: str):
+            guard(database)
+            functions = execute_supplied_statement_singleton(self._super_interface(database), QUERY__functions_named, {"name": name},
+                                                             as_objects=True)["functions"]
+            if functions > 1:
+                print("Public frames: the anonymous account may not call %s, which has %d functions of that name in database %s: a public "
+                      "procedure must have one" % (name, functions, database))
+                raise anonymous_refused(ERR__anonymous_procedure_refused % name)
+        return one_function
 
     def submit(self, inputs: dict, account_id: str, verification_hook: Queue = None, as_objects: bool = False, singleton: bool = False, ip_address: str = None,
                server_authored_query: bool = False, is_the_anonymous_user: bool = False):

@@ -9,6 +9,8 @@ session is unaffected. A queries.json without "public" (written by a microcompil
 Needs only the package's requirements: submit and the query cache are replaced, so no database is reached
 """
 import base64
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -51,6 +53,8 @@ def stub_model(public=PUBLIC):
     stub._lookup_cached_query = lambda trimmed: JAAQLModel._lookup_cached_query(stub, trimmed)
     stub.public_frames = lambda: JAAQLModel.public_frames(stub)
     stub._hold_anonymous_to_the_application = lambda inputs: JAAQLModel._hold_anonymous_to_the_application(stub, inputs)
+    # Whether a public name has one function is asked of the database (test_a_public_name_with_more_than_one_function_...): not here
+    stub._one_function_guard = lambda guard, name: guard
     return stub
 
 
@@ -98,6 +102,19 @@ class TestExecute(AnonymousCase):
         # One query of another frame among public ones refuses the whole request
         self.assertRefused("execute", {"query": {"a": "Application/Frames/index.frame.ts:0", "b": {"query": "Application/Frames/person__edit.frame.ts:0"}}})
 
+    def test_a_file_that_does_not_exist_and_one_no_public_frame_runs_get_the_same_answer_before_any_lookup(self):
+        stub = stub_model()
+        stub._lookup_cached_query = mock.Mock(side_effect=AssertionError("looked up"))
+        messages = []
+        for reference in ["Application/Frames/person__edit.frame.ts:0", "Application/Frames/nothing.frame.ts:0",
+                          "Application/Frames/person__edit.frame.ts:99"]:
+            with self.subTest(reference=reference):
+                with self.assertRaises(RequestForbidden) as caught:
+                    JAAQLModel.execute(stub, {"query": {"rows": {"query": reference}}}, "account", is_the_anonymous_user=True)
+                messages.append(caught.exception.message.replace(reference, "<reference>"))
+        self.assertEqual(1, len(set(messages)))
+        stub._lookup_cached_query.assert_not_called()
+
     def test_a_queries_json_that_does_not_say_leaves_the_anonymous_account_nothing(self):
         self.assertRefused("execute", {"query": {"rows": "Application/Frames/index.frame.ts:0"}}, public=None)
         self.assertRefused("execute", {"query": {"rows": "Application/Frames/index.frame.ts:0"}}, public={"files": [], "procedures": []})
@@ -130,6 +147,35 @@ class TestCallProc(AnonymousCase):
             with self.subTest(extra=extra):
                 self.assertRefused("call_proc", {"query": "demo.insert", "parameters": {}, **extra})
 
+    def test_a_public_name_with_more_than_one_function_is_refused_in_the_database_the_call_resolves_to(self):
+        for functions, refused in [(2, True), (1, False)]:
+            stub = stub_model()
+            stub._one_function_guard = lambda guard, name: JAAQLModel._one_function_guard(stub, guard, name)
+            stub._super_interface = lambda database: "super interface of " + database
+            asked = []
+
+            def resolve(*args, **kwargs):
+                kwargs["database_guard"]("database")
+                return "submitted"
+
+            def count(interface, query, parameters=None, as_objects=False):
+                asked.append((interface, parameters["name"]))
+                return {"functions": functions}
+
+            with mock.patch.object(model, "submit", side_effect=resolve), mock.patch.object(model, "is_federation_procedure", return_value=False), \
+                    mock.patch.object(model, "execute_supplied_statement_singleton", side_effect=count), \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                if refused:
+                    with self.assertRaises(RequestForbidden):
+                        JAAQLModel.call_proc(stub, {"query": "demo.insert", "parameters": {"email": "a"}}, "account", is_the_anonymous_user=True)
+                    self.assertIn("demo.insert, which has 2 functions of that name in database database", printed.getvalue())
+                else:
+                    self.assertEqual("submitted", JAAQLModel.call_proc(stub, {"query": "demo.insert", "parameters": {}}, "account",
+                                                                       is_the_anonymous_user=True))
+                # A person's call is not asked about
+                JAAQLModel.call_proc(stub, {"query": "demo.insert", "parameters": {}}, "account")
+            self.assertEqual([("super interface of database", "demo.insert")], asked)
+
     def test_a_person_calls_every_procedure_as_before(self):
         for name in ["person.update", "demo.insert"]:
             with self.subTest(name=name):
@@ -157,6 +203,18 @@ class TestSubmit(AnonymousCase):
                 self.assertRefused("submit", {"query": PUBLIC_QUERY, "parameters": {"most": 3}, **extra})
         self.assertRefused("submit", {"query": {"rows": {"store": "rows", "own": PUBLIC_QUERY}}})
         self.assertRefused("submit", {"query": PUBLIC_QUERY}, public=None)
+
+    def test_the_testers_texts_that_compared_equal_and_ran_as_another_statement_are_refused(self):
+        public = dict(PUBLIC, files=PUBLIC["files"] + ["Application/Frames/notices.frame.ts"])
+        notices = "SELECT N.title, N.body\nFROM notice N -- the public notices only\nWHERE N.is_public"
+        literal = "SELECT N.title FROM notice N\nWHERE N.body <> 'a\n   b'"
+        with mock.patch.dict(QUERIES, {"Application/Frames/notices.frame.ts": [notices, literal]}):
+            self.assertServed("submit", {"query": notices}, public=public)
+            self.assertServed("submit", {"query": "\t" + notices.replace("\n", "\r\n\t") + ";"}, public=public)
+            for separator in ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]:
+                with self.subTest(separator=repr(separator)):
+                    self.assertRefused("submit", {"query": notices.replace("only\nWHERE", "only" + separator + "WHERE")}, public=public)
+            self.assertRefused("submit", {"query": literal.replace("a\n   b", "a\nb")}, public=public)
 
     def test_a_person_sends_queries_as_before(self):
         for query in [PRIVATE_QUERY, "SELECT 1"]:
@@ -333,6 +391,40 @@ class TestEmail(unittest.TestCase):
                                   "anonymous", None)
 
 
+class TestWhatExists(unittest.TestCase):
+
+    def test_an_unknown_template_is_answered_to_the_anonymous_account_as_one_it_may_not_send(self):
+        stub = stub_model()
+        answers = []
+        for template in [None, {"can_be_sent_anonymously": False}]:
+            def select(connection, application, name, template=template):
+                if template is None:
+                    raise model.HttpSingletonStatusException("email_template does not exist")
+                return template
+            with mock.patch.object(model, "application__select", return_value={}), mock.patch.object(model, "email_template__select", select):
+                with self.assertRaises(model.HttpStatusException) as caught:
+                    JAAQLModel.send_email(stub, True, "account", {"application": "app", "template": "t", "parameters": {}}, "anonymous", None)
+            answers.append((caught.exception.message, caught.exception.response_code))
+        self.assertEqual([("Cannot send this template anonymously", HTTPStatus.UNPROCESSABLE_ENTITY)] * 2, answers)
+
+    def test_an_unknown_remote_procedure_and_one_of_any_kind_but_public_get_the_anonymous_account_one_answer(self):
+        stub = stub_model()
+        answers, applications = [], []
+        for access in [None, "P", "W", "S"]:
+            def select(connection, application, name, access=access):
+                applications.append(application)
+                if access is None:
+                    raise model.HttpSingletonStatusException("remote_procedure does not exist")
+                return {"access": access, "command": "true"}
+            with mock.patch.object(model, "remote_procedure__select", select):
+                with self.assertRaises(model.HttpStatusException) as caught:
+                    JAAQLModel.handle_procedure(stub, {"application": "other", "name": "p", "args": None}, True, "token", "anonymous",
+                                                "203.0.113.9", "account", None)
+            answers.append((caught.exception.message, caught.exception.response_code))
+        self.assertEqual(1, len(set(answers)), answers)
+        self.assertEqual(["app"] * 4, applications)
+
+
 class TestPublicFrames(unittest.TestCase):
 
     def test_what_queries_json_says(self):
@@ -355,6 +447,35 @@ class TestPublicFrames(unittest.TestCase):
     def test_a_query_is_compared_line_by_line(self):
         self.assertEqual(same_sql(PUBLIC_QUERY), same_sql("\n\t\t" + PUBLIC_QUERY.replace("\n", "\n\t\t\t") + " ;;\n"))
         self.assertNotEqual(same_sql(PUBLIC_QUERY), same_sql(PUBLIC_QUERY.replace("\n", " ")))
+        for same in [PUBLIC_QUERY.replace("\n", "\r\n"), PUBLIC_QUERY.replace("\n", "\r"), PUBLIC_QUERY.replace("\n", "\n\n  \n"),
+                     "  " + PUBLIC_QUERY + ";\n  ;  "]:
+            with self.subTest(same=same):
+                self.assertEqual(same_sql(PUBLIC_QUERY), same_sql(same))
+
+    def test_only_line_feeds_and_carriage_returns_break_a_line_as_for_postgresql(self):
+        # PostgreSQL ends a "--" comment only at \n or \r: with any of these in place of the line feed after the comment, the WHERE after it
+        # was commented out, and str.splitlines() made the text compare equal
+        for separator in ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]:
+            with self.subTest(separator=repr(separator)):
+                self.assertNotEqual(same_sql(PUBLIC_QUERY), same_sql(PUBLIC_QUERY.replace("sale\nWHERE", "sale" + separator + "WHERE")))
+
+    def test_nothing_inside_a_literal_or_a_quoted_identifier_is_touched(self):
+        for query, other in [("SELECT 'a\n   b' AS x", "SELECT 'a\nb' AS x"),
+                             ("SELECT 'a  \nb' AS x", "SELECT 'a\nb' AS x"),
+                             ("SELECT 'a\nb' AS x", "SELECT 'a\r\nb' AS x"),
+                             ("SELECT 'a\n\nb' AS x", "SELECT 'a\nb' AS x"),
+                             ('SELECT 1 AS "a\n  b"', 'SELECT 1 AS "a\nb"'),
+                             ("SELECT $q$ a\n   b $q$", "SELECT $q$ a\nb $q$"),
+                             ("SELECT E'it\\'s\n  x'", "SELECT E'it\\'s\nx'"),
+                             ("SELECT 1 -- it's\nFROM t WHERE c = 'a\n  b'", "SELECT 1 -- it's\nFROM t WHERE c = 'a\nb'"),
+                             ("SELECT 1 /* it's /* nested */ 'q */\n, 'a\n  b'", "SELECT 1 /* it's /* nested */ 'q */\n, 'a\nb'"),
+                             ("SELECT 'it''s\n  x'", "SELECT 'it''s\nx'")]:
+            with self.subTest(query=query):
+                self.assertNotEqual(same_sql(query), same_sql(other))
+                self.assertEqual(same_sql(query), same_sql("\n\t\t" + query + " ;\r\n"))
+        # A standard string's backslash is no escape: the literal ends at the quote after it, and what follows is code
+        self.assertEqual(same_sql("SELECT 'a\\' ,\n  'b\n c'"), same_sql("SELECT 'a\\' ,\n'b\n c'"))
+        self.assertNotEqual(same_sql("SELECT 'a\\' ,\n  'b\n c'"), same_sql("SELECT 'a\\' ,\n'b\nc'"))
 
     def test_a_query_is_read_for_its_rights_with_its_arguments_as_null(self):
         query = "SELECT :a::int, #b, #'secret', ':not', \"x:y\", $$ :z $$ FROM t WHERE c = :a -- :w\n;"
