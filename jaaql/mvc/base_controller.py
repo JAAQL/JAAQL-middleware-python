@@ -27,7 +27,7 @@ from flask import Response, Flask, request, jsonify, current_app, has_request_co
 from flask.json.provider import DefaultJSONProvider
 from jaaql.constants import *
 from jaaql.mvc.model import JAAQLModel, HEADER__retry_after
-from jaaql.mvc.jaaql_database_rights import ERR__jaaql_database_unsecured, SECURE__retry_after
+from jaaql.mvc.jaaql_database_rights import ERR__jaaql_database_unsecured, SECURE__retry_after, HEADER__closed
 from jaaql.mvc.response import *
 from typing import Union
 from jaaql.db.db_utils import create_interface_for_db
@@ -603,14 +603,19 @@ class BaseJAAQLController:
                     resp = Response("Still installing. Be patient", status=HTTPStatus.SERVICE_UNAVAILABLE)
                     self._cors(resp, use_cors)
                     return resp
-                if not self.model.jaaql_database_is_secured() and \
-                        not box_peer.is_the_box(box_peer.caller(request.headers, request.remote_addr)):
+                closed_header = None
+                if not self.model.jaaql_database_is_secured():
                     # Database jaaql is not yet as every boot leaves it (jaaql/mvc/jaaql_database_rights.py): closed to all but the box's own
-                    # tools, which keep working, until a worker has put it right
-                    resp = Response(ERR__jaaql_database_unsecured, status=HTTPStatus.SERVICE_UNAVAILABLE,
-                                    headers={HEADER__retry_after: SECURE__retry_after}, mimetype=CONTENT__text)
-                    self._cors(resp, use_cors)
-                    return resp
+                    # tools, which keep working and are told in X-JAAQL-Closed why it is closed, until a worker has put it right
+                    if not box_peer.is_the_box(box_peer.caller(request.headers, request.remote_addr)):
+                        answer = getattr(self.model, "jaaql_database_closed_answer", None)
+                        resp = Response(answer() if answer is not None else ERR__jaaql_database_unsecured,
+                                        status=HTTPStatus.SERVICE_UNAVAILABLE, headers={HEADER__retry_after: SECURE__retry_after},
+                                        mimetype=CONTENT__text)
+                        self._cors(resp, use_cors)
+                        return resp
+                    header = getattr(self.model, "jaaql_database_closed_header", None)
+                    closed_header = header() if header is not None else None
                 start_time = datetime.now()
                 request_id = uuid.uuid4()
                 self.perform_profile(request_id, route=route, method=request.method)
@@ -855,6 +860,9 @@ class BaseJAAQLController:
 
                 for _, cookie in jaaql_resp.cookies.items():
                     resp.headers.add("Set-Cookie", cookie)
+
+                if closed_header:
+                    resp.headers[HEADER__closed] = closed_header
 
                 self._cors(resp, use_cors)
 

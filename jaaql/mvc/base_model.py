@@ -197,6 +197,15 @@ class BaseJAAQLModel:
         # Whether the box serves everyone, or only its own tools (JAAQLModel, jaaql/mvc/jaaql_database_rights.py)
         return True
 
+    def jaaql_database_closed_answer(self) -> str:
+        # What an outsider is told while the box is closed (JAAQLModel)
+        from jaaql.mvc.jaaql_database_rights import ERR__jaaql_database_unsecured
+        return ERR__jaaql_database_unsecured
+
+    def jaaql_database_closed_header(self) -> str:
+        # X-JAAQL-Closed of an answer to the box's own tools while the box is closed (JAAQLModel)
+        return ""
+
     def reload_cache(self, notify: bool = True):
         # notify: tell on_query_cache_loaded, which brings the anonymous account's rights up to date with the public frames it names
         print("Received cache flush instruction")

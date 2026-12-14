@@ -62,9 +62,13 @@ import requests
 from jaaql.migrations.migrations import run_migrations
 from jaaql.mvc.public_frames import PublicFrames, anonymous_refused, grant_public_frames, revoke_only, report_grant_failure, \
     ERR__anonymous_route_refused, ERR__anonymous_sql_refused, ERR__anonymous_procedure_refused, SECURITY_EVENT__anonymous_type
-from jaaql.mvc.jaaql_database_rights import SharedFlag, jaaql_database_guard, LOCK__secure_jaaql_database, SECURE__lock_timeout, \
-    SECURE__retry_seconds, QUERY__jaaql_database_state, LINE__secured, ERR__still_open, LINE__unsecured
 from jaaql.mvc import ended_sessions
+from jaaql.mvc import jaaql_database_rights
+from jaaql.mvc.jaaql_database_rights import SecuringState, jaaql_database_guard, LOCK__secure_jaaql_database, SECURE__lock_timeout, \
+    SECURE__retry_seconds, SECURE__opening_seconds, LINE__secured, LINE__changed, LINE__closed, LINE__opened, ERR__jaaql_database_unsecured, \
+    ERR__jaaql_database_closed, SENTINEL__closed_source, SENTINEL__opened_source, FILE__secure_jaaql_rights, JaaqlDatabaseUnsecured, \
+    SecuringFailed, FunctionInTheWay, AttemptOverlapped, SQLSTATE__lock_not_available, read_rule, prepare_functions, take_away, taken_text, reason_of, to_container_output, \
+    report_to_sentinel, moment, duration
 
 PREPARE__concurrency = 6
 
@@ -133,7 +137,6 @@ ERR__anonymous_event_refused = "The anonymous account may start only the sign-up
 KEYCLOAK__sign_up_actions = ["VERIFY_EMAIL", "UPDATE_PASSWORD"]
 # The answer to the anonymous account's sign-up, the same whether the address was new or not
 ANSWER__sign_up = {"response": None}
-FILE__secure_jaaql_rights = "secure_jaaql_rights.sql"
 FILE__install_super_user_exceptions = "02.install_super_user.exceptions.sql"
 FILE__configure_database = "configure_database_for_use_with_jaaql.sql"
 # Whether the caller, as which a request's connection to database jaaql runs, may configure an application: a member of the database's owner
@@ -565,9 +568,9 @@ class JAAQLModel(BaseJAAQLModel):
         self.JWKS_CACHE = {}
 
         # Whether database jaaql is secured (jaaql/mvc/jaaql_database_rights.py): in a container closed until a boot, an install or a retry
-        # has secured it and read it back, shared by the master and its workers. Outside a container nothing secures it, nor closes
-        self.jaaql_database_secured = SharedFlag(not self.is_container)
-        self.securing_attempts = 0
+        # has secured it and read it back, shared by the master and its workers, with what a closed box has told whom. Outside a container
+        # nothing secures it, nor closes
+        self.jaaql_database_secured = SecuringState(not self.is_container)
         self.securing_retries = False
 
     def redeploy(self, connection: DBInterface):
@@ -1970,31 +1973,55 @@ WHERE
         address, port, _, username, password = DBInterface.fracture_uri(self.vault.get_obj(VAULT_KEY__super_db_credentials) + database)
         return create_interface(self.config, address, port, database, username, password)
 
-    def secure_jaaql_database(self, interface: DBInterface = None) -> tuple:
-        # Database jaaql as jaaql/scripts/secure_jaaql_rights.sql leaves it: the anonymous account in no role but its own, registered unable
-        # to write any of JAAQL's tables or to run their security definer functions. As often as wanted; every boot does it. One transaction,
-        # read back from PostgreSQL's catalogs before it commits: what is not as the script leaves it raises, and nothing is committed. A
-        # GRANT or REVOKE that would wait behind another session fails after SECURE__lock_timeout rather than holding up the boot
+    def secure_jaaql_database(self, interface: DBInterface = None, on_locked=None) -> list:
+        # Database jaaql as securing leaves it (jaaql/mvc/jaaql_database_rights.py): JAAQL's own functions as its scripts create them, a
+        # function in their way dropped or renamed aside first, then every right jaaql/scripts/secure_jaaql_rights.sql lists taken away as the
+        # role that granted it, and that same list read back. As often as wanted; every boot does it. One transaction: a right left that
+        # securing does not take away by itself raises, naming each one, and nothing is committed. A GRANT or REVOKE that would wait behind
+        # another session fails after SECURE__lock_timeout rather than holding up the boot. Returns the lines of what it changed. on_locked is
+        # called once the attempt holds securing's advisory lock (try_to_secure_jaaql_database takes its sequence number there); an attempt
+        # that cannot have it within the lock timeout raises AttemptOverlapped. The search path is public (PostgreSQL's own catalog is
+        # searched before it all the same), as a superuser's session has it, so the scripts create their functions in public and the shapes
+        # of the functions read the same whatever the session was given
         interface = interface or self._super_interface(DB__jaaql)
+        scripts = join(get_jaaql_root(), DIR__scripts)
+        rule = read_rule(scripts)
         conn = interface.get_conn()
         try:
             with _raw_cursor(conn) as cursor:
                 cursor.execute("SET LOCAL lock_timeout = '" + SECURE__lock_timeout + "'")
-                cursor.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK__secure_jaaql_database,))
+                cursor.execute("SET LOCAL search_path = public")
+                try:
+                    cursor.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK__secure_jaaql_database,))
+                except Exception as ex:
+                    if getattr(ex, "sqlstate", None) == SQLSTATE__lock_not_available:
+                        raise AttemptOverlapped() from ex
+                    raise
+                if on_locked is not None:
+                    on_locked()
+                try:
+                    changed = prepare_functions(cursor)
+                except FunctionInTheWay:
+                    raise
+                except Exception as ex:
+                    raise SecuringFailed("making room for JAAQL's own functions", ex) from ex
             # ended_sessions.sql: the table of signed-out sessions (jaaql/mvc/ended_sessions.py), which the token check reads, made where it is
             # missing and kept to the jaaql role, so that a box is never open without it
-            for script in (FILE__configure_database, FILE__install_super_user_exceptions, FILE__secure_jaaql_rights,
-                           ended_sessions.FILE__ended_sessions):
-                _, err = interface.execute_script_file(conn, join(get_jaaql_root(), DIR__scripts, script), commit=False)
+            for script in (FILE__configure_database, FILE__install_super_user_exceptions, ended_sessions.FILE__ended_sessions):
+                _, err = interface.execute_script_file(conn, join(scripts, script), commit=False)
                 if err is not None:
-                    raise err
+                    raise SecuringFailed("running " + script, err) from err
             with _raw_cursor(conn) as cursor:
-                cursor.execute(QUERY__jaaql_database_state)
-                state = tuple(cursor.fetchone())
-            if any(state):
-                raise Exception(ERR__still_open % state)
+                try:
+                    taken, left, failures = take_away(cursor, rule)
+                except SecuringFailed:
+                    raise
+                except Exception as ex:
+                    raise SecuringFailed("reading the rights to take away (" + FILE__secure_jaaql_rights + ")", ex) from ex
+            if left:
+                raise JaaqlDatabaseUnsecured(left, failures)
             interface.commit(conn)
-            return state
+            return changed + [taken_text(finding) for finding in taken]
         except BaseException:
             interface.rollback(conn)
             raise
@@ -2004,26 +2031,79 @@ WHERE
     def jaaql_database_is_secured(self) -> bool:
         return self.jaaql_database_secured.get()
 
-    def try_to_secure_jaaql_database(self, when: str, then: str = "Each worker tries again in a few seconds") -> bool:
-        # One attempt, logged either way, that opens or closes the whole box (every worker shares the state, jaaql/mvc/jaaql_database_rights.py)
-        self.securing_attempts += 1
+    def jaaql_database_closed_answer(self) -> str:
+        # What an outsider is told while the box is closed: being put right for the first minutes, then that it stays closed
+        closed_since = self.jaaql_database_secured.closed_since()
+        if closed_since and jaaql_database_rights.now() - closed_since >= SECURE__opening_seconds:
+            return ERR__jaaql_database_closed
+        return ERR__jaaql_database_unsecured
+
+    def jaaql_database_closed_header(self) -> str:
+        # X-JAAQL-Closed of every answer to the box's own tools: since when, the attempts and what is wrong, empty while open
+        return self.jaaql_database_secured.closed_header()
+
+    def try_to_secure_jaaql_database(self, when: str, gap: float = 0.0) -> bool:
+        # One attempt that opens or closes the whole box (every process shares the state, jaaql/mvc/jaaql_database_rights.py), and says so where
+        # an operator looks: what it took away, and the state line, at every success; when it closes, when the reason changes and every hour
+        # while it stays closed, the report of what is left and how to remove it; once it opens again, one line. gap: a worker's retry, which
+        # is left out when another process tried less than that many seconds ago
+        state = self.jaaql_database_secured
+        attempt = state.claim_attempt(jaaql_database_rights.now(), gap)
+        if attempt is None:
+            return state.get()
+        sequence = []
         try:
-            self.secure_jaaql_database()
+            changed = self.secure_jaaql_database(on_locked=lambda: sequence.append(state.next_sequence()))
+        except AttemptOverlapped:
+            return state.get()
         except Exception as ex:
-            self.jaaql_database_secured.set(False)
-            traceback.print_exc()
-            message = str(ex).strip().splitlines()[0] if str(ex).strip() else type(ex).__name__
-            print(LINE__unsecured % (when, self.securing_attempts, message, then), flush=True)
+            self._report_closed(when, attempt, ex, sequence[0] if sequence else state.next_sequence())
             return False
-        self.jaaql_database_secured.set(True)
-        self.securing_attempts = 0
-        print(LINE__secured % when, flush=True)
+        opened = state.opened(sequence[0] if sequence else state.next_sequence())
+        if opened is None:
+            # A later attempt's outcome stands
+            return state.get()
+        closed_since, attempts = opened
+        lines = [LINE__changed % (when, line) for line in changed] + [LINE__secured % when]
+        if closed_since:
+            lines.append(LINE__opened % (when, attempt, moment(closed_since), duration(jaaql_database_rights.now() - closed_since)))
+        self._say(lines)
+        if closed_since:
+            report_to_sentinel(SENTINEL__opened_source, lines[-1], lines)
         return True
+
+    def _say(self, lines: list):
+        # Into gunicorn.log, and into the container's own output (docker logs, the journal) where the box keeps it
+        print("\n".join(lines), flush=True)
+        if self.is_container:
+            to_container_output(lines)
+
+    def _report_closed(self, when: str, attempt: int, ex: Exception, sequence: int):
+        reason, summary, findings_lines = reason_of(ex)
+        now = jaaql_database_rights.now()
+        closed = self.jaaql_database_secured.closed(sequence, now, reason, summary)
+        if closed is None:
+            # A later attempt's outcome stands
+            return
+        closed_since, notice, report = closed
+        # PostgreSQL's first line only, never what follows it (a DETAIL can hold a row's values), in the logs and in Sentinel alike
+        message = str(ex).strip().splitlines()[0] if str(ex).strip() else type(ex).__name__
+        if notice:
+            if not isinstance(ex, (JaaqlDatabaseUnsecured, SecuringFailed, FunctionInTheWay)):
+                slow_queries.print_exc()
+            self._say([LINE__closed % (moment(closed_since), when, attempt, message)] + findings_lines)
+        if report:
+            first = closed_since == now
+            condensed = ("JAAQL is closed to everyone but the box's own tools: " if first else
+                         "JAAQL is still closed, since %s (attempt %d): " % (moment(closed_since), attempt)) + summary
+            report_to_sentinel(SENTINEL__closed_source, condensed, [LINE__closed % (moment(closed_since), when, attempt, message)] +
+                               findings_lines)
 
     def keep_jaaql_database_secured(self):
         # In a worker (post_worker_init, or after a failed attempt of its own): while database jaaql is not secured, tries again after each wait
-        # of SECURE__retry_seconds, the last repeated, until this or another worker or the master has secured it. One loop per worker
-        if not self.is_container or self.jaaql_database_secured.get() or self.securing_retries:
+        # of SECURE__retry_seconds, the last repeated, until this or another worker or the master has secured it. One loop per worker, and a
+        # worker leaves its turn out when another process has just tried, so the box tries about once a minute, whatever its workers
+        if not self.is_container or not self.has_installed or self.jaaql_database_secured.get() or self.securing_retries:
             return
         self.securing_retries = True
 
@@ -2031,12 +2111,12 @@ WHERE
             waits = 0
             try:
                 while not self.jaaql_database_secured.get():
-                    time.sleep(SECURE__retry_seconds[min(waits, len(SECURE__retry_seconds) - 1)])
+                    wait = SECURE__retry_seconds[min(waits, len(SECURE__retry_seconds) - 1)]
+                    time.sleep(wait)
                     waits += 1
                     if self.jaaql_database_secured.get():
                         break
-                    self.try_to_secure_jaaql_database("retry by worker %d" % os.getpid(), "It is tried again in %g seconds" %
-                                                      SECURE__retry_seconds[min(waits, len(SECURE__retry_seconds) - 1)])
+                    self.try_to_secure_jaaql_database("retry by worker %d" % os.getpid(), gap=wait * 0.9)
             finally:
                 self.securing_retries = False
 
@@ -3692,7 +3772,8 @@ WHERE
         return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
                       self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, db_cache=db_cache, prepare_statements=True,
                       slow_query_label=slow_queries.Label("execute", refs=refs), client_sql=True,
-                      database_guard=jaaql_database_guard(self.jaaql_lookup_connection, account_id, named_database))
+                      database_guard=jaaql_database_guard(self.jaaql_lookup_connection, account_id, named_database,
+                                                          inputs.get(KEY__application)))
 
     def call_proc(self, inputs: dict, account_id: str, verification_hook: Queue = None, as_objects: bool = False, singleton: bool = False,
                   is_the_anonymous_user: bool = False):
@@ -3747,7 +3828,7 @@ WHERE
             "_jaaql_procedure": query
         }
 
-        guard = jaaql_database_guard(self.jaaql_lookup_connection, account_id, inputs.get(KEY__database))
+        guard = jaaql_database_guard(self.jaaql_lookup_connection, account_id, inputs.get(KEY__database), inputs.get(KEY__application))
         if is_the_anonymous_user:
             guard = self._one_function_guard(guard, query_name)
         return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
@@ -3797,7 +3878,8 @@ WHERE
         return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
                       self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, client_sql=not server_authored_query,
                       database_guard=None if server_authored_query else jaaql_database_guard(
-                          self.jaaql_lookup_connection, account_id, inputs.get(KEY__database) if isinstance(inputs, dict) else None))
+                          self.jaaql_lookup_connection, account_id, inputs.get(KEY__database) if isinstance(inputs, dict) else None,
+                          inputs.get(KEY__application) if isinstance(inputs, dict) else None))
 
 
     def _is_usable_id_token_hint(self, id_token: str, discovery: dict, database: str, provider: str, tenant: str, client_id: str):

@@ -88,3 +88,14 @@ BEGIN
     UPDATE account A SET email_verified = true WHERE A.id = mark_account_registered.id;
 END
 $$ language plpgsql SECURITY DEFINER;
+
+-- jaaql creates the accounts and marks them registered (setup_jaaql_role_with_password gave it these at the install). Given again here, so
+-- that a function securing has dropped and this script created again (another shape before, JAAQLModel.secure_jaaql_database) keeps it
+DO $jaaql_account_functions_rights$
+BEGIN
+    IF to_regrole('jaaql') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION create_account(text, text, text, text, text, text, postgres_role, boolean, boolean) TO jaaql;
+        GRANT EXECUTE ON FUNCTION mark_account_registered(postgres_role) TO jaaql;
+    END IF;
+END
+$jaaql_account_functions_rights$;

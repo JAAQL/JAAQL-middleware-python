@@ -34,7 +34,7 @@ from jaaql.db.db_interface import DBInterface
 from jaaql.db.db_utils import create_interface
 from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
 from jaaql.mvc import model
-from jaaql.mvc.jaaql_database_rights import jaaql_database_guard
+from jaaql.mvc.jaaql_database_rights import jaaql_database_guard, take_away, JaaqlDatabaseUnsecured
 from jaaql.mvc.model import JAAQLModel, audit_trail_install_function
 from jaaql.mvc.base_model import BaseJAAQLModel
 from jaaql.mvc.controller import JAAQLController
@@ -113,7 +113,11 @@ class PostgresRoutesModel(StubModel):
 
 
 @unittest.skipUnless(os.environ.get(ENVIRON__test_postgres_uri), "set " + ENVIRON__test_postgres_uri + " to run against a scratch Postgres")
-class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
+class JaaqlDatabaseCase(unittest.TestCase):
+    """
+    JAAQL's own database installed as install() installs it, with the anonymous account, a person and dba, and removed again afterwards: the
+    base of TestUpgradeOfJaaqlDatabase and of the states of test_jaaql_database_securing_postgres
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -207,7 +211,31 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
         db.execute("RESET ROLE")
 
     def secure(self):
+        # What securing changed, as the lines it logs; raises when it leaves the database unsecured
         return JAAQLModel.secure_jaaql_database(SimpleNamespace(), self.super_interface)
+
+    def configure(self, caller, database, cast=""):
+        # configure_database_for_use_with_jaaql as JAAQL runs a request, the session authorized as the caller's role. cast names the type of
+        # the database's name, as the deploy's call does not, where another function of that name is there too
+        with psycopg.connect(self.admin_uri, autocommit=True) as admin:
+            admin.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)")
+            admin.execute("CREATE DATABASE " + database + " OWNER " + ("dba" if database == OWNED_DATABASE else "postgres"))
+        with self.connect() as db:
+            db.execute('SET SESSION AUTHORIZATION "%s"' % caller.replace('"', '""'))
+            try:
+                db.execute("SELECT configure_database_for_use_with_jaaql(%s" + cast + ")", (database,))
+                return "configured"
+            except psycopg.Error as ex:
+                return str(ex).splitlines()[0]
+
+    def configured(self, database):
+        with psycopg.connect(self.admin_uri.rsplit("/", 1)[0] + "/" + database, autocommit=True) as db:
+            return db.execute("SELECT to_regnamespace('jaaql_extension') IS NOT NULL, to_regnamespace('federation') IS NOT NULL, "
+                              "has_database_privilege('public', current_database(), 'TEMPORARY'), "
+                              "has_database_privilege('dba', current_database(), 'TEMPORARY')").fetchone()
+
+
+class TestUpgradeOfJaaqlDatabase(JaaqlDatabaseCase):
 
     def test_a_box_installed_with_this_version_never_gives_the_anonymous_account_registered(self):
         self.assertFalse(self.anonymous_in_registered_when_made)
@@ -264,15 +292,17 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
             self.assertEqual(once, twice)
 
     def test_securing_that_leaves_the_database_open_raises_and_commits_nothing(self):
-        # What securing leaves is read back from the catalogs before it commits: here a script that takes nothing away
+        # What securing leaves is read back from the catalogs before it commits: here securing that runs none of its statements
         with self.connect() as db:
             self.put_into_the_old_state(db)
-            with mock.patch.object(model, "FILE__secure_jaaql_rights", "02.install_super_user.exceptions.sql"):
-                with self.assertRaises(Exception) as caught:
+            with mock.patch.object(model, "take_away", lambda cursor, rule: take_away(cursor, rule, passes=0)):
+                with self.assertRaises(JaaqlDatabaseUnsecured) as caught:
                     self.secure()
-            self.assertIn("still show the anonymous account in 1 of registered and unconfirmed", str(caught.exception))
+            self.assertIn("rights in database jaaql are left", str(caught.exception))
+            self.assertTrue(any("the anonymous account is a member of registered (granted by %s)" % self.user in line
+                                for line in caught.exception.lines()), caught.exception.lines())
             self.assertTrue(self.member(db, self.anonymous, "registered"))
-            self.assertEqual((0, 0, 0, 0), self.secure())
+            self.secure()
             self.assertFalse(self.member(db, self.anonymous, "registered"))
 
     def test_a_session_holding_a_table_fails_the_securing_instead_of_holding_up_the_boot(self):
@@ -303,7 +333,7 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
         securing.join(30)
         self.assertIn("lock timeout", outcome.get("result", ""))
         self.assertLess(outcome["seconds"], 15)
-        self.assertEqual((0, 0, 0, 0), self.secure())
+        self.secure()
 
     def test_a_write_given_to_every_role_through_public_is_taken_away_too(self):
         with self.connect() as db:
@@ -312,32 +342,13 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
             db.execute("GRANT INSERT ON remote_procedure TO PUBLIC")
             db.execute("GRANT SELECT ON email_dispatcher TO PUBLIC")
             db.execute("RESET ROLE")
-            self.assertEqual((0, 0, 0, 0), self.secure())
+            self.secure()
             for right in [("remote_procedure", "INSERT"), ("email_dispatcher", "SELECT")]:
                 self.assertFalse(db.execute("SELECT has_table_privilege(%s, %s, %s)", (self.person,) + right).fetchone()[0], right)
 
-    def configure(self, caller, database):
-        # configure_database_for_use_with_jaaql as JAAQL runs a request, the session authorized as the caller's role
-        with psycopg.connect(self.admin_uri, autocommit=True) as admin:
-            admin.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)")
-            admin.execute("CREATE DATABASE " + database + " OWNER " + ("dba" if database == OWNED_DATABASE else "postgres"))
-        with self.connect() as db:
-            db.execute('SET SESSION AUTHORIZATION "%s"' % caller.replace('"', '""'))
-            try:
-                db.execute("SELECT configure_database_for_use_with_jaaql(%s)", (database,))
-                return "configured"
-            except psycopg.Error as ex:
-                return str(ex).splitlines()[0]
-
-    def configured(self, database):
-        with psycopg.connect(self.admin_uri.rsplit("/", 1)[0] + "/" + database, autocommit=True) as db:
-            return db.execute("SELECT to_regnamespace('jaaql_extension') IS NOT NULL, to_regnamespace('federation') IS NOT NULL, "
-                              "has_database_privilege('public', current_database(), 'TEMPORARY'), "
-                              "has_database_privilege('dba', current_database(), 'TEMPORARY')").fetchone()
-
     def test_configure_database_sets_up_a_database_the_deploys_dba_owns(self):
         # Its real job: create_application_database.jqli runs it as @dba for the database dba has just made
-        self.assertEqual((0, 0, 0, 0), self.secure())
+        self.secure()
         self.assertEqual("configured", self.configure("dba", OWNED_DATABASE))
         self.assertEqual((True, True, False, True), self.configured(OWNED_DATABASE))
         # Again, as a deploy that runs it twice does
@@ -352,7 +363,7 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
         self.assertEqual((False, False, True, True), self.configured(OTHERS_DATABASE)[:2] + (True, True))
 
     def test_configure_database_is_executed_only_by_dba_and_runs_on_its_own_search_path(self):
-        self.assertEqual((0, 0, 0, 0), self.secure())
+        self.secure()
         for caller in [self.person, self.anonymous]:
             with self.subTest(caller=caller):
                 self.assertEqual("permission denied for function configure_database_for_use_with_jaaql", self.configure(caller, OTHERS_DATABASE))
@@ -458,7 +469,7 @@ class TestUpgradeOfJaaqlDatabase(unittest.TestCase):
             for database in [HTTP_SITE_DATABASE, HTTP_OTHER_DATABASE]:
                 admin.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)")
                 admin.execute("CREATE DATABASE " + database + " OWNER dba")
-        self.assertEqual((0, 0, 0, 0), self.secure())
+        self.secure()
         for database in [HTTP_SITE_DATABASE, HTTP_OTHER_DATABASE]:
             with self.connect() as db:
                 # As the deploy sets an application's database up
