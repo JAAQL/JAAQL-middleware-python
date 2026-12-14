@@ -114,7 +114,10 @@ DOCUMENTATION__emails = SwaggerDocumentation(
     security=True,
     methods=SwaggerMethod(
         name="Send email",
-        description="Sends an email",
+        description="Sends an email. Its client errors are plain text (text/plain, or werkzeug's HTML page), as older BATON runtimes read "
+                    "them, unless the request's Accept names application/json (a wildcard does not): then they are JAAQL's error body, with "
+                    "the error code of their status as on JAAQL's other routes (400 1029, 405 1031, 413 1032, 422 1033, such as a template "
+                    "that does not exist)",
         method=REST__POST,
         body=[
             SwaggerArgumentResponse(
@@ -304,7 +307,10 @@ DOCUMENTATION__document = SwaggerDocumentation(
         SwaggerMethod(
             name="Download document",
             description="Downloads the document. Can also be used as a polling endpoint to see if the document is ready. Client errors of "
-                        "/documents (GET and POST) are plain text (text/plain), as BATON's document rendering reads them, not JAAQL's error body",
+                        "/documents (GET and POST) are plain text (text/plain, or werkzeug's HTML page), as older BATON runtimes read them, "
+                        "unless the request's Accept names application/json (a wildcard does not): then they are JAAQL's error body, with the "
+                        "error code of their status as on JAAQL's other routes (400 1029, 404 1030, 405 1031, 413 1032, 425 1018 "
+                        "DocumentStillRendering, 422 1033)",
             method=REST__GET,
             arguments=[
                 ARG_RES__document_id,
@@ -328,12 +334,14 @@ DOCUMENTATION__document = SwaggerDocumentation(
                     body="https://www.jaaql.io/rendered_documents/" + EXAMPLE__document_id + ".pdf"
                 ),
                 SwaggerFlatResponse(
-                    description="Document still rendering",
+                    description="Document still rendering. With Accept naming application/json, JAAQL's error body with error_code 1018 "
+                                "(DocumentStillRendering)",
                     code=HTTPStatus.TOO_EARLY,
                     body=ERR__document_still_rendering
                 ),
                 SwaggerFlatResponse(
-                    description="Document id not found. Either expired or did not exist",
+                    description="Document id not found. Either expired or did not exist. With Accept naming application/json, JAAQL's error "
+                                "body with error_code 1030",
                     body=ERR__document_id_not_found,
                     code=HTTPStatus.NOT_FOUND
                 )

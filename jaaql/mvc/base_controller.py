@@ -167,19 +167,24 @@ class JAAQLRule(Rule):
     The rule of a route. werkzeug gives every rule that takes GET HEAD too; the rule of a route published with answers_head False, whose GET
     acts, is left without it, so that Flask's router answers a HEAD to the route 405 before any of JAAQL's code runs, and Flask's own answer
     to OPTIONS does not name HEAD among the methods the route takes. error_body False: the route's client errors are answered as they always
-    were (plain text, werkzeug's HTML) rather than with JAAQL's error body (BaseJAAQLController.answers_with_error_body). answers_head and
-    error_body are keywords only: werkzeug's own arguments, by position (defaults, subdomain, methods, ...) or by keyword, are werkzeug's
+    were (plain text, werkzeug's HTML) rather than with JAAQL's error body (BaseJAAQLController.answers_with_error_body); with
+    error_body_if_accepted as well, a request whose Accept names application/json gets JAAQL's error body all the same
+    (BaseJAAQLController.accepts_error_body). answers_head, error_body and error_body_if_accepted are keywords only: werkzeug's own
+    arguments, by position (defaults, subdomain, methods, ...) or by keyword, are werkzeug's
     """
 
-    def __init__(self, string: str, *args, answers_head: bool = True, error_body: bool = True, **kwargs):
+    def __init__(self, string: str, *args, answers_head: bool = True, error_body: bool = True, error_body_if_accepted: bool = False,
+                 **kwargs):
         super().__init__(string, *args, **kwargs)
         self.answers_head = answers_head
         self.error_body = error_body
+        self.error_body_if_accepted = error_body_if_accepted
         if not answers_head and self.methods is not None:
             self.methods.discard(REST__HEAD)
 
     def get_empty_kwargs(self) -> t.Mapping[str, t.Any]:
-        return dict(super().get_empty_kwargs(), answers_head=self.answers_head, error_body=self.error_body)
+        return dict(super().get_empty_kwargs(), answers_head=self.answers_head, error_body=self.error_body,
+                    error_body_if_accepted=self.error_body_if_accepted)
 
 
 class BaseJAAQLController:
@@ -536,14 +541,16 @@ class BaseJAAQLController:
         return json.dumps(self.log_safe_dump_recursive(data))
 
     def publish_route(self, route: str, swagger_documentation: Union[list, SwaggerDocumentation], use_cors: bool = False,
-                      answers_head: bool = True, error_body: bool = True, refuses_other_sites: bool = False):
+                      answers_head: bool = True, error_body: bool = True, refuses_other_sites: bool = False, *,
+                      error_body_if_accepted: bool = False):
         # answers_head False: a HEAD is not answered by the route's GET but 405 (by Flask's router, JAAQLRule), for a route whose GET acts
         # (a webhook's runs a process of the application's, which cannot tell a HEAD from a GET; /cron starts jobs; a login or a logout
         # sets and consumes its cookies), so that a link checker, a mail scanner or an uptime checker sending HEAD never does what it does.
         # error_body False: the route's client errors are answered as plain text (text/plain, or werkzeug's HTML), as they always were, for
-        # a route whose callers read them so (a webhook's, which payment providers and the like call; /email, whose failure BATON's
-        # sendEmail reads as text; /documents, whose 425 BATON's render polling reads as text and polls again), instead of with JAAQL's
-        # error body
+        # a route whose callers read them so (a webhook's, which payment providers and the like call), instead of with JAAQL's error body.
+        # error_body_if_accepted True as well: a request whose Accept names application/json gets JAAQL's error body, any other plain text
+        # as ever, for a route whose older callers read its client errors as text and newer ones read JAAQL's error body (/email and
+        # /documents: a box keeps the BATON runtime its site was last deployed with)
         # refuses_other_sites True: a request a page on another site or another host sent (Sec-Fetch-Site, and the Origin where that does not
         # settle it) is answered 403 before the route runs, for a route that starts or ends a session by a cookie without a login
         # (jaaql/mvc/cross_site.py)
@@ -871,7 +878,8 @@ class BaseJAAQLController:
                 return resp
 
             self.app.add_url_rule(route, view_func=lambda **kwargs: routed_function(view_func, **kwargs), methods=methods,
-                                  endpoint=route, answers_head=answers_head, error_body=error_body)
+                                  endpoint=route, answers_head=answers_head, error_body=error_body,
+                                  error_body_if_accepted=error_body_if_accepted)
 
             return routed_function
 
@@ -881,8 +889,9 @@ class BaseJAAQLController:
     def answers_with_error_body() -> bool:
         """
         Whether the request's client errors (4xx) are answered with JAAQL's error body: on every route but one published with error_body False
-        (JAAQLRule), and when no route takes the request's path (404). Flask's router answers a method the route does not take before the
-        request has its rule, so the route is then looked up by a method it does take
+        (JAAQLRule), and when no route takes the request's path (404); on one published with error_body False and error_body_if_accepted,
+        when the request's Accept names application/json (accepts_error_body). Flask's router answers a method the route does not take before
+        the request has its rule, so the route is then looked up by a method it does take
         """
         if not has_request_context():
             return True
@@ -893,7 +902,18 @@ class BaseJAAQLController:
                 rule = current_app.create_url_adapter(request).match(method=sorted(routing.valid_methods)[0], return_rule=True)[0]
             except Exception:
                 rule = None
-        return getattr(rule, "error_body", True) is not False
+        if getattr(rule, "error_body", True) is not False:
+            return True
+        return getattr(rule, "error_body_if_accepted", False) is True and BaseJAAQLController.accepts_error_body()
+
+    @staticmethod
+    def accepts_error_body() -> bool:
+        """
+        Whether the request's Accept names application/json itself (in any case, with or without parameters) with a q above 0, as a BATON
+        runtime that reads JAAQL's error body on every route sends ("application/json, text/plain, */*"). A wildcard (*/*, application/*),
+        which a browser's XMLHttpRequest and Python's requests send, does not, nor does a request without Accept, as BATON's node runtime sends
+        """
+        return any(value.split(";", 1)[0].strip().lower() == CONTENT__json and quality > 0 for value, quality in request.accept_mimetypes)
 
     @staticmethod
     def is_client_error(status) -> bool:
@@ -909,8 +929,9 @@ class BaseJAAQLController:
         # is not an HTTPException, so the 500 handler answers only an explicit InternalServerError. A client error (4xx) is answered with
         # JAAQL's error body (error_code, message, table_name, index, column_name, set, descriptor), whoever raised it, the error code by its
         # status (client_error), so that BATON hands it to the request's own error handler as it does every JAAQL error, where it took a plain
-        # text or an HTML page for an unexpected answer; except on a route published with error_body False (answers_with_error_body). A
-        # server error (5xx) is answered as it always was
+        # text or an HTML page for an unexpected answer; except on a route published with error_body False, unless it is published with
+        # error_body_if_accepted too and the request's Accept names application/json (answers_with_error_body). A server error (5xx) is
+        # answered as it always was
 
         @app.errorhandler(HTTPStatus.INTERNAL_SERVER_ERROR)
         def handle_server_error(error: InternalServerError):

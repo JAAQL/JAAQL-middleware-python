@@ -170,9 +170,10 @@ class JAAQLController(BaseJAAQLController):
         def dispatchers(connection: DBInterface, http_inputs: dict):
             self.model.attach_dispatcher_credentials(connection, http_inputs)
 
-        # Its client errors stay plain text: BATON's sendEmail (BATON.library.ts) hands only such an answer to the caller's onFailure, and
-        # throws on JAAQL's error body, which a cloud procedure such as Sentinel's DrainOutbox would never hear back from
-        @self.publish_route('/email', DOCUMENTATION__emails, error_body=False)
+        # Its client errors are plain text but to a request whose Accept names application/json, which gets JAAQL's error body: a box keeps
+        # the BATON runtime its site was last deployed with, and an older one's sendEmail (BATON.library.ts) hands only plain text to the
+        # caller's onFailure and throws on JAAQL's error body, which a cloud procedure such as Sentinel's DrainOutbox would never hear back from
+        @self.publish_route('/email', DOCUMENTATION__emails, error_body=False, error_body_if_accepted=True)
         def send_email(is_the_anonymous_user: bool, account_id: str, http_inputs: dict, username: str, auth_token: str):
             return self.model.send_email(is_the_anonymous_user, account_id, http_inputs, username, auth_token)
 
@@ -195,7 +196,8 @@ class JAAQLController(BaseJAAQLController):
         def flush_cache(ip_address: str):
             self.model.flush_cache(ip_address)
 
-        # A webhook's caller is anyone's (a payment provider): its client errors are answered as they always were, plain text or werkzeug's
+        # A webhook's caller is anyone's (a payment provider): its client errors are answered as they always were, plain text or werkzeug's,
+        # whatever the request's Accept
         @self.publish_route('/webhook/<application>/<name>', DOCUMENTATION__webhook, answers_head=False, error_body=False)
         def handle_webhook(application: str, name: str, body: bytes, headers: dict, args: dict, response: JAAQLResponse):
             self.model.handle_webhook(application, name, body, headers, args, response, None)
@@ -252,10 +254,11 @@ class JAAQLController(BaseJAAQLController):
         def fetch_jwks():
             return self.model.fetch_jwks()
 
-        # Its client errors stay plain text: BATON's document functions (requestDocumentRender, pollDocumentRender in BATON.jaaql.ts) take
-        # such an answer quietly, but their INTERPRETABLE_ERROR returns nothing, so that on JAAQL's error body BATON throws, alerts and reports
-        # it, and a render's first poll is almost always answered 425
-        @self.publish_route('/documents', DOCUMENTATION__document, error_body=False)
+        # Its client errors are plain text but to a request whose Accept names application/json, which gets JAAQL's error body (a 425 as
+        # DocumentStillRendering, error_code 1018): a box keeps the BATON runtime its site was last deployed with, and an older one's document
+        # functions (requestDocumentRender, pollDocumentRender in BATON.jaaql.ts) take plain text quietly, but their INTERPRETABLE_ERROR returns
+        # nothing, so that on JAAQL's error body BATON throws, alerts and reports it, and a render's first poll is almost always answered 425
+        @self.publish_route('/documents', DOCUMENTATION__document, error_body=False, error_body_if_accepted=True)
         def documents(http_inputs: dict, auth_token: str, ip_address: str, response: JAAQLResponse):
             if self.is_get():
                 return self.model.fetch_document(http_inputs, response)

@@ -35,7 +35,10 @@ from jaaql.generated_constants import RESPONSE_CODE_LOOKUP
 from jaaql.mvc import base_controller, model
 from jaaql.mvc.model import JAAQLModel
 from jaaql.openapi.swagger_documentation import SwaggerFlatResponse, RESPONSE__200_ok
-from jaaql.test.test_server_errors import ServerErrorCase, RaisingInterface, SUPER_KEY, CONFIG, ENVIRON__test_postgres_uri, raiser
+from jaaql.test.test_rendered_document_download import Documents, DOCUMENT_ID
+from jaaql.test.test_server_errors import ServerErrorCase, RaisingInterface, SUPER_KEY, CONFIG, ENVIRON__test_postgres_uri, raiser, \
+    LosingConnection
+from jaaql.test.test_slow_queries import APPLICATION, PUBLIC_URL
 from jaaql.utilities import slow_queries
 from jaaql.utilities.utils import get_jaaql_root
 from monitor.main import HEADER__security_bypass, HEADER__security
@@ -260,8 +263,8 @@ class TestTheErrorBody(ServerErrorCase):
     Every client error (4xx) JAAQL answers, whoever raised it, has JAAQL's error body, which BATON's handleResponse (BATON.jaaql.ts) hands
     to the request's own error handler as it does every JAAQL error: a JSON object, sent as application/json (parseResponse parses no other
     body), with an error_code. Up to 5.3.30 one raised with a status and a message alone was plain text, sent as text/html, and werkzeug's own
-    an HTML page, which BATON took for an unexpected answer. The routes whose callers read them otherwise, and every server error, answer as
-    they always did
+    an HTML page, which BATON took for an unexpected answer. The routes whose callers read them otherwise (/email and /documents but to a
+    request whose Accept names application/json, TestTheErrorBodyAskedForInAccept), and every server error, answer as they always did
     """
 
     def assertErrorBody(self, answered, status, code, message, startswith=False, described=(None, None)):
@@ -347,10 +350,10 @@ class TestTheErrorBody(ServerErrorCase):
         self.assertEqual((1029, "Unexpected argument '%s'" % script), (json.loads(data)["error_code"], json.loads(data)["message"]))
 
     def test_the_routes_whose_callers_read_their_client_errors_otherwise(self):
-        # A webhook's caller is anyone's (a payment provider), BATON's sendEmail hands only a plain-text failure to its onFailure, and BATON's
-        # document functions (requestDocumentRender, pollDocumentRender) take a plain-text one quietly but throw, alert and report on JAAQL's
-        # error body. Their own client errors are plain text, as ever, but sent as text/plain with nosniff where they were text/html;
-        # werkzeug's own are its HTML page, as ever
+        # A webhook's caller is anyone's (a payment provider), an older BATON runtime's sendEmail hands only a plain-text failure to its
+        # onFailure, and its document functions (requestDocumentRender, pollDocumentRender) take a plain-text one quietly but throw, alert and
+        # report on JAAQL's error body. Their own client errors to a request without Accept are plain text, as ever, but sent as text/plain
+        # with nosniff where they were text/html; werkzeug's own are its HTML page, as ever
         too_large = b"{}" + b" " * (2 * 1024 * 1024)
         html = b"<!doctype html>"
         plain = "text/plain; charset=utf-8"
@@ -417,6 +420,182 @@ class TestTheErrorBody(ServerErrorCase):
                 if code != 1009:
                     self.assertEqual(RESPONSE_CODE_LOOKUP[code], status if code != 1033 else 422)
         self.assertEqual(401, RESPONSE_CODE_LOOKUP[1009])
+
+
+# The Accept of a request that reads the client errors of /email and /documents only as plain text (none: BATON's node runtime; */*: a
+# browser's XMLHttpRequest, as BATON's browser runtime sends up to now, and Python's requests), and of one that reads JAAQL's error body there
+ACCEPT__plain = [None, "*/*", "text/html,*/*", "application/*", "application/json;q=0", "text/plain, application/json; q=0.0, */*;q=0.8"]
+ACCEPT__error_body = ["application/json", "application/json, text/plain, */*"]
+CONTENT__plain = "text/plain; charset=utf-8"
+CONTENT__html = "text/html; charset=utf-8"
+ERR__method_not_allowed = "The method is not allowed for the requested URL."
+TOO_LARGE = b"{}" + b" " * (2 * 1024 * 1024)
+
+
+class TestTheErrorBodyAskedForInAccept(ServerErrorCase):
+    """
+    /email and /documents answer their client errors with JAAQL's error body to a request whose Accept names application/json itself, with a
+    q above 0, as a BATON runtime that reads it there sends ("application/json, text/plain, */*"), and to any other exactly as up to 5.3.39,
+    as plain text or werkzeug's HTML page: a box keeps the BATON runtime its site was last deployed with, and an older one throws on JAAQL's
+    error body there. The webhook routes answer as ever whatever the Accept, and every other route with JAAQL's error body
+    """
+
+    assertErrorBody = TestTheErrorBody.assertErrorBody
+    assertAsEver = TestTheErrorBody.assertAsEver
+
+    @staticmethod
+    def accepting(accept):
+        return {} if accept is None else {"Accept": accept}
+
+    def assertNegotiated(self, request, status, content_type, plain, code, message, startswith=False, described=(None, None)):
+        """
+        request(headers) answered as plain text (status, content_type, a body starting with plain) without Accept, exactly the same for every
+        other Accept of ACCEPT__plain, and with JAAQL's error body (status, code, message) for every Accept of ACCEPT__error_body. The headers
+        of the answer without Accept and of the one to application/json
+        """
+        as_ever = self.answers(lambda: request({}))
+        self.assertAsEver(as_ever, status, content_type, plain)
+        for accept in ACCEPT__plain[1:]:
+            with self.subTest(accept=accept):
+                self.assertEqual(as_ever, self.answers(lambda: request(self.accepting(accept))))
+        error_body = [self.assertErrorBody(self.answers(lambda: request(self.accepting(accept))), status, code, message, startswith, described)
+                      for accept in ACCEPT__error_body]
+        return dict(as_ever[0][1]), error_body[0]
+
+    def test_get_documents(self):
+        # A render's poll, a document gone or never there, and the document's id missing, as the real fetch_document answers them
+        documents = Documents()
+        self.model.jaaql_lookup_connection = documents
+        fetch = mock.patch.object(self.model, "fetch_document", create=True,
+                                  side_effect=lambda inputs, response: JAAQLModel.fetch_document(self.model, inputs, response))
+
+        def get(query):
+            return lambda headers: self.client.get("/documents", query_string=query, headers={HEADER__security_bypass: SUPER_KEY, **headers})
+
+        with fetch:
+            rendered, documents.completed = documents.completed, None
+            self.assertNegotiated(get({"document_id": DOCUMENT_ID}), 425, CONTENT__plain, b"Document still rendering", 1018,
+                                  "Document still rendering", described=DESCRIBED__by_code[1018])
+            self.assertNegotiated(get({"document_id": "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d"}), 404, CONTENT__plain, b"Document id not found",
+                                  1030, "Document id not found")
+            self.assertNegotiated(get({}), 400, CONTENT__plain, b"Expected argument 'document_id'", 1029, "Expected argument 'document_id'")
+            # A document rendered is answered as ever, whatever the Accept
+            documents.completed = rendered
+            for accept in ACCEPT__plain + ACCEPT__error_body:
+                with self.subTest(accept=accept):
+                    res = get({"document_id": DOCUMENT_ID})(self.accepting(accept))
+                    self.assertEqual((200, "https://lesbij.example/api/rendered_documents/" + DOCUMENT_ID), (res.status_code, res.get_json()))
+        self.assertEqual([], self.lines())
+
+    def test_post_documents(self):
+        login = {HEADER__security_bypass: SUPER_KEY, "Content-Type": "application/json"}
+        render = {"name": "n", "parameters": {}, "create_file": True, "application": "a"}
+
+        def post(data):
+            return lambda headers: self.client.post("/documents", data=data, headers={**login, **headers})
+
+        with mock.patch.object(self.model, "render_document", raiser(lambda: HttpStatusException("Unknown template")), create=True):
+            self.assertNegotiated(post(json.dumps(render)), 422, CONTENT__plain, b"Unknown template", 1033, "Unknown template")
+            self.assertNegotiated(post(json.dumps({key: value for key, value in render.items() if key != "name"})), 400, CONTENT__plain,
+                                  b"Expected argument 'name'", 1029, "Expected argument 'name'")
+            self.assertNegotiated(post(b"[1]"), 400, CONTENT__plain, b"Expected the request body to be a JSON object, not an array", 1029,
+                                  "Expected the request body to be a JSON object, not an array")
+            self.assertNegotiated(post(b"{"), 400, CONTENT__plain, b"Expected the request body to be JSON, which it is not (Expecting property",
+                                  1029, "Expected the request body to be JSON, which it is not (Expecting property", startswith=True)
+            self.assertNegotiated(post(TOO_LARGE), 413, CONTENT__html, b"<!doctype html>", 1032,
+                                  "The data value transmitted exceeds the capacity limit.")
+        self.assertEqual([], self.lines())
+
+    def test_post_email(self):
+        # A template the application does not have, as the real send_email answers it: 422, error_code 1033 in JAAQL's error body
+        login = {HEADER__security_bypass: SUPER_KEY, "Content-Type": "application/json"}
+
+        def post(data):
+            return lambda headers: self.client.post("/email", data=data, headers={**login, **headers})
+
+        self.model.jaaql_lookup_connection = LosingConnection(0, empty=True)
+        application = {model.KG__application__base_url: PUBLIC_URL, model.KG__application__name: APPLICATION,
+                       model.KG__application__templates_source: "templates"}
+        with mock.patch.object(model, "application__select", return_value=application):
+            self.assertNegotiated(post(json.dumps({"template": "no_such_template", "application": APPLICATION, "parameters": {}})), 422,
+                                  CONTENT__plain, b"email_template does not exist", 1033, "email_template does not exist")
+        self.assertNegotiated(post(json.dumps({"application": APPLICATION, "parameters": {}})), 400, CONTENT__plain,
+                              b"Expected argument 'template'", 1029, "Expected argument 'template'")
+        self.assertNegotiated(post(b"1"), 400, CONTENT__plain, b"Expected the request body to be a JSON object, not 1", 1029,
+                              "Expected the request body to be a JSON object, not 1")
+        self.assertNegotiated(post(TOO_LARGE), 413, CONTENT__html, b"<!doctype html>", 1032,
+                              "The data value transmitted exceeds the capacity limit.")
+        self.assertEqual([], self.lines())
+
+    def test_a_method_the_route_does_not_take(self):
+        # Flask's router answers it before the request has its rule (answers_with_error_body looks the route up by a method it takes); the
+        # Allow is kept either way
+        login = {HEADER__security_bypass: SUPER_KEY}
+        for route, method, allowed in [("/documents", "DELETE", "GET, HEAD, OPTIONS, POST"), ("/documents", "PUT", "GET, HEAD, OPTIONS, POST"),
+                                       ("/email", "PUT", "OPTIONS, POST"), ("/email", "GET", "OPTIONS, POST")]:
+            with self.subTest(route=route, method=method):
+                as_ever, error_body = self.assertNegotiated(
+                    lambda headers: self.client.open(route, method=method, headers={**login, **headers}), 405, CONTENT__html,
+                    b"<!doctype html>", 1031, ERR__method_not_allowed)
+                self.assertEqual((allowed, allowed), (as_ever["Allow"], error_body["Allow"]))
+        # A HEAD to /email, which has no GET, sends no body, whatever it is
+        (status, headers, data), reports = as_ever = self.answers(lambda: self.client.head("/email", headers=login))
+        self.assertEqual((405, b"", CONTENT__html, "OPTIONS, POST", []), (status, data, dict(headers)["Content-Type"], dict(headers)["Allow"],
+                                                                          reports))
+        for accept in ACCEPT__plain[1:]:
+            with self.subTest(accept=accept):
+                self.assertEqual(as_ever, self.answers(lambda: self.client.head("/email", headers={**login, "Accept": accept})))
+        for accept in ACCEPT__error_body:
+            (status, headers, data), reports = self.answers(lambda: self.client.head("/email", headers={**login, "Accept": accept}))
+            self.assertEqual((405, b"", "application/json", "OPTIONS, POST", []), (status, data, dict(headers)["Content-Type"],
+                                                                                   dict(headers)["Allow"], reports))
+        self.assertEqual([], self.lines())
+
+    def test_a_webhook_answers_as_ever_whatever_the_accept(self):
+        for route in ["/webhook/sentinel/hook", "/secure/sentinel/hook"]:
+            login = {HEADER__security_bypass: SUPER_KEY} if route.startswith("/secure") else {}
+            requests = {
+                "no JSON": lambda headers: self.client.post(route, data=b"{", headers={"Content-Type": "application/json", **login, **headers}),
+                "too large": lambda headers: self.client.post(route, data=TOO_LARGE, headers={"Content-Type": "application/json", **login,
+                                                                                              **headers}),
+                "PUT": lambda headers: self.client.put(route, headers=headers),
+                "HEAD": lambda headers: self.client.head(route, headers=headers),
+                "refused": lambda headers: self.client.post(route, json={}, headers={**login, **headers}),
+            }
+            with mock.patch.object(self.model, "handle_webhook", raiser(lambda: HttpStatusException("Procedure type is not type webhook")),
+                                   create=True):
+                for name, request in requests.items():
+                    with self.subTest(route=route, request=name):
+                        as_ever = self.answers(lambda: request({}))
+                        self.assertIn(dict(as_ever[0][1])["Content-Type"], [CONTENT__plain, CONTENT__html])
+                        for accept in ACCEPT__error_body:
+                            self.assertEqual(as_ever, self.answers(lambda: request({"Accept": accept})))
+        self.assertEqual([], self.lines())
+
+    def test_which_routes_ask_the_accept(self):
+        rules = list(self.controller.app.url_map.iter_rules())
+        self.assertEqual({"/email", "/documents"}, {rule.rule for rule in rules if getattr(rule, "error_body_if_accepted", False)})
+        self.assertEqual({"/email", "/documents", "/webhook/<application>/<name>", "/secure/<application>/<name>"},
+                         {rule.rule for rule in rules if getattr(rule, "error_body", True) is False})
+        # Every other route answers JAAQL's error body whatever the Accept
+        for accept in ACCEPT__plain + ["text/html", "text/plain"]:
+            with self.subTest(accept=accept), self.interface(RaisingInterface()):
+                self.assertErrorBody(self.answers(lambda: self.client.post("/submit", json={"query": "SELECT 1", "parameters": [1],
+                                                                                            "application": APPLICATION},
+                                                                           headers={HEADER__security_bypass: SUPER_KEY,
+                                                                                    **self.accepting(accept)})),
+                                     400, 1029, "Malformed parameters! Please send as dictionary", startswith=True)
+
+    def test_which_accept_names_application_json(self):
+        named = {"application/json": True, "application/json, text/plain, */*": True, "APPLICATION/JSON": True,
+                 "application/json; charset=utf-8": True, "text/plain;q=1, application/json;q=0.1": True, "*/*;q=0.8, application/json": True,
+                 "application/json;q=0.001": True,
+                 None: False, "": False, "*/*": False, "text/html,*/*": False, "application/*": False, "application/json;q=0": False,
+                 "application/json; q=0.000": False, "text/plain, application/json;q=0, */*": False, "application/jsonp": False,
+                 "application/problem+json": False, "text/json": False, "text/plain": False}
+        for accept, expected in named.items():
+            with self.subTest(accept=accept), self.controller.app.test_request_context("/documents", headers=self.accepting(accept)):
+                self.assertEqual(expected, base_controller.BaseJAAQLController.accepts_error_body())
 
 
 def statement_of(script: str, pattern: str) -> str:
