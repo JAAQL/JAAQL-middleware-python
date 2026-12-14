@@ -1,11 +1,13 @@
 """
-The container's two access logs, nginx's access.log and gunicorn_access.log, write the requests whose address carries a key, a token or a
-person's e-mail address in its query string without that query string, in the request line and in the Referer field, and every other line
-exactly as before. The addresses: Keycloak's sign-in pages and e-mail action links (.../login-actions/..., whose action-token?key= is a JWT
-holding the person's Keycloak id and, for a verify-e-mail link, their e-mail address), its end-session request (.../protocol/openid-connect/
-logout, with the person's ID token as id_token_hint), JAAQL's /oidc/logout (a caller's id_token_hint) and Keycloak's admin API
-(.../admin/realms/..., whose user lookup takes the e-mail address as ?username=). Method, path, protocol, status, size, timing and every
-other field stay.
+The container's two access logs, nginx's access.log and gunicorn_access.log, write the requests whose address carries a key, a token, a
+person's e-mail address or a rendered document's id in its query string without that query string, in the request line and in the Referer
+field, and every other line exactly as before. The addresses: Keycloak's sign-in pages and e-mail action links (.../login-actions/...,
+whose action-token?key= is a JWT holding the person's Keycloak id and, for a verify-e-mail link, their e-mail address), its end-session
+request (.../protocol/openid-connect/logout, with the person's ID token as id_token_hint), JAAQL's /oidc/logout (a caller's id_token_hint),
+Keycloak's admin API (.../admin/realms/..., whose user lookup takes the e-mail address as ?username=), JAAQL's /documents and
+/rendered_documents (document_id), and any address whose query string has oauth_token= or BS_document_id=: the page JAAQL's own browser
+renders a document from, which every request of that page names in its Referer, and whose address held the requester's session token up to
+JAAQL 5.3.39. Method, path, protocol, status, size, timing and every other field stay.
 
 nginx: docker/nginx_access_log.sh, which the entrypoint runs on every boot, writes the maps to /etc/nginx/conf.d/jaaql-access-log.conf and
 changes nginx.conf's log_format main once. gunicorn: docker/gunicorn_config.py's logger_class, with the entrypoint's --access-logformat.
@@ -41,6 +43,8 @@ IMAGE_NGINX_CONF = "/etc/nginx/nginx.conf"
 KEY = "eyJhbGciOiJIUzUxMiJ9.eyJzdWIiOiJ2ZnYtdGVzdC1pZCIsImVtbCI6InZmdi5rZXlAZXhhbXBsZS50ZXN0In0.c2lnbmF0dXJl"
 HINT = "eyJhbGciOiJSUzI1NiJ9.eyJlbWFpbCI6InZmdi5oaW50QGV4YW1wbGUudGVzdCJ9.aGludA"
 ADDRESS = "vfv.lookup%40example.test"
+DOCUMENT_ID = "b47dc954-d608-4e1b-8a8c-d8b754ee554b"
+SESSION_TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJhY2NvdW50X2lkIjoic3BlX3Rlc3QifQ.c2Vzc2lvbg"
 # (request line, request line as logged): a private address loses its query string, whatever it holds; any other keeps it
 REQUESTS = [
     ("GET /realms/R/login-actions/action-token?key=%s&client_id=account&tab_id=t1 HTTP/1.1" % KEY,
@@ -59,12 +63,27 @@ REQUESTS = [
      "GET /realms/R/protocol/openid-connect/auth?client_id=c&request_uri=urn%3Aietf%3Aparams HTTP/1.1"),
     ("GET /realms/R/protocol/openid-connect/logout/logout-confirm?x=1 HTTP/1.1",
      "GET /realms/R/protocol/openid-connect/logout/logout-confirm HTTP/1.1"),
+    ("GET /api/documents?document_id=%s HTTP/1.1" % DOCUMENT_ID, "GET /api/documents HTTP/1.1"),
+    ("HEAD /api/rendered_documents?document_id=%s&as_attachment=true HTTP/1.1" % DOCUMENT_ID, "HEAD /api/rendered_documents HTTP/1.1"),
+    ("GET /week$administratie.html?week=3&school=5&oauth_token=%s&BS_document_id=%s HTTP/1.1" % (SESSION_TOKEN, DOCUMENT_ID),
+     "GET /week$administratie.html HTTP/1.1"),
+    ("GET /report.html?pupil=7&BS_document_id=%s HTTP/1.1" % DOCUMENT_ID, "GET /report.html HTTP/1.1"),
+    ("GET /report.html?BS_document_id=%s HTTP/1.1" % DOCUMENT_ID, "GET /report.html HTTP/1.1"),
+    ("GET /report.html?oauth_token=%s HTTP/1.1" % SESSION_TOKEN, "GET /report.html HTTP/1.1"),
+    ("GET /api/documents HTTP/1.1", "GET /api/documents HTTP/1.1"),
+    ("GET /documents.html?page=2 HTTP/1.1", "GET /documents.html?page=2 HTTP/1.1"),
+    ("GET /my_documents?x=1 HTTP/1.1", "GET /my_documents?x=1 HTTP/1.1"),
+    ("GET /index.html?not_oauth_token=1&xBS_document_id=2 HTTP/1.1", "GET /index.html?not_oauth_token=1&xBS_document_id=2 HTTP/1.1"),
     ("GET /api/exchange-auth-code?response=eyJ.a.b HTTP/1.1", "GET /api/exchange-auth-code?response=eyJ.a.b HTTP/1.1"),
     ("GET /api/oidc/post-logout?state=s1 HTTP/1.1", "GET /api/oidc/post-logout?state=s1 HTTP/1.1"),
     ("GET /index.html?a=1&b=2 HTTP/1.1", "GET /index.html?a=1&b=2 HTTP/1.1"),
 ]
 # (Referer sent, Referer as logged; None = no Referer header)
 REFERERS = [
+    ("https://lesbij.example/week$administratie.html?week=3&oauth_token=%s&BS_document_id=%s" % (SESSION_TOKEN, DOCUMENT_ID),
+     "https://lesbij.example/week$administratie.html"),
+    ("https://lesbij.example/report.html?pupil=7&BS_document_id=%s" % DOCUMENT_ID, "https://lesbij.example/report.html"),
+    ("https://lesbij.example/api/rendered_documents?document_id=%s" % DOCUMENT_ID, "https://lesbij.example/api/rendered_documents"),
     ("http://app.test/realms/R/login-actions/action-token?key=%s&client_id=c" % KEY, "http://app.test/realms/R/login-actions/action-token"),
     ("https://identity.test/realms/R/protocol/openid-connect/logout?client_id=c&state=s1",
      "https://identity.test/realms/R/protocol/openid-connect/logout"),
@@ -73,7 +92,9 @@ REFERERS = [
     ("http://app.test/pupils.html?id=7", "http://app.test/pupils.html?id=7"),
     (None, "-"),
 ]
-SECRETS = (KEY, HINT, ADDRESS, "vfv.lookup@example.test")
+SECRETS = (KEY, HINT, ADDRESS, "vfv.lookup@example.test", DOCUMENT_ID, SESSION_TOKEN)
+# The Referers written as they were sent
+REFERERS_AS_EVER = [(sent, logged) for sent, logged in REFERERS if (sent or "-") == logged]
 
 
 def entrypoint_access_log_format():
@@ -157,13 +178,19 @@ class TestGunicornAccessLog(unittest.TestCase):
                 self.assertTrue(line.endswith('"GET /exchange-auth-code?response=eyJ.a.b HTTP/1.0" 302 64 "%s" "3ms"' % logged), line)
 
     def test_every_other_line_is_gunicorn_s_own(self):
+        # But for the time, which each line takes when it is written: two lines a moment apart may straddle a second
+        def timeless(line):
+            return re.sub(r"\[[^\]]+\]", "[]", line)
+
+        self.assertEqual(3, len(REFERERS_AS_EVER))
         for sent, logged in REQUESTS + [("GET /signed-in-account HTTP/1.1", None)]:
             upstream = sent.replace(" /api/", " /", 1)
-            for referer, _ in REFERERS[4:]:
+            for referer, _ in REFERERS_AS_EVER:
                 if logged is not None and logged.replace(" /api/", " /", 1) != upstream:
                     continue
                 with self.subTest(request=upstream[:60], referer=referer):
-                    self.assertEqual(self.log_line(self.config.AccessLogger, upstream, referer), self.log_line(Logger, upstream, referer))
+                    self.assertEqual(timeless(self.log_line(self.config.AccessLogger, upstream, referer)),
+                                     timeless(self.log_line(Logger, upstream, referer)))
 
 
 def free_port():

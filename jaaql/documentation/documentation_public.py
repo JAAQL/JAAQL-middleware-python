@@ -283,13 +283,17 @@ DOCUMENTATION__document = SwaggerDocumentation(
         SwaggerMethod(
             name="Triggers a document render",
             description="Triggers a render of a document which can then be downloaded. Document is available for 5 minutes after the document has "
-            "been rendered",
+            "been rendered, and only to the account that asked for it: every other session polls for it and fetches it as an id that does "
+            "not exist. JAAQL renders it in its own browser as that account, whose session goes to that browser as the session cookie of "
+            "the one page load, never in the page's address. The anonymous account (BATON's public frames, a log-in every visitor shares) "
+            "may not ask for one: 403",
             method=REST__POST,
             body=ARG_RES__renderable_document + [
                 SwaggerArgumentResponse(
                     name=KEY__create_file,
-                    description="Whether or not to create the file. You will then be provided with a URL when it is ready which can be downloaded "
-                                "from. Otherwise you will be sent back a boolean",
+                    description="Whether the document stays to be fetched again until 5 minutes after it was rendered (true, answered 201 "
+                                "when ready), or is deleted by its first download (false, answered 200 when ready). Either way GET answers the "
+                                "address of /rendered_documents to fetch it from",
                     arg_type=bool
                 ),
                 SwaggerArgumentResponse(
@@ -299,14 +303,23 @@ DOCUMENTATION__document = SwaggerDocumentation(
                     example=["out-and-about"]
                 )
             ],
-            response=SwaggerResponse(
-                description="A document id",
-                response=ARG_RES__document_id
-            )
+            response=[
+                SwaggerResponse(
+                    description="A document id",
+                    response=ARG_RES__document_id
+                ),
+                SwaggerFlatResponse(
+                    description="Asked for by the anonymous account. With Accept naming application/json, JAAQL's error body with error_code "
+                                "1028",
+                    code=HTTPStatus.FORBIDDEN,
+                    body="The anonymous account may not render a document, which is given only to the account that asked for it"
+                )
+            ]
         ),
         SwaggerMethod(
             name="Download document",
-            description="Downloads the document. Can also be used as a polling endpoint to see if the document is ready. Client errors of "
+            description="Where the document is fetched, once it is ready: a polling endpoint, for the account that asked for the document only "
+                        "(any other session is answered 404 as for an id that does not exist). Client errors of "
                         "/documents (GET and POST) are plain text (text/plain, or werkzeug's HTML page), as older BATON runtimes read them, "
                         "unless the request's Accept names application/json (a wildcard does not): then they are JAAQL's error body, with the "
                         "error code of their status as on JAAQL's other routes (400 1029, 404 1030, 405 1031, 413 1032, 425 1018 "
@@ -324,14 +337,18 @@ DOCUMENTATION__document = SwaggerDocumentation(
             ],
             response=[
                 SwaggerFlatResponse(
-                    description="A link to the raw file data. This URL is called with GET and no security parameters. Can only be called once "
-                                "with GET (a HEAD leaves the document)",
-                    body="https://www.jaaql.io/api/rendered_documents/" + EXAMPLE__document_id + ".pdf"
+                    description="The address of a document asked for with create_file false, on the application's own origin: called with GET "
+                                "in a session of the account that asked for it (the session cookie, as a new tab carries it, or the "
+                                "Authentication-Token header). Can only be called once with GET (a HEAD leaves the document). With as_attachment "
+                                "true the address asks for it as an attachment",
+                    body="https://www.jaaql.io/api/rendered_documents?document_id=" + EXAMPLE__document_id
                 ),
                 SwaggerFlatResponse(
-                    description="The url to the document. Will be deleted after 5 minutes",
+                    description="The address of a document asked for with create_file true, as above, but it may be called again until the "
+                                "document is deleted, 5 minutes after it was rendered. Up to JAAQL 5.3.39 this was a file under "
+                                "/rendered_documents/ that anyone could download",
                     code=HTTPStatus.CREATED,
-                    body="https://www.jaaql.io/rendered_documents/" + EXAMPLE__document_id + ".pdf"
+                    body="https://www.jaaql.io/api/rendered_documents?document_id=" + EXAMPLE__document_id
                 ),
                 SwaggerFlatResponse(
                     description="Document still rendering. With Accept naming application/json, JAAQL's error body with error_code 1018 "
@@ -340,10 +357,16 @@ DOCUMENTATION__document = SwaggerDocumentation(
                     body=ERR__document_still_rendering
                 ),
                 SwaggerFlatResponse(
-                    description="Document id not found. Either expired or did not exist. With Accept naming application/json, JAAQL's error "
-                                "body with error_code 1030",
+                    description="Document id not found. Either expired, did not exist, or another account's (or asked for before JAAQL 5.3.40, "
+                                "which is nobody's). With Accept naming application/json, JAAQL's error body with error_code 1030",
                     body=ERR__document_id_not_found,
                     code=HTTPStatus.NOT_FOUND
+                ),
+                SwaggerFlatResponse(
+                    description="The render finished without a document (the page failed or timed out, or the account signed out while it was "
+                                "rendered). With Accept naming application/json, JAAQL's error body with error_code 1033",
+                    body="Document could not be rendered",
+                    code=HTTPStatus.UNPROCESSABLE_ENTITY
                 )
             ]
         )
@@ -355,8 +378,12 @@ DOCUMENTATION__rendered_document = SwaggerDocumentation(
     security=False,
     methods=SwaggerMethod(
         name="Stream rendered document",
-        description="Streams a rendered document as a download, and deletes it. A HEAD answers the same headers without the file and "
-                    "leaves the document to be downloaded",
+        description="Streams a rendered document to the account that asked for it, in a session of that account: the session cookie, which a "
+                    "new tab opened on the application's origin carries, or the Authentication-Token header. A request without a session, "
+                    "or with one JAAQL does not accept (expired, signed out), is not answered 401: it is answered as a request of another "
+                    "account, 404 as for an id that does not exist. A document asked for with create_file false is deleted by its "
+                    "download; one asked for with create_file true stays until 5 minutes after it was rendered. A HEAD answers the same "
+                    "headers without the document and leaves it to be downloaded",
         method=REST__GET,
         arguments=[ARG_RES__document_id, SwaggerArgumentResponse(
             name=KEY__as_attachment,
@@ -367,7 +394,7 @@ DOCUMENTATION__rendered_document = SwaggerDocumentation(
         )],
         response=[
             SwaggerFlatResponse(
-                description="The raw file data. Cannot be re-downloaded after this",
+                description="The raw file data. A document asked for with create_file false cannot be re-downloaded after this",
                 body=BODY__file
             ),
             SwaggerFlatResponse(
@@ -376,9 +403,15 @@ DOCUMENTATION__rendered_document = SwaggerDocumentation(
                 body=ERR__document_still_rendering
             ),
             SwaggerFlatResponse(
-                description="Document id not found. Either expired, downloaded already or did not exist",
+                description="Document id not found. Either expired, downloaded already, did not exist, or not the session's account's: "
+                            "another account's, nobody's (asked for before JAAQL 5.3.40), or asked for without a session",
                 body=ERR__document_id_not_found,
                 code=HTTPStatus.NOT_FOUND
+            ),
+            SwaggerFlatResponse(
+                description="The render finished without a document, as JAAQL's error body with error_code 1033",
+                body="Document could not be rendered",
+                code=HTTPStatus.UNPROCESSABLE_ENTITY
             )
         ]
     )

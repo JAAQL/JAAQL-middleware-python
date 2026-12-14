@@ -467,12 +467,16 @@ class TestTheErrorBodyAskedForInAccept(ServerErrorCase):
         documents = Documents()
         self.model.jaaql_lookup_connection = documents
         fetch = mock.patch.object(self.model, "fetch_document", create=True,
-                                  side_effect=lambda inputs, response: JAAQLModel.fetch_document(self.model, inputs, response))
+                                  side_effect=lambda inputs, response, account_id: JAAQLModel.fetch_document(self.model, inputs, response,
+                                                                                                             account_id))
 
         def get(query):
             return lambda headers: self.client.get("/documents", query_string=query, headers={HEADER__security_bypass: SUPER_KEY, **headers})
 
-        with fetch:
+        owned = mock.patch.object(self.model, "_rendered_document", create=True,
+                                  side_effect=lambda inputs, account_id: JAAQLModel._rendered_document(self.model, inputs, account_id))
+
+        with fetch, owned:
             rendered, documents.completed = documents.completed, None
             self.assertNegotiated(get({"document_id": DOCUMENT_ID}), 425, CONTENT__plain, b"Document still rendering", 1018,
                                   "Document still rendering", described=DESCRIBED__by_code[1018])
@@ -484,7 +488,8 @@ class TestTheErrorBodyAskedForInAccept(ServerErrorCase):
             for accept in ACCEPT__plain + ACCEPT__error_body:
                 with self.subTest(accept=accept):
                     res = get({"document_id": DOCUMENT_ID})(self.accepting(accept))
-                    self.assertEqual((200, "https://lesbij.example/api/rendered_documents/" + DOCUMENT_ID), (res.status_code, res.get_json()))
+                    self.assertEqual((200, "https://lesbij.example/api/rendered_documents?document_id=" + DOCUMENT_ID),
+                                     (res.status_code, res.get_json()))
         self.assertEqual([], self.lines())
 
     def test_post_documents(self):

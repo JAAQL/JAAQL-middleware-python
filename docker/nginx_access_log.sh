@@ -1,6 +1,7 @@
 #!/bin/sh
-# nginx's access log leaves out the query string of the requests whose address carries a key, a token or a person's e-mail address in it,
-# in the request line and in the Referer field, and writes every other line exactly as before. The entrypoint runs this on every boot:
+# nginx's access log leaves out the query string of the requests whose address carries a key, a token, a person's e-mail address or a
+# rendered document's id in it, in the request line and in the Referer field, and writes every other line exactly as before. The
+# entrypoint runs this on every boot:
 #
 #   sh nginx_access_log.sh <nginx.conf> <map file in conf.d>
 #
@@ -14,6 +15,12 @@
 #   .../oidc/logout                         JAAQL's own sign-out route (/api/oidc/logout), which takes a caller's id_token_hint
 #   .../admin/realms/...                    Keycloak's admin API, whose user lookup takes the e-mail address as ?username= (it reaches the
 #                                           identity server's nginx, never an application box's: listed so that both lists are the same)
+#   .../documents, .../rendered_documents   JAAQL's document routes (/api/documents, /api/rendered_documents), whose document_id names a
+#                                           rendered document (invoices, reports of pupils)
+#   any address whose query string has      the page JAAQL's own browser renders a document from: BS_document_id is the document's id, and
+#   oauth_token= or BS_document_id=         up to JAAQL 5.3.39 oauth_token was the requester's working session token. Every request the
+#                                           page makes names that address in its Referer (the page's own origin gets the whole address)
+# The identity server's list has the first four: no document address reaches it.
 # Such a line keeps its method, path, protocol, status, size, time and every other field; the Referer field of a request made from such
 # a page keeps the page's address without its query string. Keycloak's pages send Referrer-Policy: no-referrer, so a browser sends no
 # Referer from them today; the Referer map does not rely on that realm setting.
@@ -26,12 +33,12 @@ MAP_FILE="$2"
 cat > "$MAP_FILE" <<'EOF'
 map $request $jaaql_access_log_request {
     default $request;
-    "~^(?<jaaql_private_request>\S+ [^?\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/admin/realms/)[^?\s]*)\?.*?(?<jaaql_private_protocol>(?: HTTP/[0-9.]+)?)$" "$jaaql_private_request$jaaql_private_protocol";
+    "~^(?<jaaql_private_request>\S+ (?:[^?\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/admin/realms/)[^?\s]*|[^?\s]*/(?:rendered_)?documents|[^?\s]*(?=\?(?:\S*&)?(?:oauth_token|BS_document_id)=)))\?.*?(?<jaaql_private_protocol>(?: HTTP/[0-9.]+)?)$" "$jaaql_private_request$jaaql_private_protocol";
 }
 map $http_referer $jaaql_access_log_referer {
     default $http_referer;
     "" "-";
-    "~^(?<jaaql_private_referer>[^?#\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/admin/realms/)[^?#\s]*)[?#]" "$jaaql_private_referer";
+    "~^(?<jaaql_private_referer>(?:[^?#\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/admin/realms/)[^?#\s]*|[^?#\s]*/(?:rendered_)?documents|[^?#\s]*(?=\?(?:[^#\s]*&)?(?:oauth_token|BS_document_id)=)))[?#]" "$jaaql_private_referer";
 }
 EOF
 sed -i 's/"\$request"/"$jaaql_access_log_request"/; s/"\$http_referer"/"$jaaql_access_log_referer"/' "$NGINX_CONF"

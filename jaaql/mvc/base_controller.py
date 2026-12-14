@@ -15,7 +15,7 @@ except ImportError:
     orjson = None
 from datetime import datetime, date, time
 from jaaql.exceptions.custom_http_status import CustomHTTPStatus
-from jaaql.exceptions.jaaql_interpretable_handled_errors import UnhandledJaaqlServerError, NotYetInstalled, client_error
+from jaaql.exceptions.jaaql_interpretable_handled_errors import UnhandledJaaqlServerError, NotYetInstalled, client_error, UserUnauthorized
 import dataclasses
 import decimal
 from queue import Queue
@@ -542,7 +542,7 @@ class BaseJAAQLController:
 
     def publish_route(self, route: str, swagger_documentation: Union[list, SwaggerDocumentation], use_cors: bool = False,
                       answers_head: bool = True, error_body: bool = True, refuses_other_sites: bool = False, *,
-                      error_body_if_accepted: bool = False):
+                      error_body_if_accepted: bool = False, session_if_any: bool = False):
         # answers_head False: a HEAD is not answered by the route's GET but 405 (by Flask's router, JAAQLRule), for a route whose GET acts
         # (a webhook's runs a process of the application's, which cannot tell a HEAD from a GET; /cron starts jobs; a login or a logout
         # sets and consumes its cookies), so that a link checker, a mail scanner or an uptime checker sending HEAD never does what it does.
@@ -554,6 +554,11 @@ class BaseJAAQLController:
         # refuses_other_sites True: a request a page on another site or another host sent (Sec-Fetch-Site, and the Origin where that does not
         # settle it) is answered 403 before the route runs, for a route that starts or ends a session by a cookie without a login
         # (jaaql/mvc/cross_site.py)
+        # session_if_any True, for a route its documentation marks as needing no session: the route still gets the account of the session
+        # a request carries, as a secure route would (the cookie, the Authentication-Token header, a bypass key from the box, EasyAuth's
+        # principal), and None for a request without one or with one JAAQL does not accept (expired, signed out, bound to another address),
+        # which is never answered 401: the route answers it as it answers a request of another account (/rendered_documents: as an id that
+        # does not exist)
         documentation_as_lists = swagger_documentation
         if not isinstance(documentation_as_lists, list):
             documentation_as_lists = [documentation_as_lists]
@@ -661,7 +666,7 @@ class BaseJAAQLController:
                             easyauth_resolved = True
                             self.perform_profile(request_id, "EasyAuth")
 
-                    if the_documentation.security and not easyauth_resolved:
+                    if (the_documentation.security or session_if_any) and not easyauth_resolved:
                         bypass_super = request.headers.get(HEADER__security_bypass)
                         bypass_jaaql = request.headers.get(HEADER__security_bypass_jaaql)
                         bypass_user = request.headers.get(HEADER__security_specify_user)
@@ -687,9 +692,15 @@ class BaseJAAQLController:
                             account_id, username, ip_id, is_public, remember_me = self.model.verify_auth_token_threaded(security_key,
                                                                                                                         ip_addr, verification_hook)
                             self.perform_profile(request_id, "Verify JWT Threaded")
-                        else:
+                        elif the_documentation.security:
                             account_id, username, ip_id, is_public, remember_me = self.model.verify_auth_token(security_key, ip_addr)
                             self.perform_profile(request_id, "Verify JWT")
+                        elif security_key:
+                            try:
+                                account_id, username, ip_id, is_public, remember_me = self.model.verify_auth_token(security_key, ip_addr)
+                            except UserUnauthorized:
+                                account_id, username, ip_id, is_public, remember_me = None, None, None, None, False
+                            self.perform_profile(request_id, "Verify JWT if any")
 
                     slow_queries.note_caller(account_id, used_bypass)
 
@@ -707,7 +718,7 @@ class BaseJAAQLController:
                                 supply_dict[ARG__http_inputs] = validated
 
                         if ARG__account_id in view_func_args:
-                            if not the_documentation.security:
+                            if not the_documentation.security and not session_if_any:
                                 raise Exception(ERR__method_required_account_id)
                             supply_dict[ARG__account_id] = account_id
 

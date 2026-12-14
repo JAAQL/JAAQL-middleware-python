@@ -38,6 +38,9 @@ from flask import Flask, jsonify, request
 from jaaql.mvc.generated_queries import *
 from jaaql.utilities.vault import Vault, DIR__vault
 from jaaql.constants import VAULT_KEY__db_crypt_key
+from jaaql.utilities.utils_no_project_imports import COOKIE_JAAQL_AUTH
+from jaaql.mvc import ended_sessions
+import jwt
 
 ATTR__finished_request = "data-jaaql-finished-request"
 ATTR__finished_request_success = "data-jaaql-finished-request-success"
@@ -70,15 +73,31 @@ PATH__image_chromedriver = "/usr/local/bin/chromedriver"
 
 REGEX__html_tags = r'<(\/[a-zA-Z]+|(!?[a-zA-Z]+((\s)*((\"?[^(\">)]*\"?)|[a-zA-Z]*\s*=\s*\"[^\"]*\"))*))>'
 
+# What JAAQL itself puts on the address of the page it renders, and so takes off a caller's parameters: the document's id, by which BATON's
+# runtime tells a render's page (it keeps toasts off the print), and oauth_token, the session token until 5.3.39, which an older BATON
+# runtime still takes from the address if it is there
 HTTP_ARG__oauth_token = "oauth_token"
+HTTP_ARG__document_id = "BS_document_id"
+# Where BATON's runtime (BATON.jaaql.ts, STORAGE.IS_PUBLIC) keeps that a person is signed in: "false" from the first script on, so that the
+# page sends its requests in the session it is given (the cookie) instead of asking for a sign-in. BATON set it itself from oauth_token
+STORAGE__baton_is_public = "JAAQL__IS_PUBLIC"
+SCRIPT__signed_in = "try { localStorage.setItem(%s, 'false'); } catch (e) { }" % json.dumps(STORAGE__baton_is_public)
+# A file of a create_file document, as JAAQL up to 5.3.39 wrote it under www/rendered_documents, where nginx served it to anyone
+REGEX__rendered_file = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.pdf$")
 
 KEY__attachment_name = "name"
 KEY__attachment_application = "application"
 KEY__template_base = "template_base"
 
 
-QUERY__purge_rendered_documents = "DELETE FROM document_request rd USING document_template able WHERE rd.template = able.name AND completed is not null and completed < current_timestamp - interval '5 minutes' RETURNING rd.uuid as document_id, rd.create_file, 'pdf' as render_as"
-QUERY__fetch_unrendered_document = "SELECT able.content_path as url, a.base_url, 'pdf' as render_as, rd.uuid as document_id, rd.encrypted_parameters as parameters, rd.create_file, rd.encrypted_access_token as oauth_token FROM document_request rd INNER JOIN document_template able ON rd.template = able.name INNER JOIN application a ON rd.application = a.name WHERE rd.completed is null ORDER BY rd.request_timestamp LIMIT 1"
+# Every document 5 minutes after it was rendered, and every document of nobody (requested_by empty: asked for before JAAQL 5.3.40, which no
+# route gives to anyone) at once, whatever its template: a document of a template removed since was never purged while this joined
+# document_template
+QUERY__purge_rendered_documents = "DELETE FROM document_request WHERE requested_by is null OR (completed is not null and completed < current_timestamp - interval '5 minutes') RETURNING uuid as document_id, create_file, 'pdf' as render_as"
+# The template of the document's own application: until 5.3.40 any application's template of the same name could be the one rendered
+QUERY__fetch_unrendered_document = "SELECT able.content_path as url, a.base_url, 'pdf' as render_as, rd.uuid as document_id, rd.encrypted_parameters as parameters, rd.create_file, rd.encrypted_access_token as oauth_token FROM document_request rd INNER JOIN document_template able ON rd.application = able.application AND rd.template = able.name INNER JOIN application a ON rd.application = a.name WHERE rd.completed is null ORDER BY rd.request_timestamp LIMIT 1"
+# The document is kept in its row, a file or not: GET /rendered_documents gives it to the account that asked for it, and nothing is written
+# under www any more
 QUERY__mark_rendered_document_completed = "UPDATE document_request SET completed = current_timestamp, file_name = :file_name, content = :content WHERE uuid = :document_id"
 QUERY__mark_rendered_document_completed_with_error = "UPDATE document_request SET completed = current_timestamp WHERE uuid = :document_id"
 
@@ -122,8 +141,23 @@ class DrivenChrome:
         self.pdf_generation_timeout = TIMEOUT__pdf_generation
         self.render_timeout = TIMEOUT__attachment_render / 1000  # Convert to seconds
 
+        self.remove_rendered_files()
         threading.Thread(target=self.start_chrome, daemon=True).start()
         threading.Thread(target=self.purge_rendered_documents, daemon=True).start()
+
+    def remove_rendered_files(self):
+        # The files JAAQL up to 5.3.39 wrote under www/rendered_documents, which nginx served to anyone who had the address: nothing writes
+        # there any more and their rows are nobody's, so whatever is left of them goes when the email service starts
+        try:
+            names = os.listdir(self.template_dir_path)
+        except OSError:
+            return
+        for name in names:
+            if REGEX__rendered_file.match(name):
+                try:
+                    os.remove(os.path.join(self.template_dir_path, name))
+                except OSError:
+                    pass
 
     def initialize_chrome_driver(self):
         """Initialize Chrome driver with all settings"""
@@ -217,26 +251,81 @@ class DrivenChrome:
                     traceback.print_exc()
                     raise
 
-    def parameters_to_get_str(self, access_token: str, parameters: dict):
-        if parameters is None:
-            parameters = {}
-        parameters[KEY__oauth_token] = access_token
+    @staticmethod
+    def page_address(url: str, parameters: dict, document_id: str) -> str:
+        # The page's address: its parameters, every name and value encoded (a name can no longer carry & or = into another parameter), and
+        # the document's id. Never the session's token, which a page's address takes into nginx's access log, the Referer of every request
+        # the page makes and whatever the page reports; the page gets the session as its cookie (give_session)
+        pairs = [(key, value) for key, value in (parameters or {}).items() if key not in (HTTP_ARG__oauth_token, HTTP_ARG__document_id)]
+        pairs.append((HTTP_ARG__document_id, document_id))
+        return url + "?" + "&".join([quote(str(key).encode("UTF-8"), safe="@") + "=" +
+                                     quote(value if isinstance(value, bytes) else str(value).encode("UTF-8")) for key, value in pairs])
 
-        return "?" + "&".join([key + "=" + quote(itm if isinstance(itm, bytes) else str(itm).encode("UTF-8")) for key, itm in parameters.items()])
+    def give_session(self, url: str, access_token: str):
+        # The session the page is rendered in, as the session cookie JAAQL itself sets at a sign-in (jaaql_auth: HttpOnly, SameSite Lax, Path
+        # /api on a box), for the page's own host only and for this one render: every cookie is cleared before and after it. And BATON's
+        # signed-in flag, so that the page sends its requests in that session instead of asking for a sign-in. Returns the flag's script, to
+        # be removed afterwards. A page that is no http(s) address (a file of a JAAQL run without its container) can hold no cookie, and is
+        # rendered without a session
+        parts = urlparse(url)
+        if parts.scheme not in ("http", "https") or not access_token:
+            return None
+        self.driver.execute_cdp_cmd("Network.setCookie", {
+            "name": COOKIE_JAAQL_AUTH,
+            "value": access_token,
+            "url": parts.scheme + "://" + parts.netloc + "/",
+            "path": "/api" if self.is_deployed else "/",
+            "httpOnly": True,
+            "secure": parts.scheme == "https",
+            "sameSite": "Lax"
+        })
+        return self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": SCRIPT__signed_in}).get("identifier")
+
+    def take_session_back(self, script_identifier):
+        try:
+            self.driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
+            if script_identifier:
+                self.driver.execute_cdp_cmd("Page.removeScriptToEvaluateOnNewDocument", {"identifier": script_identifier})
+        except Exception as ex:
+            print(f"Could not clear the rendered page's session: {ex}")
+
+    @staticmethod
+    def logged_as(document_id: str) -> str:
+        # How a document is named in the log: a tag that tells the lines of one render apart, never its id
+        return "document " + hashlib.sha256(str(document_id).encode(ENCODING__ascii)).hexdigest()[:12]
+
+    def session_ended(self, access_token: str) -> bool:
+        # Whether the session a document was asked for in has been signed out since (jaaql/mvc/ended_sessions.py): its token is then refused
+        # on every route, so the page could only ask for a sign-in until the render times out. The token is JAAQL's own, from the document's
+        # row, so it is read without its signature being checked
+        try:
+            decoded = jwt.decode(access_token, options={"verify_signature": False})
+        except Exception:
+            return False
+        if ended_sessions.is_anonymous(decoded):
+            return False
+        try:
+            return ended_sessions.has_ended(self.db_interface, decoded)
+        except Exception as ex:
+            print(f"Could not ask whether a render's session was signed out: {ex}")
+            return False
 
     def chrome_page_to_pdf(self, url: str, access_token: str, parameters: dict, document_id: str):
         with self.chrome_lock:
+            script_identifier = None
             try:
                 self.last_progress_log = None
+                logged = self.logged_as(document_id)
 
                 origin = "{uri.scheme}://{uri.netloc}".format(uri=urlparse(url))
                 self.driver.execute_cdp_cmd(
                     "Storage.clearDataForOrigin",
                     {
                         "origin": origin,
-                        "storageTypes": "local_storage,session_storage"
+                        "storageTypes": "local_storage,session_storage,cookies"
                     }
                 )
+                self.driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
 
                 old_handle = self.driver.current_window_handle
                 self.driver.switch_to.new_window('tab')
@@ -245,18 +334,19 @@ class DrivenChrome:
                 survivor_handles = [h for h in self.driver.window_handles if h != old_handle]
                 self.driver.switch_to.window(survivor_handles[0])
 
-                full_url = url + self.parameters_to_get_str(access_token, parameters) + "&BS_document_id=" + document_id
+                script_identifier = self.give_session(url, access_token)
+                full_url = self.page_address(url, parameters, document_id)
                 try:
                     self.driver.get(full_url)
                 except TimeoutException:
                     raise Exception(
-                        f"Page load timeout after {self.page_load_timeout}s for document {document_id}")
+                        f"Page load timeout after {self.page_load_timeout}s for {logged}")
 
                 start_time = datetime.now()
                 filename = ""
                 error_message = None
 
-                print(f"Waiting up to {self.render_timeout}s for document {document_id} to render...")
+                print(f"Waiting up to {self.render_timeout}s for {logged} to render...")
 
                 # Use explicit wait with custom condition
                 def check_render_completion(driver):
@@ -283,7 +373,7 @@ class DrivenChrome:
                         if current_second % 10 == 0 and current_second > 0:
                             if self.last_progress_log is None or \
                                     self.last_progress_log < current_second:
-                                print(f"Still waiting for document {document_id}... {elapsed:.0f}s elapsed")
+                                print(f"Still waiting for {logged}... {elapsed:.0f}s elapsed")
                                 self.last_progress_log = current_second
 
                         return False
@@ -314,26 +404,25 @@ class DrivenChrome:
                         raise HttpStatusException(f"Application level exception: '{error_message}'")
 
                     elapsed = time_delta_ms(start_time, datetime.now()) / 1000
-                    print(f"Document {document_id} rendered successfully in {elapsed:.1f}s")
+                    print(f"The page of {logged} rendered successfully in {elapsed:.1f}s")
 
                 except TimeoutException:
                     elapsed = time_delta_ms(start_time, datetime.now()) / 1000
-                    print(f"Timeout after {elapsed:.1f}s waiting for document {document_id}")
+                    print(f"Timeout after {elapsed:.1f}s waiting for {logged}")
 
                     try:
-                        print_url = self.driver.current_url
-                        if not CHROME_DEBUGGING:
-                            print_url = print_url.split("oauth_token=")[0]
-                        print("Current URL:", print_url)
+                        # The page's address without its query string, which names the document
+                        print("Current URL:", self.driver.current_url.split("?")[0].split("#")[0])
 
                         # Dump HTML for inspection
-                        html_path = f"/tmp/render_failure_{document_id}.html"
+                        tag = logged.split(" ")[-1]
+                        html_path = f"/tmp/render_failure_{tag}.html"
                         with open(html_path, "w", encoding="utf-8") as f:
                             f.write(self.driver.page_source)
                         print(f"Wrote failing page HTML to {html_path}")
 
                         # Screenshot
-                        png_path = f"/tmp/render_failure_{document_id}.png"
+                        png_path = f"/tmp/render_failure_{tag}.png"
                         self.driver.save_screenshot(png_path)
                         print(f"Wrote failing page screenshot to {png_path}")
 
@@ -352,7 +441,7 @@ class DrivenChrome:
                     filename += ".pdf"
 
                 # Generate PDF with timeout
-                print(f"Generating PDF for document {document_id}...")
+                print(f"Generating PDF for {logged}...")
                 pdf_start = datetime.now()
 
                 try:
@@ -367,7 +456,7 @@ class DrivenChrome:
                     pdf_data = base64.b64decode(pdf_result["data"])
 
                     pdf_elapsed = (datetime.now() - pdf_start).total_seconds()
-                    print(f"PDF generated for document {document_id} in {pdf_elapsed:.1f}s")
+                    print(f"PDF generated for {logged} in {pdf_elapsed:.1f}s")
 
                     if pdf_elapsed > self.pdf_generation_timeout:
                         print(
@@ -381,7 +470,7 @@ class DrivenChrome:
                 self.driver.execute_cdp_cmd("HeapProfiler.collectGarbage", {})
 
                 total_elapsed = time_delta_ms(start_time, datetime.now()) / 1000
-                print(f"Total time for document {document_id}: {total_elapsed:.1f}s")
+                print(f"Total time for {logged}: {total_elapsed:.1f}s")
 
                 return filename, pdf_data
 
@@ -390,6 +479,8 @@ class DrivenChrome:
                     # Try to recover the Chrome instance
                     self.attempt_chrome_recovery()
                 raise
+            finally:
+                self.take_session_back(script_identifier)
 
     def attempt_chrome_recovery(self):
         """Try to recover Chrome to a good state, restart if needed"""
@@ -421,9 +512,20 @@ class DrivenChrome:
             self.restart_chrome(reason=f"Recovery failed: {str(e)}")
 
     def purge_rendered_documents(self):
+        failing = False
         while True:
-            resp = execute_supplied_statement(self.db_interface, QUERY__purge_rendered_documents, as_objects=True)
+            # A failed pass (the database restarting, or requested_by not there yet on the first boot of 5.3.40, until securing has added it)
+            # is tried again at the next: until 5.3.40 one failure ended the purge for good, and documents were kept until the next boot
+            try:
+                resp = execute_supplied_statement(self.db_interface, QUERY__purge_rendered_documents, as_objects=True)
+                failing = False
+            except Exception as ex:
+                if not failing:
+                    print(f"Could not purge the rendered documents, trying again every 5 seconds: {ex}")
+                failing = True
+                resp = []
             for to_purge in resp:
+                # A file only a document asked for with create_file under JAAQL 5.3.39 or before can have
                 if to_purge[KEY__create_file]:
                     try:
                         os.remove(os.path.join(self.template_dir_path,
@@ -461,6 +563,14 @@ class DrivenChrome:
 
                 document_id = str(resp[KEY__document_id])
 
+                if self.session_ended(resp[KEY__oauth_token]):
+                    # Asked for in a session signed out since: no request of the page would be answered
+                    print(f"Not rendering {self.logged_as(document_id)}: the session that asked for it has signed out")
+                    execute_supplied_statement(self.db_interface, QUERY__mark_rendered_document_completed_with_error,
+                                               {KEY__document_id: resp[KEY__document_id]})
+                    doc_failures.pop(document_id, None)
+                    continue
+
                 base_url = EmailAttachment.static_format_attached_url(
                     resp[KG__application__base_url] + "/" + resp["url"],
                     self.is_deployed
@@ -475,23 +585,9 @@ class DrivenChrome:
 
                 inputs = {
                     KEY__document_id: resp[KEY__document_id],
-                    KEY__content: None,
+                    KEY__content: content,
                     KG__document_request__file_name: filename
                 }
-
-                if resp[KEY__create_file]:
-                    if not os.path.exists(self.template_dir_path):
-                        os.mkdir(self.template_dir_path)
-                    with open(
-                            os.path.join(
-                                self.template_dir_path,
-                                str(resp[KEY__document_id]) + "." + resp[KEY__render_as]
-                            ),
-                            "wb"
-                    ) as f:
-                        f.write(content)
-                else:
-                    inputs[KEY__content] = content
 
                 execute_supplied_statement(
                     self.db_interface,
@@ -542,6 +638,20 @@ class DrivenChrome:
                 if resp is not None and KEY__document_id in resp:
                     document_id = str(resp[KEY__document_id])
 
+                if document_id is not None and self.session_ended(resp[KEY__oauth_token]):
+                    # Signed out while it rendered, so the page was asking for a sign-in: tried again it would wait as long once more, and
+                    # Chrome would be restarted for it, holding up every other render. It is given up at once
+                    print(f"Giving up {self.logged_as(document_id)}: the session that asked for it signed out while it rendered")
+                    try:
+                        execute_supplied_statement(self.db_interface, QUERY__mark_rendered_document_completed_with_error,
+                                                   {KEY__document_id: resp[KEY__document_id]})
+                    except Exception:
+                        traceback.print_exc()
+                    doc_failures.pop(document_id, None)
+                    last_resp = None
+                    consecutive_failures = 0
+                    continue
+
                 if document_id is not None:
                     # Track attempts for this specific document
                     doc_failures[document_id] = doc_failures.get(document_id, 0) + 1
@@ -558,12 +668,12 @@ class DrivenChrome:
                         # 2nd failure *and* it's a timeout: restart Chrome, then retry once more
                         elif attempt_no == restart_after_attempt and is_timeout:
                             print(
-                                f"Document {document_id} has timed out twice, "
+                                f"{self.logged_as(document_id)} has timed out twice, "
                                 "restarting Chrome then trying once more"
                             )
                             try:
                                 self.restart_chrome(
-                                    reason=f"document {document_id} timed out twice"
+                                    reason=f"{self.logged_as(document_id)} timed out twice"
                                 )
                                 last_resp = resp
                             except Exception as restart_error:
@@ -577,7 +687,7 @@ class DrivenChrome:
                     else:
                         # We are at or beyond max attempts for this document: give up
                         print(
-                            f"Document {document_id} failed {attempt_no} times, "
+                            f"{self.logged_as(document_id)} failed {attempt_no} times, "
                             "marking as error and skipping further attempts"
                         )
                         try:
@@ -587,7 +697,7 @@ class DrivenChrome:
                                 {KEY__document_id: resp[KEY__document_id]}
                             )
                         except Exception as db_ex:
-                            print(f"Failed to mark document {document_id} as error: {db_ex}")
+                            print(f"Failed to mark {self.logged_as(document_id)} as error: {db_ex}")
                             traceback.print_exc()
 
                         doc_failures.pop(document_id, None)

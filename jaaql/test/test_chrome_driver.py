@@ -3,20 +3,35 @@ The email service starts its Chrome (DrivenChrome) with the image's chromedriver
 image: it would look the driver up on every Chrome start, sending usage statistics to plausible.io and waiting on the network when there
 is none. Outside the image, where there is no /usr/local/bin/chromedriver, Selenium Manager still finds the driver.
 
+A document's page is rendered in the session of the account that asked for it, given to that Chrome as the session cookie (jaaql_auth,
+for the page's own host and Path /api, HttpOnly, SameSite Lax, Secure on https) together with BATON's signed-in flag (localStorage
+JAAQL__IS_PUBLIC "false" from the page's first script), both for that one render: up to JAAQL 5.3.39 the token was in the page's address
+(oauth_token), and so in nginx's access log and the Referer of every request the page made. The address holds the page's parameters, every
+name and value encoded, and the document's id (BS_document_id), never a parameter oauth_token or BS_document_id of the caller's.
+
     python -m unittest jaaql.test.test_chrome_driver
 
 The unit tests stand in for Chrome and need only the package's requirements. TestChromeInTheImage starts the real Chrome as the email
-service does and prints a page to PDF; it runs only where the image's chromedriver and Chrome are installed
+service does and prints a page to PDF, and renders a page from a local HTTP server as a document is rendered; it runs only where the
+image's chromedriver and Chrome are installed
 """
+import json
 import os
 import shutil
+import threading
 import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
 from unittest import mock
 
 from selenium.webdriver.common import driver_finder
 
 from jaaql.email import email_manager_service
-from jaaql.email.email_manager_service import DrivenChrome, PATH__image_chromedriver
+from jaaql.email.email_manager_service import DrivenChrome, PATH__image_chromedriver, ATTR__finished_request_success, TIMEOUT__attachment_render
+
+DOCUMENT_ID = "b47dc954-d608-4e1b-8a8c-d8b754ee554b"
+TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJ0aGUiOiJyZXF1ZXN0ZXIncyBzZXNzaW9uIn0.c2lnbmVk"
 
 
 def driven_chrome():
@@ -26,6 +41,138 @@ def driven_chrome():
     chrome.page_load_timeout = 20
     chrome.render_timeout = 60
     return chrome
+
+
+class RecordingDriver:
+    """Chrome's driver, recording the DevTools commands it is sent"""
+
+    def __init__(self):
+        self.commands = []
+
+    def execute_cdp_cmd(self, command, parameters):
+        self.commands.append((command, parameters))
+        return {"identifier": "7"} if command == "Page.addScriptToEvaluateOnNewDocument" else {}
+
+
+class TestThePageAndItsSession(unittest.TestCase):
+
+    def test_the_address_holds_the_parameters_and_the_document_s_id_and_never_a_token(self):
+        address = DrivenChrome.page_address("https://lesbij.example/week$administratie.html", {
+            "week": 3, "school": "De Zon & Maan", "@validity": "2026-12-01T00:00", "a&oauth_token=x": "y", "oauth_token": TOKEN,
+            "BS_document_id": "another document"}, DOCUMENT_ID)
+        self.assertEqual("https://lesbij.example/week$administratie.html?week=3&school=De%20Zon%20%26%20Maan&@validity=2026-12-01T00%3A00"
+                         "&a%26oauth_token%3Dx=y&BS_document_id=" + DOCUMENT_ID, address)
+        self.assertEqual([("week", "3"), ("school", "De Zon & Maan"), ("@validity", "2026-12-01T00:00"), ("a&oauth_token=x", "y"),
+                          ("BS_document_id", DOCUMENT_ID)], urllib.parse.parse_qsl(urllib.parse.urlsplit(address).query))
+        self.assertNotIn(TOKEN, address)
+        self.assertEqual("https://x.example/p.html?BS_document_id=" + DOCUMENT_ID, DrivenChrome.page_address("https://x.example/p.html", None,
+                                                                                                             DOCUMENT_ID))
+
+    def given(self, url, is_deployed=True):
+        chrome = DrivenChrome.__new__(DrivenChrome)
+        chrome.driver = RecordingDriver()
+        chrome.is_deployed = is_deployed
+        return chrome.give_session(url, TOKEN), chrome.driver.commands
+
+    def test_the_session_is_the_page_s_cookie_and_baton_s_signed_in_flag(self):
+        identifier, commands = self.given("https://lesbij.example/week$administratie.html")
+        self.assertEqual("7", identifier)
+        self.assertEqual([("Network.setCookie", {"name": "jaaql_auth", "value": TOKEN, "url": "https://lesbij.example/", "path": "/api",
+                                                 "httpOnly": True, "secure": True, "sameSite": "Lax"}),
+                          ("Page.addScriptToEvaluateOnNewDocument",
+                           {"source": "try { localStorage.setItem(\"JAAQL__IS_PUBLIC\", 'false'); } catch (e) { }"})], commands)
+        _, commands = self.given("http://localhost:8080/report.html")
+        self.assertEqual(("http://localhost:8080/", False), (commands[0][1]["url"], commands[0][1]["secure"]))
+        # JAAQL without its container (the debugging server, which has no /api) sets its cookie on /, as this one
+        _, commands = self.given("http://localhost:6060/report.html", is_deployed=False)
+        self.assertEqual("/", commands[0][1]["path"])
+
+    def test_a_page_that_can_hold_no_cookie_gets_no_session(self):
+        for url in ("file:///JAAQL-middleware-python/www/report.html", "data:text/html,<p>x</p>"):
+            with self.subTest(url=url):
+                self.assertEqual((None, []), self.given(url))
+
+    def test_the_session_is_taken_back_after_the_render(self):
+        chrome = DrivenChrome.__new__(DrivenChrome)
+        chrome.driver = RecordingDriver()
+        chrome.take_session_back("7")
+        self.assertEqual([("Network.clearBrowserCookies", {}), ("Page.removeScriptToEvaluateOnNewDocument", {"identifier": "7"})],
+                         chrome.driver.commands)
+
+    def test_the_log_names_a_document_by_a_tag_never_by_its_id(self):
+        tag = DrivenChrome.logged_as(DOCUMENT_ID)
+        self.assertRegex(tag, r"^document [0-9a-f]{12}$")
+        self.assertNotIn(DOCUMENT_ID[:8], tag)
+        self.assertEqual(tag, DrivenChrome.logged_as(DOCUMENT_ID))
+
+
+class Stop(BaseException):
+    """Ends the render loop, which otherwise runs for ever"""
+
+
+class TestTheRenderLoop(unittest.TestCase):
+    """
+    A document asked for in a session signed out since is not rendered, and one whose session is signed out while it renders is given up at
+    its first timeout, without the retries and the Chrome restart a timeout otherwise gets: its page could only ask for a sign-in, and the
+    one Chrome would be held up for minutes, every other render waiting behind it. Any other timeout is tried again as before
+    """
+
+    def run_loop(self, renders, ended):
+        # The render loop over one queued document: renders, what each call of chrome_page_to_pdf does; ended, what each question whether
+        # the session was signed out answers. Returns what it did: the renders, the statements, the restarts
+        row = {"url": "report.html", "base_url": "https://lesbij.example", "render_as": "pdf", "document_id": DOCUMENT_ID, "parameters": None,
+               "create_file": True, "oauth_token": TOKEN}
+        done, statements, restarts, asked = [], [], [], list(ended)
+        chrome = DrivenChrome.__new__(DrivenChrome)
+        chrome.db_interface = None
+        chrome.db_key = b"unused"
+        chrome.is_deployed = True
+        loops = []
+
+        def fetch(*args, **kwargs):
+            loops.append(1)
+            if len(loops) > 20:
+                raise Stop()
+            if any(statement.startswith("UPDATE") for statement in statements):
+                raise Stop()
+            return dict(row)
+
+        def render(url, token, parameters, document_id):
+            outcome = renders[len(done)]
+            done.append(url)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return "report.pdf", b"%PDF-1.7"
+
+        with mock.patch.object(email_manager_service, "execute_supplied_statement_singleton", side_effect=fetch), \
+                mock.patch.object(email_manager_service, "execute_supplied_statement",
+                                  side_effect=lambda conn, query, *args, **kwargs: statements.append(query)), \
+                mock.patch.object(DrivenChrome, "chrome_page_to_pdf", side_effect=render, autospec=False), \
+                mock.patch.object(DrivenChrome, "session_ended", side_effect=lambda token: asked.pop(0) if asked else False), \
+                mock.patch.object(DrivenChrome, "restart_chrome", side_effect=lambda reason: restarts.append(reason)), \
+                mock.patch.object(email_manager_service.time, "sleep"), mock.patch("builtins.print"):
+            with self.assertRaises(Stop):
+                chrome.render_document_requests()
+        return done, statements, restarts
+
+    def test_a_document_of_a_session_signed_out_since_is_not_rendered(self):
+        done, statements, restarts = self.run_loop([], [True])
+        self.assertEqual(([], [], [email_manager_service.QUERY__mark_rendered_document_completed_with_error]), (done, restarts, statements))
+
+    def test_one_signed_out_while_it_renders_is_given_up_at_its_first_timeout(self):
+        done, statements, restarts = self.run_loop([Exception("Render timeout after 60.0s (limit: 60.0s)")], [False, True])
+        self.assertEqual((1, [], [email_manager_service.QUERY__mark_rendered_document_completed_with_error]), (len(done), restarts, statements))
+
+    def test_any_other_timeout_is_tried_again_and_chrome_restarted_as_before(self):
+        timeout = Exception("Render timeout after 60.0s (limit: 60.0s)")
+        done, statements, restarts = self.run_loop([timeout, timeout, timeout], [False] * 6)
+        self.assertEqual(3, len(done))
+        self.assertEqual(1, len(restarts))
+        self.assertEqual([email_manager_service.QUERY__mark_rendered_document_completed_with_error], statements)
+
+    def test_a_rendered_document_is_kept_in_its_row_a_file_or_not(self):
+        done, statements, restarts = self.run_loop([None], [False])
+        self.assertEqual([email_manager_service.QUERY__mark_rendered_document_completed], statements)
 
 
 class TestChromeDriverService(unittest.TestCase):
@@ -56,6 +203,61 @@ class TestChromeInTheImage(unittest.TestCase):
             self.assertTrue(pdf["data"].startswith("JVBERi0"))  # base64 of %PDF-
         finally:
             chrome.driver.quit()
+
+    def test_a_document_s_page_is_rendered_in_the_session_given_as_its_cookie_and_the_token_is_in_no_address(self):
+        # A page as BATON's runtime would read it: its first script reads the signed-in flag, then it asks JAAQL (/api) for data and marks
+        # the body finished. The server records every request: its address, its Cookie and its Referer
+        seen = []
+        page = ("<!doctype html><html><head><title>report</title><script>window.flag = localStorage.getItem('JAAQL__IS_PUBLIC');</script></head>"
+                "<body><p>Report</p><script>fetch('/api/whoami?flag=' + window.flag).then(r => r.text()).then(t => {"
+                "document.querySelector('p').textContent = t; document.body.setAttribute('%s', 'pupil-report'); });</script></body></html>"
+                % ATTR__finished_request_success)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append({"path": self.path, "cookie": self.headers.get("Cookie"), "referer": self.headers.get("Referer")})
+                body = (page if self.path.startswith("/report.html") else json.dumps({"cookie": self.headers.get("Cookie")})).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html" if self.path.startswith("/report.html") else "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        chrome = driven_chrome()
+        chrome.chrome_lock = Lock()
+        chrome.last_progress_log = None
+        chrome.render_timeout = TIMEOUT__attachment_render / 1000
+        chrome.pdf_generation_timeout = 60
+        chrome.a4_params = {"printBackground": True}
+        chrome.initialize_chrome_driver()
+        try:
+            url = "http://127.0.0.1:%d/report.html" % server.server_address[1]
+            filename, pdf = chrome.chrome_page_to_pdf(url, TOKEN, {"pupil": 7, "oauth_token": "a caller's"}, DOCUMENT_ID)
+            self.assertEqual(("pupil-report.pdf", b"%PDF-"), (filename, pdf[:5]))
+            self.assertEqual(["/report.html?pupil=7&BS_document_id=" + DOCUMENT_ID, "/api/whoami?flag=false"],
+                             [request["path"] for request in seen if request["path"] != "/favicon.ico"])
+            report, whoami = seen[0], next(request for request in seen if request["path"].startswith("/api/"))
+            # The cookie goes to JAAQL's /api only, and the session's token is in no address and no Referer
+            self.assertEqual("jaaql_auth=" + TOKEN, whoami["cookie"])
+            self.assertIsNone(report["cookie"])
+            self.assertEqual(url + "?pupil=7&BS_document_id=" + DOCUMENT_ID, whoami["referer"])
+            for request in seen:
+                self.assertNotIn(TOKEN, request["path"] + str(request["referer"]))
+            # Taken back once the render is over
+            self.assertEqual([], chrome.driver.execute_cdp_cmd("Network.getAllCookies", {})["cookies"])
+            # The next render in that Chrome has no session of the last one
+            seen.clear()
+            chrome.chrome_page_to_pdf(url, None, {}, DOCUMENT_ID)
+            self.assertIsNone(next(request for request in seen if request["path"].startswith("/api/"))["cookie"])
+        finally:
+            chrome.driver.quit()
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

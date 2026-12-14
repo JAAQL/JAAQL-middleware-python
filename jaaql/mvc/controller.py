@@ -258,17 +258,24 @@ class JAAQLController(BaseJAAQLController):
         # DocumentStillRendering, error_code 1018): a box keeps the BATON runtime its site was last deployed with, and an older one's document
         # functions (requestDocumentRender, pollDocumentRender in BATON.jaaql.ts) take plain text quietly, but their INTERPRETABLE_ERROR returns
         # nothing, so that on JAAQL's error body BATON throws, alerts and reports it, and a render's first poll is almost always answered 425
+        # A document is the account's that asked for it (document_request.requested_by): every other session polls for it as for an id that
+        # does not exist, and the anonymous account, which every visitor shares, may not ask for one
         @self.publish_route('/documents', DOCUMENTATION__document, error_body=False, error_body_if_accepted=True)
-        def documents(http_inputs: dict, auth_token: str, ip_address: str, response: JAAQLResponse):
+        def documents(http_inputs: dict, auth_token: str, ip_address: str, response: JAAQLResponse, account_id: str,
+                      is_the_anonymous_user: bool):
             if self.is_get():
-                return self.model.fetch_document(http_inputs, response)
+                return self.model.fetch_document(http_inputs, response, account_id)
             else:
-                return self.model.render_document(http_inputs, auth_token, ip_address)
+                return self.model.render_document(http_inputs, auth_token, ip_address, account_id, is_the_anonymous_user)
 
-        @self.publish_route('/rendered_documents', DOCUMENTATION__rendered_document)
-        def documents(http_inputs: dict):
-            # A HEAD is answered as the GET is but leaves the document, which the GET downloads and deletes, to the GET
-            return self.model.fetch_document_stream(http_inputs, purge=not self.is_head())
+        # The address GET /documents answers, which BATON opens in a new tab: that navigation carries the session cookie (Path /api) and no
+        # Authentication-Token header, so the route asks for no session it would answer 401 without, but takes the session it carries. A
+        # document is given only to the account that asked for it; to another session, an expired or signed-out one, and a request without
+        # one, it is an id that does not exist (404)
+        @self.publish_route('/rendered_documents', DOCUMENTATION__rendered_document, session_if_any=True)
+        def documents(http_inputs: dict, account_id: str):
+            # A HEAD is answered as the GET is but leaves a document its download deletes to the GET
+            return self.model.fetch_document_stream(http_inputs, account_id, purge=not self.is_head())
 
         @self.publish_route(ENDPOINT__oidc_logout, DOCUMENTATION__oidc_begin_logout, answers_head=False)
         def begin_oidc_logout(http_inputs: dict, response: JAAQLResponse):

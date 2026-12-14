@@ -280,6 +280,33 @@ class TestUpgradeOfJaaqlDatabase(JaaqlDatabaseCase):
             self.assertEqual([], self.rights(db, self.anonymous)[1])
             self.assertEqual([], [right for right in self.rights(db, self.anonymous)[0] if right[1] != "SELECT"])
 
+    def test_whose_a_rendered_document_is_is_added_by_securing_and_no_person_reads_or_writes_it(self):
+        # document_request.requested_by (jaaql/scripts/document_requests.sql), on a box of 5.3.39 or before as on a new one: made where it is
+        # missing, once, and kept from registered, unconfirmed and the anonymous account as the rest of the row, also a column right on it
+        with self.connect() as db:
+            db.execute("ALTER TABLE document_request DROP COLUMN IF EXISTS requested_by")
+            self.secure()
+            column = lambda: db.execute("SELECT attname, format_type(atttypid, atttypmod), attnotnull FROM pg_attribute WHERE attrelid = "
+                                        "'document_request'::regclass AND attname = 'requested_by' AND NOT attisdropped").fetchall()
+            self.assertEqual([("requested_by", "postgres_role", False)], column())
+            db.execute("SET ROLE jaaql")
+            db.execute("GRANT SELECT (requested_by), UPDATE (requested_by) ON document_request TO registered")
+            db.execute('GRANT SELECT (requested_by, uuid) ON document_request TO "%s"' % self.anonymous)
+            db.execute("GRANT INSERT (requested_by) ON document_request TO unconfirmed")
+            db.execute("RESET ROLE")
+            text = "\n".join(self.secure())
+            for statement in ("REVOKE SELECT (requested_by) ON TABLE document_request FROM registered CASCADE",
+                              "REVOKE UPDATE (requested_by) ON TABLE document_request FROM registered CASCADE",
+                              "REVOKE INSERT (requested_by) ON TABLE document_request FROM unconfirmed CASCADE",
+                              "REVOKE SELECT (requested_by) ON TABLE document_request FROM "):
+                self.assertIn(statement, text)
+            for role in ("registered", "unconfirmed", self.anonymous, self.person):
+                for privilege in ("SELECT", "INSERT", "UPDATE", "REFERENCES"):
+                    self.assertFalse(db.execute("SELECT has_column_privilege(%s, 'document_request', 'requested_by', %s)",
+                                                (role, privilege)).fetchone()[0], (role, privilege))
+            self.assertEqual([("requested_by", "postgres_role", False)], column())
+            self.assertEqual([], self.secure())
+
     def test_running_it_again_changes_nothing(self):
         with self.connect() as db:
             self.put_into_the_old_state(db)

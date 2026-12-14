@@ -105,8 +105,8 @@ ERR__template_reset_password = "You cannot use this template to reset your passw
 ERR__cant_find_reset = "Cannot locate reset with key. The key is either incorrect, has expired or has not been activated with the emailed code"
 ERR__reset_code_expired = "Reset code expired. Please use the link within the email"
 ERR__incorrect_reset_code = "Incorrect reset code"
-ERR__as_attachment_unexpected = "Input 'as_attachment' unexpected as document is returned as a file link"
-ERR__document_created_file = "Document is a file, cannot be downloaded in this way"
+ERR__document_not_rendered = "Document could not be rendered"
+ERR__anonymous_document = "render a document, which is given only to the account that asked for it"
 ERR__web_config_refused = "nginx -t refused the merged web config, so %s was put back as it was and nginx was not reloaded:\n%s"
 ERR__web_config_not_reloaded = "nginx -t accepted the merged web config, now in %s, but nginx -s reload failed:\n%s"
 ERR__webhook_busy = "Too many webhooks are running. Try again later"
@@ -139,6 +139,8 @@ KEYCLOAK__sign_up_actions = ["VERIFY_EMAIL", "UPDATE_PASSWORD"]
 ANSWER__sign_up = {"response": None}
 FILE__install_super_user_exceptions = "02.install_super_user.exceptions.sql"
 FILE__configure_database = "configure_database_for_use_with_jaaql.sql"
+# Whose a rendered document is (document_request.requested_by), made where it is missing
+FILE__document_requests = "document_requests.sql"
 # Whether the caller, as which a request's connection to database jaaql runs, may configure an application: a member of the database's owner
 # (jaaql), a superuser, or a member of dba, the role every application's deploy runs as
 QUERY__may_configure = """SELECT pg_has_role(current_user, (SELECT datdba FROM pg_database WHERE datname = current_database()), 'MEMBER')
@@ -274,10 +276,17 @@ SIGNUP__completed = 3
 
 KEY__is_the_anonymous_user = "is_the_anonymous_user"
 
-QUERY__ins_rendered_document = "INSERT INTO document_request (encrypted_parameters, encrypted_access_token, template, create_file, application) VALUES (:parameters, :oauth_token, :name, :create_file, :application) RETURNING uuid as document_id"
+QUERY__ins_rendered_document = "INSERT INTO document_request (encrypted_parameters, encrypted_access_token, template, create_file, application, requested_by) VALUES (:parameters, :oauth_token, :name, :create_file, :application, :requested_by) RETURNING uuid as document_id"
 QUERY__purge_rendered_document = "DELETE FROM document_request WHERE completed is not null and uuid = :document_id RETURNING content"
 QUERY__read_rendered_document = "SELECT content FROM document_request WHERE completed is not null and uuid = :document_id"
-QUERY__fetch_rendered_document = "SELECT app.base_url, rd.uuid as document_id, 'pdf' as render_as, rd.file_name, rd.create_file, rd.completed, rd.encrypted_access_token as oauth_token FROM document_request rd INNER JOIN document_template able ON rd.template = able.name INNER JOIN application app ON app.name = rd.application WHERE rd.uuid = :document_id"
+# A document of the account asking, without its content: a document of another account, or of none (asked for before 5.3.40), is not found,
+# as an id that does not exist is. rendered: its render finished and gave a document (a failed render completes without one)
+QUERY__fetch_rendered_document = "SELECT app.base_url, rd.uuid as document_id, rd.file_name, rd.create_file, rd.completed, rd.content is not null as rendered FROM document_request rd INNER JOIN application app ON app.name = rd.application WHERE rd.uuid = :document_id AND rd.requested_by = :requested_by"
+# Where GET /documents sends the account that asked for a document to fetch it, every kind alike, on the application's own origin, where
+# the session cookie (Path /api) goes along with the new tab BATON opens the address in
+PATH__rendered_documents = "/api/rendered_documents"
+KEY__rendered = "rendered"
+KEY__requested_by = "requested_by"
 QUERY__fetch_cron_jobs = "SELECT * FROM remote_procedure WHERE access = 'S'";
 
 
@@ -2006,8 +2015,10 @@ WHERE
                 except Exception as ex:
                     raise SecuringFailed("making room for JAAQL's own functions", ex) from ex
             # ended_sessions.sql: the table of signed-out sessions (jaaql/mvc/ended_sessions.py), which the token check reads, made where it is
-            # missing and kept to the jaaql role, so that a box is never open without it
-            for script in (FILE__configure_database, FILE__install_super_user_exceptions, ended_sessions.FILE__ended_sessions):
+            # missing and kept to the jaaql role, so that a box is never open without it. document_requests.sql: the column naming whose a
+            # rendered document is, which every document route reads, likewise
+            for script in (FILE__configure_database, FILE__install_super_user_exceptions, ended_sessions.FILE__ended_sessions,
+                           FILE__document_requests):
                 _, err = interface.execute_script_file(conn, join(scripts, script), commit=False)
                 if err is not None:
                     raise SecuringFailed("running " + script, err) from err
@@ -2624,50 +2635,61 @@ WHERE
     def gen_security_event_unlock_code(self, codeset: str, length: int):
         return "".join([codeset[random.randint(0, len(codeset) - 1)] for _ in range(length)])
 
-    def fetch_document(self, inputs: dict, response: JAAQLResponse):
+    def _rendered_document(self, inputs: dict, account_id: str | None) -> dict:
+        # The document, finished and rendered, when it is the account's: another account's, nobody's, one asked for without a session and
+        # an id that is no uuid at all are each answered as an id that does not exist, 404
+        try:
+            document_id = str(uuid.UUID(str(inputs[KEY__document_id])))
+        except ValueError:
+            raise HttpStatusException(ERR__document_id_not_found, HTTPStatus.NOT_FOUND)
+        if not account_id:
+            raise HttpStatusException(ERR__document_id_not_found, HTTPStatus.NOT_FOUND)
         res = execute_supplied_statement_singleton(self.jaaql_lookup_connection, QUERY__fetch_rendered_document,
-                                                   {KEY__document_id: inputs[KEY__document_id]}, singleton_message=ERR__document_id_not_found,
-                                                   singleton_code=HTTPStatus.NOT_FOUND,
+                                                   {KEY__document_id: document_id, KEY__requested_by: account_id},
+                                                   singleton_message=ERR__document_id_not_found, singleton_code=HTTPStatus.NOT_FOUND,
                                                    as_objects=True)
-
         if not res[KEY__completed]:
             raise HttpStatusException(ERR__document_still_rendering, HTTPStatus.TOO_EARLY)
+        if not res[KEY__rendered]:
+            raise HttpStatusException(ERR__document_not_rendered, HTTPStatus.UNPROCESSABLE_ENTITY)
+        res[KEY__document_id] = document_id
+        return res
 
+    def fetch_document(self, inputs: dict, response: JAAQLResponse, account_id: str):
+        # Where the account that asked for the document fetches it, a file or not: 201 for a document asked for with create_file, as ever,
+        # 200 for one without. Until 5.3.40 a file's address was www/rendered_documents/<id>.pdf, which nginx served to anyone
+        res = self._rendered_document(inputs, account_id)
         if res[KEY__create_file]:
-            if inputs[KEY__as_attachment] is not None:
-                raise HttpStatusException(ERR__as_attachment_unexpected)
             response.response_code = HTTPStatus.CREATED
-            return res[KG__application__base_url] + "/" + DIR__render_template + "/" + str(res[KEY__document_id]) + "." + res[KEY__render_as]
-        else:
-            return res[KG__application__base_url] + "/api/rendered_documents/" + res[KEY__document_id]
+        query = {KEY__document_id: res[KEY__document_id]}
+        if inputs.get(KEY__as_attachment):
+            query[KEY__as_attachment] = "true"
+        return res[KG__application__base_url] + PATH__rendered_documents + "?" + urllib.parse.urlencode(query)
 
-    def fetch_document_stream(self, inputs: dict, purge: bool = True):
-        res = execute_supplied_statement_singleton(self.jaaql_lookup_connection, QUERY__fetch_rendered_document,
-                                                   {KEY__document_id: inputs[KEY__document_id]}, singleton_message=ERR__document_id_not_found,
-                                                   singleton_code=HTTPStatus.NOT_FOUND,
-                                                   as_objects=True)
+    def fetch_document_stream(self, inputs: dict, account_id: str | None, purge: bool = True):
+        # The document itself, to the account that asked for it. One asked for with create_file stays until the purge, 5 minutes after it
+        # was rendered, as its file did: a PDF viewer may ask for it again. Any other is deleted by its download (purge), not by a HEAD
+        res = self._rendered_document(inputs, account_id)
+        delete = purge and not res[KEY__create_file]
+        content = execute_supplied_statement_singleton(self.jaaql_lookup_connection,
+                                                       QUERY__purge_rendered_document if delete else QUERY__read_rendered_document,
+                                                       {KEY__document_id: res[KEY__document_id]}, as_objects=True,
+                                                       singleton_message=ERR__document_id_not_found,
+                                                       singleton_code=HTTPStatus.NOT_FOUND)[KEY__content]
+        buffer = BytesIO()
+        buffer.write(content)
+        buffer.seek(0)
 
-        if not res[KEY__completed]:
-            raise HttpStatusException(ERR__document_still_rendering, HTTPStatus.TOO_EARLY)
+        return send_file(buffer, as_attachment=bool(inputs.get(KEY__as_attachment)), download_name=res[KG__document_request__file_name])
 
-        if res[KEY__create_file]:
-            raise HttpStatusException(ERR__document_created_file)
-        else:
-            content = execute_supplied_statement_singleton(self.jaaql_lookup_connection,
-                                                           QUERY__purge_rendered_document if purge else QUERY__read_rendered_document,
-                                                           {KEY__document_id: inputs[KEY__document_id]}, as_objects=True)[KEY__content]
-            as_attachment = False
-            if inputs[KEY__as_attachment]:
-                as_attachment = True
-
-            buffer = BytesIO()
-            buffer.write(content)
-            buffer.seek(0)
-
-            return send_file(buffer, as_attachment=as_attachment, download_name=res[KG__document_request__file_name])
-
-    def render_document(self, inputs: dict, auth_token: str, ip_address: str):
+    def render_document(self, inputs: dict, auth_token: str, ip_address: str, account_id: str, is_the_anonymous_user: bool = False):
+        # Given only to the account that asks for it (requested_by), so never to the anonymous account, which every visitor of every
+        # public page shares: no site renders a document for a visitor. Plain text as the route's other client errors (JAAQL's error body,
+        # error_code 1028, to a request whose Accept names application/json), which an older BATON runtime's render reads quietly
+        if is_the_anonymous_user:
+            raise HttpStatusException(ERR__anonymous_route_refused % ERR__anonymous_document, HTTPStatus.FORBIDDEN)
         inputs[KEY__oauth_token] = self.refresh_auth_token(auth_token, ip_address)
+        inputs[KEY__requested_by] = account_id
         if inputs[KEY__parameters] is not None:
             inputs[KEY__parameters] = json.dumps(inputs[KEY__parameters])
         return execute_supplied_statement_singleton(self.jaaql_lookup_connection, QUERY__ins_rendered_document, inputs,
