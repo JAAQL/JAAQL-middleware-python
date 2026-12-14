@@ -384,7 +384,9 @@ class TestWhatIsReported(ServerErrorCase):
         self.assertTrue(trace.startswith("Server error: KeyError: 'federation_procedure'\nAnswered: 500 (error_code 1099)\n"
                                          "Where: jaaql/mvc/model.py:%d in call_proc\nRoute: POST /call-proc on %s\n" % (line, PUBLIC_URL)), trace)
         self.assertIn("\nApplication: " + APPLICATION + " | database: - | account: " + ACCOUNT + "\n", trace)
-        self.assertIn('\nRequest inputs:\n\t{"application": "' + APPLICATION + '", "parameters": {"lesson": 1}, "query": "lesson.save"}\n', trace)
+        # The request's parameters by name, kind and size, never their values
+        self.assertIn('\nRequest inputs (parameters by kind and size, values not shown):\n\t{"application": "' + APPLICATION +
+                      '", "parameters": {"lesson": "integer"}, "query": "lesson.save"}\n', trace)
         self.assertIn('\nTraceback (most recent call last):\n  File "jaaql/mvc/base_controller.py", line ', trace)
         self.assertTrue(trace.endswith("KeyError: 'federation_procedure'"), trace[-200:])
         self.assertNotIn("super_db", trace)
@@ -578,7 +580,7 @@ class TestServerFaultsAnsweredAsClientErrors(ServerErrorCase):
         # The procedure's name is the value of JAAQL's own parameter: shown in the request's inputs, never with the statement
         statement = trace.split("\nStatement")[1].split("\nRequest inputs")[0]
         self.assertNotIn("lesson.save", statement)
-        self.assertIn('"secret_note": "<redacted>"', trace)
+        self.assertIn('"secret_note": "secret text"', trace)
         self.assertNotIn("hidden", trace)
         # From JAAQL's outermost frame down to the statement
         self.assertIn('\nTraceback (most recent call last):\n  File "jaaql/mvc/base_controller.py", line ', trace)
@@ -1172,7 +1174,7 @@ class TestTheVerifier(ServerErrorCase):
         line = line_of(ended_sessions.session_account, "execute_supplied_statement_singleton")
         self.assertEqual(["jaaql/mvc/ended_sessions.py", line], [body["source_file"], body["file_line_number"]])
         trace = body["stacktrace"]
-        self.assertIn("\nAnswered: 422 to the request waiting for this verification\n", trace)
+        self.assertIn("\nAnswered: 422 (error_code 1033) to the requests waiting for this verification\n", trace)
         self.assertIn("\nBackground: auth-verification on " + PUBLIC_URL + "\n", trace)
         self.assertNotIn("someone@example.com", trace)
         self.stub.reset()
@@ -1437,9 +1439,10 @@ class TestRedaction(ServerErrorCase):
                                                                                                          "note": "kept"}))
         self.assertEqual(500, status)
         trace = reports[0]["stacktrace"]
-        self.assertIn('"email": "<encrypted>"', trace)
-        self.assertIn('"note": "kept"', trace)
+        self.assertIn('"email": "encrypted text, 13 characters"', trace)
+        self.assertIn('"note": "text, 4 characters"', trace)
         self.assertNotIn("x@example.com", trace)
+        self.assertNotIn("kept", trace)
         self.assertIn("| account: " + ACCOUNT + "\n", trace)
         self.assertNotIn("super_db", trace)
 
@@ -1578,7 +1581,7 @@ class TestSafety(ServerErrorCase):
                 self.assertNotIn("\x00", value, key)
                 value.encode("utf-8")
         self.assertEqual("RuntimeError: a NUL \\0 here", body["error_condensed"])
-        self.assertIn('"note": "a lone ? surrogate"', body["stacktrace"])
+        self.assertIn('"note": "text, 18 characters"', body["stacktrace"])
         self.assertEqual({"a": "x\\0y?", "b": 1, "c": None}, sentinel.storable({"a": "x\x00y\udfff", "b": 1, "c": None}))
 
     def test_a_full_queue_drops_the_report_without_raising(self):

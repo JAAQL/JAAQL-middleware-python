@@ -2448,7 +2448,7 @@ WHERE
                 except Exception as ex:
                     complete.put((False, str(ex), 500))
                     # Reported once, here, rather than by every request waiting for the verdict
-                    server_errors.background_failed(ex, "422 to the request waiting for this verification")
+                    server_errors.background_failed(ex, server_errors.ANSWERED__verification_failed)
 
     def verify_auth_token_threaded(self, auth_token: str, ip_address: str, complete: Queue):
         try:

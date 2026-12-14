@@ -358,7 +358,9 @@ class TestReports(SlowQueryCase):
         self.assertIn("Database time: 3.10 s = statements 3.10 s + COMMIT 0.00 s", trace)
         self.assertIn("Statement 1 of 1 | query key _jaaql_procedure | 3.10 s\n\tSELECT * FROM \"lesson.save\"(\n\t\t", trace)
         self.assertIn("\t\tt => :t", trace)
-        self.assertIn('\t\t"note": "kept"', trace)
+        # Each parameter by its name, kind and size, never its value
+        self.assertTrue(trace.endswith("\tParameters, values not shown: note (text, 4 characters), t (number)"), trace[-200:])
+        self.assertNotIn("kept", trace)
         self.assertIn("SLOW QUERY 3.10 s call-proc:lesson.save (POST /call-proc, " + APPLICATION + ") - reported", out.getvalue())
 
     def test_a_fast_query_gives_no_report_and_no_line(self):
@@ -451,23 +453,26 @@ class TestReports(SlowQueryCase):
         body = self.report()
         self.assertIn("\nOutcome: failed - UnhandledQueryError: ", body["stacktrace"])
 
-    def test_parameters_are_redacted_or_marked_encrypted(self):
-        parameters = {"t": SLOW, "password": "p1", "client_secret": "s1", "refresh_token": "r1", "api_key": "a1", "Password2": "p2",
-                      "email": "someone@example.com", "note": "kept", "essay": "e" * 2000}
-        query = "SELECT slow(:t, :password, :client_secret, :refresh_token, :api_key, :Password2, #email, :note, :essay)"
+    def test_parameters_are_shown_by_kind_and_size_never_by_value(self):
+        parameters = {"t": SLOW, "password": "p1-SECRET", "client_secret": "s1-SECRET", "refresh_token": "r1-SECRET", "api_key": "a1-SECRET",
+                      "Password2": "p2-SECRET", "email": "someone@example.com", "note": "VALUE-note", "essay": "e" * 2000, "count": 42,
+                      "nothing": None, "flag": True, "ids": [1, 2, 3]}
+        query = "SELECT slow(:t, :password, :client_secret, :refresh_token, :api_key, :Password2, #email, :note, :essay, :count, :nothing, " \
+                ":flag, :ids)"
         with slow_queries.request_scope("/submit", "POST", "/submit"), contextlib.redirect_stdout(io.StringIO()):
             run(query, parameters)
-        trace = self.report()["stacktrace"]
-        for key in ["password", "client_secret", "refresh_token", "api_key", "Password2"]:
-            self.assertIn('"%s": "<redacted>"' % key, trace)
-        for secret in ["p1", "s1", "r1", "a1", "p2", "someone@example.com"]:
-            self.assertNotIn('"' + secret + '"', trace)
-        self.assertIn('"email": "<encrypted>"', trace)
-        self.assertIn('"note": "kept"', trace)
-        self.assertIn('"essay": "' + "e" * 499 + "...", trace)
-        self.assertNotIn("e" * 500, trace)
+        body = self.report()
+        trace = body["stacktrace"]
+        self.assertIn("\tParameters, values not shown: t (number), password (secret text), client_secret (secret text), refresh_token (secret "
+                      "text), api_key (secret text), Password2 (secret text), note (text, 10 characters), essay (text, 2000 characters), count "
+                      "(integer), nothing (null), flag (boolean), ids (list of 3), email (encrypted text, 19 characters)", trace)
+        self.assertNotIn("SECRET", json.dumps(body))
+        self.assertNotIn("VALUE-", json.dumps(body))
+        self.assertNotIn("someone", json.dumps(body))
+        self.assertNotIn("eeee", json.dumps(body))
+        self.assertNotIn("Parameters:", trace)
 
-    def test_secrets_are_redacted_at_any_depth_and_under_more_names(self):
+    def test_secrets_are_never_sized_under_any_of_their_names(self):
         parameters = {"t": SLOW, "apiKey": "SECRET-apikey", "pwd": "SECRET-pwd", "passwd": "SECRET-passwd", "authorization": "SECRET-bearer",
                       "document_id": "SECRET-document", "private_key": "SECRET-private", "credentials": "SECRET-credentials",
                       "settings": [{"smtp_password": "SECRET-smtp", "host": "mail.example", "nested": [{"token": "SECRET-nested"}, "kept"]}],
@@ -477,19 +482,21 @@ class TestReports(SlowQueryCase):
             run(query, parameters)
         trace = self.report()["stacktrace"]
         self.assertNotIn("SECRET-", trace)
+        self.assertNotIn("kept", trace)
+        self.assertNotIn("mail.example", trace)
         for key in ["apiKey", "pwd", "passwd", "authorization", "document_id", "private_key", "credentials"]:
-            self.assertIn('"%s": "<redacted>"' % key, trace)
-        self.assertIn('"settings": [{"smtp_password": "<redacted>", "host": "mail.example", "nested": [{"token": "<redacted>"}, "kept"]}]', trace)
-        self.assertIn('"json_text": "{\\"client_secret\\": \\"<redacted>\\", \\"name\\": \\"kept-in-json\\"}"', trace)
-        self.assertIn('"plain_text": "[not json"', trace)
+            self.assertIn(" %s (secret text)" % key, trace)
+        self.assertIn(" settings (list of 1), json_text (text, 56 characters), plain_text (text, 9 characters)", trace)
 
-    def test_a_failure_quoting_a_redacted_value_does_not_repeat_it(self):
+    def test_a_failure_quoting_a_value_does_not_repeat_it(self):
         with slow_queries.request_scope("/submit", "POST", "/submit"), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(Exception):
-            run("SELECT fail(:t, :password, :note)", {"t": SLOW, "password": "hunter2-secret", "note": "kept"})
+            run("SELECT fail(:t, :password, :note, :amount)", {"t": SLOW, "password": "hunter2-secret", "note": "kept", "amount": 1234567})
         trace = self.report()["stacktrace"]
         self.assertNotIn("hunter2-secret", trace)
-        self.assertRegex(trace, r"\nOutcome: failed - \w+: it failed after 3\.1 s refusing kept refusing <redacted>\n")
+        self.assertNotIn("kept", trace)
+        self.assertNotIn("1234567", trace)
+        self.assertRegex(trace, r"\nOutcome: failed - \w+: it failed after 3\.1 s refusing <redacted> refusing <redacted> refusing <redacted>\n")
 
     def test_an_encrypted_literal_is_masked(self):
         with slow_queries.request_scope("/submit", "POST", "/submit"), contextlib.redirect_stdout(io.StringIO()):
@@ -945,8 +952,9 @@ class TestSlowQueriesAgainstPostgres(SlowQueryCase):
         trace = body["stacktrace"]
         self.assertIn("over the 3 s threshold", trace)
         self.assertIn("| database: " + TEST_DATABASE + " | account: " + TEST_ROLE + "\n", trace)
-        self.assertIn('"password": "<redacted>"', trace)
+        self.assertIn("\tParameters, values not shown: note (text, 4 characters), password (secret text), t (number)", trace)
         self.assertNotIn("hunter2", trace)
+        self.assertNotIn("kept", trace)
         self.assertIn("\tSELECT * FROM \"slow.proc\"(\n\t\t", trace)
         self.assertIn("\t\tt => :t::float8", trace)
 

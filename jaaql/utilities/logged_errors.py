@@ -107,18 +107,21 @@ def database_error_line(ex):
     return None
 
 
-def _described(ex):
-    # Never an exception out of describing one, whatever an exception carries
+def described(ex):
+    """database_error_line(ex), and None where describing it raises: never an exception out of describing one, whatever it carries"""
     try:
         return database_error_line(ex)
     except Exception:
         return None
 
 
+_described = described
+
+
 def loggable(ex) -> str:
     """str(ex) as JAAQL's log may show it"""
-    described = _described(ex)
-    return str(ex) if described is None else described
+    described_line = _described(ex)
+    return str(ex) if described_line is None else described_line
 
 
 def _type_name(ex) -> str:
@@ -126,7 +129,7 @@ def _type_name(ex) -> str:
     return kind.__qualname__ if kind.__module__ in ("builtins", "__main__") else kind.__module__ + "." + kind.__qualname__
 
 
-def _format(ex, seen) -> list:
+def _format(ex, seen, outer=None) -> list:
     seen.add(id(ex))
     lines = []
     if ex.__cause__ is not None and id(ex.__cause__) not in seen:
@@ -135,23 +138,28 @@ def _format(ex, seen) -> list:
     elif ex.__context__ is not None and not ex.__suppress_context__ and id(ex.__context__) not in seen:
         lines += _format(ex.__context__, seen)
         lines.append("\nDuring handling of the above exception, another exception occurred:\n\n")
-    described = _described(ex)
-    if described is None:
+    described_line = _described(ex)
+    if described_line is None and not outer:
         lines += traceback.format_exception(type(ex), ex, ex.__traceback__, chain=False)
     else:
-        if ex.__traceback__ is not None:
+        frames = list(outer or []) + list(traceback.extract_tb(ex.__traceback__))
+        if frames:
             lines.append("Traceback (most recent call last):\n")
-            lines += traceback.format_tb(ex.__traceback__)
-        lines.append(_type_name(ex) + ": " + described + "\n")
+            lines += traceback.StackSummary.from_list(frames).format()
+        if described_line is None:
+            lines += traceback.format_exception_only(type(ex), ex)
+        else:
+            lines.append(_type_name(ex) + ": " + described_line + "\n")
     return lines
 
 
-def format_exc(ex=None) -> str:
+def format_exc(ex=None, outer=None) -> str:
     """
     traceback.format_exc() (of ex, or of the exception being handled), with every exception of its chain that database_error_line knows
-    shown by its line instead of its text
+    shown by its line instead of its text. outer: the frames above where ex was caught, shown before its own (a report's, which starts its
+    traceback where the request entered JAAQL)
     """
     ex = sys.exception() if ex is None else ex
     if ex is None:
         return "NoneType: None\n"
-    return "".join(_format(ex, set()))
+    return "".join(_format(ex, set(), outer))

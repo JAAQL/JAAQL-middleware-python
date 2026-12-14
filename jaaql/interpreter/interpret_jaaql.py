@@ -727,7 +727,9 @@ ORDER BY d.column_name;
                                                                                    capture_timing=timing)
                         finally:
                             if measurement is not None:
-                                measurement.statement(query_key, cur_query, found_parameter_dictionary, enc_parameter_dictionary.keys(), timing)
+                                # The #parameters by their values as sent, which the report shows by kind and size as it shows the others
+                                measurement.statement(query_key, cur_query, found_parameter_dictionary,
+                                                      {key: cur_parameters.get(key) for key in enc_parameter_dictionary}, timing)
                         # Should a statement end the transaction without statement_may_end_transaction foreseeing it
                         may_have_committed = may_have_committed or self.db_interface.has_ended_transaction(conn)
 

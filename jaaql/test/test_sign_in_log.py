@@ -275,10 +275,12 @@ class TestTheSignInLog(SignInLogCase):
         self.assertTrue(body["source_file"].startswith("slow-query:federation:" + PROCEDURE + "@"), body["source_file"])
         trace = body["stacktrace"]
         self.assertNothingPersonal(json.dumps(body, ensure_ascii=False), "the slow-query report")
-        # The parameters by name, the application's configuration with its values, the person's <redacted>
-        for parameter, shown in [("tenant", TENANT), ("application", APPLICATION), ("provider", PROVIDER), ("account_id", KNOWN_ACCOUNT),
-                                 ("email", "<redacted>"), ("sub", "<redacted>"), ("name", "<redacted>")]:
-            self.assertIn("\t\t%s: %s" % (json.dumps(parameter), json.dumps(shown, ensure_ascii=False)), trace)
+        # Every parameter by its name, kind and size, never its value: neither the application's configuration nor the person's
+        for parameter, value in [("tenant", TENANT), ("application", APPLICATION), ("provider", PROVIDER), ("account_id", KNOWN_ACCOUNT)]:
+            self.assertIn(" %s (%s)" % (parameter, slow_queries.kind_of(value)), trace)
+            self.assertNotIn(value, trace.split("\nStatement 1 of 1")[1])
+        for parameter in ["email", "sub", "name"]:
+            self.assertRegex(trace, r" %s \(text, \d+ characters?\)" % parameter)
         self.assertNothingPersonal(self.logged())
 
     def test_a_nonce_mismatch_names_no_nonce(self):
@@ -450,7 +452,7 @@ class TestTheSignInLogAgainstPostgres(SignInLogCase):
             body = self.report()
         self.assertTrue(body["source_file"].startswith("slow-query:federation:sil.slow@"), body["source_file"])
         self.assertNothingPersonal(json.dumps(body, ensure_ascii=False), "the slow-query report")
-        self.assertIn('\t\t"email": "<redacted>"', body["stacktrace"])
+        self.assertRegex(body["stacktrace"], r"\tParameters, values not shown: .*\bemail \(text, \d+ characters?\)")
         self.assertNothingPersonal(self.logged())
 
 

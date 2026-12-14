@@ -17,13 +17,17 @@ or one on SERVER_ERROR__unreported_routes (Sentinel's ingest route, so a report 
 verifier reports its own failures (background_failed); the Flask error handlers report what no routed request saw (unrouted_failure);
 /exchange-auth-code, which answers every failure with its redirect, reports what of it is the server's.
 
-A failed request makes at most one report, with exactly the keys Sentinel's ingest route binds. It names the account by its id only; the
-inputs of a query route (SERVER_ERROR__routes_with_inputs) keep the values policy (values included, secrets <redacted>, encrypted literals
-masked), every other route's inputs are named only, statements show their parameter names only, and URL query strings are removed from every
-message, as is every value of the person the request handles (a sign-in's claims, slow_queries.note_personal) from all of the report. Each
-process reports an error (its file, line and class) at most once an hour, counting its repeats into its next report, and makes at most
-SERVER_ERROR__max_reports_per_hour reports an hour, at most SERVER_ERROR__max_reports_per_account_per_hour of them for one account, in a
-budget apart from the slow queries'. Nothing here raises or waits: a failure to report is printed as one line
+A failed request makes at most one report, with exactly the keys Sentinel's ingest route binds, and it says no more than JAAQL's own log
+does. It names the account by its id (one that is an e-mail address is not shown, slow_queries.account_text) and what was answered by its
+real status and error code (answered_of). The inputs of a query route (SERVER_ERROR__routes_with_inputs) are shown with their parameters by
+name, kind and size, never a value (encrypted literals masked), every other route's inputs are named only, statements show their parameter
+names only, and every database error, in the condensed line, the faults and the traceback alike, is shown by the line JAAQL's log shows
+(jaaql/utilities/logged_errors.py: never its DETAIL, HINT, QUERY or CONTEXT). URL query strings and anything shaped like an e-mail address are
+removed from every text of the report, as is every value of the person the request handles (a sign-in's claims, slow_queries.note_personal)
+and every value of the request's parameters where it stands as a word of its own. Each process reports an error (its file, line and class) at
+most once an hour, counting its repeats into its next report, and makes at most SERVER_ERROR__max_reports_per_hour reports an hour, at most
+SERVER_ERROR__max_reports_per_account_per_hour of them for one account, in a budget apart from the slow queries'. Nothing here raises or
+waits: a failure to report is printed as one line
 """
 import json
 import os
@@ -46,8 +50,8 @@ from jaaql.constants import SERVER_ERROR__unreported_routes, SERVER_ERROR__max_r
 from jaaql.exceptions.http_status_exception import HttpStatusException, JaaqlInterpretableHandledError, ConnectionLostError, \
     VerificationTimedOut, VerificationFailed, AuthorizationResponseError, ATTR__client_fault, ATTR__database_error, ATTR__outcome_unknown, \
     client_fault
-from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized, UnhandledJaaqlServerError
-from jaaql.utilities import sentinel, slow_queries
+from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized, UnhandledJaaqlServerError, RequestRefused
+from jaaql.utilities import logged_errors, sentinel, slow_queries
 
 __all__ = ["configure", "request_failed", "background_failed", "unrouted_failure", "transform_failed", "commit_failed", "note_fault",
            "fresh_faults", "client_fault", "reading_request", "remote_procedure_crash", "authorization_response_failed", "reset_throttle",
@@ -93,6 +97,8 @@ SECRET__min_length = 3
 
 VALUE__redacted = "<redacted>"
 VALUE__encrypted = "<encrypted>"
+# What logged_errors.line writes after PostgreSQL's first line
+LINE__described_fields = " (SQLSTATE "
 
 # A database error with one of these SQLSTATE classes, or one of these codes, is the client's even when JAAQL's own SQL raised it: the data
 # it was given (22, 23), a business rule of a jaaql function (JQ), a RAISE EXCEPTION (P0001)
@@ -120,11 +126,18 @@ OIDC__users_descriptions = frozenset({"authentication_expired"})
 # A request's inputs as a report names them, on a route that does not show their values
 INPUT_NAMES__max = 50
 INPUT_NAME__max_length = 60
+# The inputs of a query route that hold the request's values, which a report shows by kind and size only: the parameters, the rows of a store
+# query and its state
+INPUT__value_keys = frozenset({KEY__parameters, "store", "state", "_state"})
 
 ANSWERED__as_client_error = ", a server-side failure JAAQL answers as a client error"
 ANSWERED__unexpected = UnhandledJaaqlServerError().error_code
+# What the requests waiting for a verification that failed are answered: db_pg_interface.await_verdict raises VerificationFailed, which the
+# query's transform answers as a refusal of its query set
+ANSWERED__verification_failed = "%d (error_code %s) to the requests waiting for this verification" % (HTTPStatus.UNPROCESSABLE_ENTITY,
+                                                                                                      RequestRefused("").error_code)
 
-REGEX__url_query = re.compile(r"((?:https?://|\burl: )[^\s?#'\"]*)\?[^\s'\")]*")
+REGEX__url_query = slow_queries.REGEX__url_query
 REGEX__file_line = re.compile(r'File "([^"]+)", line')
 REGEX__parameter_name = re.compile(r"(?<![:\w]):([A-Za-z_][\w.\-]*)|(?<![#\w])#([A-Za-z_][\w.\-]*)")
 
@@ -234,12 +247,36 @@ def status_of(ex) -> int:
 
 
 def answered_of(ex) -> str:
+    """
+    What the request was answered for ex, as the Flask error handlers answer it (base_controller.py, _init_error_handlers): its status, and
+    the error code of the body JAAQL answers with. A client error (4xx) raised as an HttpStatusException or by werkzeug is answered with the
+    error code of its status (client_error), except where the route answers its client errors without JAAQL's body
+    (answers_with_error_body); a server error (5xx) raised so is answered as text, without one
+    """
     status = status_of(ex)
     if isinstance(ex, JaaqlInterpretableHandledError):
         return "%d (error_code %s)" % (status, ex.error_code)
     if isinstance(ex, (HTTPException, HttpStatusException)):
+        if 400 <= status < 500 and not (isinstance(ex, HTTPException) and ex.response is not None) and _answers_with_error_body():
+            return "%d (error_code %s)" % (status, client_error_code(status))
         return str(status)
     return "%d (error_code %s)" % (status, ANSWERED__unexpected)
+
+
+def client_error_code(status: int):
+    # The error code of the body a client error (4xx) of this status is answered with
+    from jaaql.exceptions.jaaql_interpretable_handled_errors import client_error
+    return client_error(status, "").error_code
+
+
+def _answers_with_error_body() -> bool:
+    # Whether the request being answered gets JAAQL's error body for a client error (BaseJAAQLController.answers_with_error_body); outside a
+    # request, as the routes but a few answer
+    try:
+        from jaaql.mvc.base_controller import BaseJAAQLController
+        return BaseJAAQLController.answers_with_error_body()
+    except Exception:
+        return True
 
 
 def is_server_error(ex) -> bool:
@@ -584,6 +621,11 @@ def _frame_of(frames, above_query_layers: bool):
 
 
 def message_of(ex) -> str:
+    # A database error by the line JAAQL's log shows for it (jaaql/utilities/logged_errors.py), never its DETAIL, HINT, QUERY or CONTEXT, nor
+    # the messages of a handled error's records
+    described = logged_errors.described(ex)
+    if described is not None:
+        return described
     message = getattr(ex, "message", None) if isinstance(ex, (HttpStatusException, JaaqlInterpretableHandledError)) else None
     if isinstance(message, dict):
         # A dict query's wrapper, {error, set, query, parameters}: the error only
@@ -597,18 +639,23 @@ def message_of(ex) -> str:
 
 
 def condensed_of(ex) -> str:
-    # A refused COMMIT by the database error behind its answer
+    # A refused COMMIT by the database error behind its answer. A database error's line without what follows PostgreSQL's first line (its
+    # SQLSTATE, names and frames), which the traceback shows
     database_error = getattr(ex, ATTR__database_error, None)
     ex = database_error if isinstance(database_error, psycopg.Error) else ex
     sqlstate = sqlstate_of(ex) if isinstance(ex, psycopg.Error) else None
-    return type(ex).__name__ + (" " + sqlstate if sqlstate else "") + ": " + message_of(ex)
+    message = message_of(ex)
+    if logged_errors.described(ex) is not None:
+        message = message.split(LINE__described_fields)[0]
+    return type(ex).__name__ + (" " + sqlstate if sqlstate else "") + ": " + message
 
 
-def scrub(text: str, secrets, masked: bool = False) -> str:
+def scrub(text: str, secrets, masked: bool = False, values=()) -> str:
     """
-    text without the query string of any URL (Keycloak's and requests' errors put the email there) and, on the lines that are not a
-    traceback's file and code lines, without any redacted value or the value of an encrypted literal (#'...', which the database only ever
-    sees encrypted, as a message quoting the request's SQL holds it). masked: the encrypted literals of text, a statement or a request's
+    text without the query string of any URL (Keycloak's and requests' errors put the email there) or anything shaped like an e-mail address
+    and, on the lines that are not a traceback's file and code lines, without any redacted value, any of values (the request's parameters')
+    where it stands as a word of its own (slow_queries.hide_values) or the value of an encrypted literal (#'...', which the database only
+    ever sees encrypted, as a message quoting the request's SQL holds it). masked: the encrypted literals of text, a statement or a request's
     inputs, are masked already by the scan that finds them, which the free-text masking, masking more than the literals, would undo in part
     """
     text = REGEX__url_query.sub(r"\1?" + VALUE__redacted, text)
@@ -620,15 +667,13 @@ def scrub(text: str, secrets, masked: bool = False) -> str:
                 line = slow_queries._masked(line)
             for secret in secrets:
                 line = line.replace(secret, VALUE__redacted)
-            lines[idx] = line
-    return "\n".join(lines)
+            lines[idx] = slow_queries.hide_values(line, values)
+    return slow_queries.report_text("\n".join(lines))
 
 
 def _traceback_text(ex, outer=None) -> str:
-    te = traceback.TracebackException(type(ex), ex, ex.__traceback__, compact=True)
-    if outer:
-        te.stack = traceback.StackSummary.from_list(list(outer) + list(te.stack))
-    return REGEX__file_line.sub(lambda match: 'File "%s", line' % short_path(match.group(1)), "".join(te.format()))
+    # As JAAQL's log prints it (logged_errors.format_exc): every database error of the chain by its line, never the values it refused
+    return REGEX__file_line.sub(lambda match: 'File "%s", line' % short_path(match.group(1)), logged_errors.format_exc(ex, outer))
 
 
 def _encrypted_names(inputs: dict) -> set:
@@ -661,26 +706,60 @@ def _email_addresses(value, secrets: set, depth: int = 0):
         secrets.add(value)
 
 
-def _inputs_text(scope, secrets: set) -> (str, str):
+def _input_values(value, values: set, depth: int = 0):
+    # Every value under a key of INPUT__value_keys at any depth of a request's inputs, to be hidden in the report's text (hide_values)
+    if depth > slow_queries.VALUE__max_depth:
+        return
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if key in INPUT__value_keys:
+                slow_queries.parameter_values(inner, values)
+            else:
+                _input_values(inner, values, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for inner in value:
+            _input_values(inner, values, depth + 1)
+
+
+def _described_inputs(value, encrypted: set, depth: int = 0):
     """
-    The heading and the text of the request's inputs in a report, adding to secrets the values to remove from its messages: on a query route
-    (SERVER_ERROR__routes_with_inputs) the inputs with their values (secrets <redacted>, # parameters <encrypted>), on every other route their
-    names only
+    A request's inputs as a report shows them: what names its queries and its application as sent, and what holds its values (its parameters,
+    the rows of a store query, a state: INPUT__value_keys) by kind and size only, at any depth
     """
+    if depth > slow_queries.VALUE__max_depth:
+        return VALUE__redacted
+    if isinstance(value, dict):
+        described = {}
+        for key, inner in value.items():
+            if key in INPUT__value_keys:
+                described[key] = {name: slow_queries.parameter_kind(name, parameter, name in encrypted) for name, parameter in inner.items()} \
+                    if isinstance(inner, dict) else slow_queries.kind_of(inner)
+            else:
+                described[key] = _described_inputs(inner, encrypted, depth + 1)
+        return described
+    if isinstance(value, (list, tuple)):
+        return [_described_inputs(inner, encrypted, depth + 1) for inner in value]
+    return value
+
+
+def _inputs_text(scope, secrets: set, values: set = None) -> (str, str):
+    """
+    The heading and the text of the request's inputs in a report, adding to secrets and values what to remove from its messages: on a query
+    route (SERVER_ERROR__routes_with_inputs) the inputs with the values of their parameters by kind and size only (_described_inputs), on
+    every other route their names only
+    """
+    values = set() if values is None else values
     inputs = scope.inputs if scope is not None else None
     if not isinstance(inputs, dict) or len(inputs) == 0:
         return None, ""
-    shown = slow_queries._redacted(inputs, secrets)
+    slow_queries._redacted(inputs, secrets)
+    _input_values(inputs, values)
     if scope.route not in SERVER_ERROR__routes_with_inputs:
         _email_addresses(inputs, secrets)
         names = [slow_queries._printable(str(name))[:INPUT_NAME__max_length] for name in inputs]
         text = ", ".join(names[:INPUT_NAMES__max]) + ("" if len(names) <= INPUT_NAMES__max else " and %d more" % (len(names) - INPUT_NAMES__max))
         return "Request inputs (names only, values not shown)", text
-    parameters = shown.get(KEY__parameters)
-    if isinstance(parameters, dict):
-        for name in _encrypted_names(inputs) & set(parameters):
-            if parameters[name] is not None:
-                parameters[name] = VALUE__encrypted
+    shown = _described_inputs(inputs, _encrypted_names(inputs))
     # The encrypted literals masked before the text is cut, which could leave one without its closing quote: in the request's SQL as the scan
     # finds them, in its other inputs as free text
     shown = {key: slow_queries._masked_strings(value, slow_queries._masked_statement if key == KEY__query else slow_queries._masked)
@@ -691,7 +770,7 @@ def _inputs_text(scope, secrets: set) -> (str, str):
         text = str(shown)
     if len(text) > INPUTS__max_length:
         text = text[:INPUTS__max_length] + "..."
-    return "Request inputs", text
+    return "Request inputs (parameters by kind and size, values not shown)", text
 
 
 def _parameter_names(statement: str) -> list:
@@ -762,8 +841,9 @@ def _report(scope, ex, fault, earlier, answered: str):
     print(line_text + " - " + decision)
 
 
-def stacktrace_of(scope, primary, fault, earlier, answered, frame, path, application, repeats, secrets: set) -> str:
-    inputs_heading, inputs = _inputs_text(scope, secrets)
+def stacktrace_of(scope, primary, fault, earlier, answered, frame, path, application, repeats, secrets: set, values: set = None) -> str:
+    values = set() if values is None else values
+    inputs_heading, inputs = _inputs_text(scope, secrets, values)
     where = _where_of(frame, path)
     if fault is not None:
         where += " (" + fault.kind + ")"
@@ -773,9 +853,9 @@ def stacktrace_of(scope, primary, fault, earlier, answered, frame, path, applica
     else:
         route = "Route: " + (slow_queries._printable(slow_queries._where(scope)) if scope is not None else "-") + " on " + \
                 (slow_queries._public_url or slow_queries._host)
-        account = " | account: " + (str(scope.account_id) if scope is not None and scope.account_id is not None else "-")
+        account = " | account: " + slow_queries.account_text(scope.account_id if scope is not None else None)
     lines = [
-        "Server error: " + condensed_of(primary),
+        "Server error: " + slow_queries.hide_values(condensed_of(primary), values),
         "Answered: " + answered,
         "Where: " + where,
     ]
@@ -799,10 +879,10 @@ def stacktrace_of(scope, primary, fault, earlier, answered, frame, path, applica
     if earlier:
         text += scrub("\nAlso noted in this request:\n" + "".join(
             "\t%s, %s: %s\n" % (noted.kind, _where_of(*_frame_of(noted.frames(), True)), condensed_of(noted.exception)) for noted in earlier),
-            secrets)
+            secrets, values=values)
     if inputs:
         text += "\n" + inputs_heading + ":\n\t" + scrub(inputs, secrets, masked=True) + "\n"
-    text += scrub("\n" + _traceback_text(primary, fault.outer if fault is not None else None), secrets)
+    text += scrub("\n" + _traceback_text(primary, fault.outer if fault is not None else None), secrets, values=values)
     if len(text) > STACKTRACE__max_length:
         # The head (what failed, where, the statement, the inputs) and the tail (the exception itself), without the middle of the traceback
         head = STACKTRACE__max_length // 2
@@ -815,16 +895,17 @@ def payload_of(scope, primary, fault, earlier, answered, frame, path, source_fil
     # Exactly the keys Sentinel's ingest route binds, all of them: it refuses a report with any other key. Never a value of the person the
     # request handles (slow_queries.note_personal)
     secrets = set(scope.personal) if scope is not None else set()
-    stacktrace = stacktrace_of(scope, primary, fault, earlier, answered, frame, path, application, repeats, secrets)
+    values = set()
+    stacktrace = stacktrace_of(scope, primary, fault, earlier, answered, frame, path, application, repeats, secrets, values)
     user_agent = scope.user_agent if scope is not None else None
     if scope is not None:
         location = slow_queries._location(scope)
     else:
         location = slow_queries._public_url or slow_queries._host
     return {
-        "location": location[:LOCATION__max_length],
+        "location": slow_queries.report_text(location)[:LOCATION__max_length],
         "source_file": source_file,
-        "error_condensed": scrub(condensed_of(primary), secrets)[:ERROR_CONDENSED__max_length],
+        "error_condensed": scrub(condensed_of(primary), secrets, values=values)[:ERROR_CONDENSED__max_length],
         "file_line_number": line,
         "file_col_number": column,
         "version": ("JAAQL " + VERSION)[:VERSION__max_length],

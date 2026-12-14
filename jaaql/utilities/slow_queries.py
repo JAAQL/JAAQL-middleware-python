@@ -13,8 +13,12 @@ purpose (the auth verifier). A request that names no application is not reported
 SLOW_QUERY__unreported_without_application (jaaql-monitor's /submit, however it logged in: deploy scripts, migrations, procedure test runs)
 or authenticated with a bypass key. Install, migrations and anything else outside a scope never are.
 
-The report is built in the request that ran the query, from that request's own values, and queued without waiting. It names the account
-by its id only, and shows no value of the person the request handles (note_personal: a sign-in's claims) in a parameter or a message. Each
+The report is built in the request that ran the query and queued without waiting. It says no more than JAAQL's own log does: which query
+(the compiled query of a frame, the procedure, or the statement as written), how long each statement took, the application, the account by
+its id (an id that is an e-mail address is not shown), and each parameter by its name, kind and size, never its value (parameter_kinds). A
+failure is named as the log names it (jaaql/utilities/logged_errors.py: PostgreSQL's first line, its SQLSTATE and where, never its DETAIL,
+HINT, QUERY or CONTEXT), and every text of the report is shown without the values of the request's parameters, the values of the person the
+request handles (note_personal: a sign-in's claims), the query string of a URL or anything shaped like an e-mail address (report_text). Each
 process reports one query (Sentinel's source_file) at most once an hour, counting its slow runs in between into its next report, and makes
 at most SLOW_QUERY__max_reports_per_hour reports an hour, at most SLOW_QUERY__max_reports_per_account_per_hour of them for the queries of
 one account
@@ -71,12 +75,25 @@ FORGET__seconds = 24 * HOUR
 VALUE__redacted = "<redacted>"
 VALUE__encrypted = "<encrypted>"
 LITERAL__encrypted = "#'<encrypted>'"
+EMAIL__shown = "<e-mail address>"
+ACCOUNT__email_id = "an account whose id is an e-mail address (not shown)"
+# A value of the request's parameters shorter than this is not looked for in a report's text: it would replace parts of every word
+VALUE__min_hidden_length = 3
+# Nor a number shorter than this, which a line number of a procedure or a count in a message could be
+NUMBER__min_hidden_length = 6
+PARAMETER_KINDS__max_length = 4000
+# A failure's line in a report: PostgreSQL's first line with its SQLSTATE, the names and the procedure frames it was raised in
+OUTCOME__max_length = 600
 
 REGEX__procedure_call = re.compile(r'\s*SELECT\s+\*\s+FROM\s+"([^"]+)"\s*\(', re.IGNORECASE)
 REGEX__procedure_name = re.compile(REGEX__dmbs_procedure_name)
 REGEX__source_system_unsafe = re.compile(r"[^a-z0-9-]+")
 # An encrypted literal, #'...' with '' for a quote, read from a #' in free text, where there is no SQL around it to tell which #' opens one
 REGEX__encrypted_literal = re.compile(r"#'(?:[^']|'')*'")
+# The query string of a URL in a message (Keycloak's and requests' errors put the email there): a URL, or what requests writes after "url: "
+REGEX__url_query = re.compile(r"((?:https?://|\burl: )[^\s?#'\"]*)\?[^\s'\")]*")
+# Anything shaped like an e-mail address
+REGEX__email = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+")
 
 
 def parse_threshold(raw) -> float:
@@ -233,6 +250,114 @@ def _without(text: str, values) -> str:
     return text
 
 
+def kind_of(value, sized: bool = True) -> str:
+    """
+    What a report says of a value in place of the value: its kind, and its size unless sized is False (a secret's)
+    """
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "text" + (", %d character%s" % (len(value), "" if len(value) == 1 else "s") if sized else "")
+    if isinstance(value, (bytes, bytearray)):
+        return "binary" + (", %d byte%s" % (len(value), "" if len(value) == 1 else "s") if sized else "")
+    if isinstance(value, (list, tuple)):
+        return "list" + (" of %d" % len(value) if sized else "")
+    if isinstance(value, dict):
+        return "object" + (" of %d key%s" % (len(value), "" if len(value) == 1 else "s") if sized else "")
+    return _printable(type(value).__name__)
+
+
+def parameter_kind(name, value, encrypted: bool = False) -> str:
+    # A parameter's kind as a report shows it: a secret's (SLOW_QUERY__redacted_key) without its size, a #parameter's, which the database
+    # only ever sees encrypted, saying so
+    if SLOW_QUERY__redacted_key.search(str(name)):
+        return "secret " + kind_of(value, sized=False)
+    return ("encrypted " if encrypted and value is not None else "") + kind_of(value)
+
+
+def parameter_kinds(parameters: dict, encrypted_names=()) -> str:
+    """
+    The parameters of a statement as a report shows them: each by its name, kind and size, never its value. encrypted_names: the #parameters,
+    which the database only ever sees encrypted, by their values as sent ({name: value}) or by their names only
+    """
+    parameters = parameters or {}
+    encrypted_names = encrypted_names or ()
+    known = isinstance(encrypted_names, dict)
+    entries = [(key, value, key in encrypted_names, True) for key, value in parameters.items()] + \
+        [(key, encrypted_names[key] if known else None, True, known) for key in encrypted_names if key not in parameters]
+    shown = []
+    length = 0
+    for idx, (key, value, encrypted, has_value) in enumerate(entries):
+        kind = parameter_kind(key, value, encrypted) if has_value else "secret" if SLOW_QUERY__redacted_key.search(str(key)) else "encrypted"
+        entry = _printable(str(key)) + " (" + kind + ")"
+        if length + len(entry) > PARAMETER_KINDS__max_length:
+            shown.append("and %d more" % (len(entries) - idx))
+            break
+        shown.append(entry)
+        length += len(entry) + 2
+    return ", ".join(shown)
+
+
+def parameter_values(value, values: set, depth: int = 0):
+    """
+    Adds to values every text in value (a request's parameters, at any depth) long enough to be looked for in a report's text (hide_values),
+    and every number long enough not to be a line number or a count, which a database error can quote as it quotes a text
+    """
+    if depth > VALUE__max_depth or value is None or isinstance(value, bool):
+        return
+    if isinstance(value, dict):
+        for inner in value.values():
+            parameter_values(inner, values, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for inner in value:
+            parameter_values(inner, values, depth + 1)
+    elif isinstance(value, str):
+        if len(value) >= VALUE__min_hidden_length:
+            values.add(value)
+    elif isinstance(value, (int, float)):
+        if len(str(value)) >= NUMBER__min_hidden_length:
+            values.add(str(value))
+
+
+def hide_values(text: str, values) -> str:
+    """
+    text with every value in values replaced by <redacted> where it stands as a word of its own: not inside a longer word or number, so that
+    a parameter "user" leaves relation "user_account" as it is. The longest first
+    """
+    if not values or not isinstance(text, str):
+        return text
+    for value in sorted(values, key=len, reverse=True):
+        if value in text:
+            text = re.sub(r"(?<![\w.@-])" + re.escape(value) + r"(?![\w@-])", VALUE__redacted, text)
+    return text
+
+
+def report_text(text: str) -> str:
+    """
+    Any text of a report, as the last step: without the query string of a URL and without anything shaped like an e-mail address
+    """
+    if not isinstance(text, str):
+        return text
+    return REGEX__email.sub(EMAIL__shown, REGEX__url_query.sub(r"\1?" + VALUE__redacted, text))
+
+
+def account_text(account_id) -> str:
+    """
+    The account as a report names it: by its id, which is a random UUID for every account but JAAQL's own roles and one made with a role of
+    its choosing (attach_as); an id that is an e-mail address is not shown
+    """
+    if account_id is None:
+        return "-"
+    account = _printable(str(account_id))
+    return ACCOUNT__email_id if "@" in account else account
+
+
 class Label:
     """
     What a query is, for the report and for Sentinel's cooldown: <kind>:<name>, or for /execute <kind>:<ref> for the compiled query that
@@ -254,7 +379,7 @@ class Measurement:
         self.label = label
         self.application = application
         self.database = database
-        # (query key, statement text as sent with its :parameters, {parameter: value}, names of the #parameters, seconds)
+        # (query key, statement text as sent with its :parameters, {parameter: value}, {#parameter: value as sent} (or their names), seconds)
         self.statements = []
         self.end_seconds = 0.0
         self.ended_with = None
@@ -563,52 +688,54 @@ def _collect(value, secrets: set, depth: int):
         secrets.add(str(value))
 
 
-def _secrets_of(measurement: Measurement) -> set:
+def _hidden_of(measurement: Measurement) -> (set, set):
+    # What the report's text never shows: the values of the person the request handles and of its secrets, wherever they stand, and the
+    # values of its parameters where they stand as words of their own (hide_values)
     secrets = set(measurement.scope.personal)
+    values = set()
     for statement in measurement.statements:
         _redacted(statement[2] or {}, secrets)
-    return secrets
+        parameter_values(statement[2] or {}, values)
+        if isinstance(statement[3], dict):
+            parameter_values(statement[3], values)
+    return secrets, values
 
 
-def _outcome(failure, secrets: set) -> str:
-    if failure is None:
-        return "completed"
+def _hidden(text: str, secrets: set, values: set) -> str:
+    return report_text(hide_values(_without(text, secrets), values))
+
+
+def failure_line(failure) -> str:
+    """
+    The first line of what a failure says, as JAAQL's log says it: a database error by logged_errors' line (PostgreSQL's first line, its
+    SQLSTATE and where, never its DETAIL, HINT, QUERY or CONTEXT, nor a handled error's messages), anything else by its message's first line,
+    with the text of every encrypted literal it quotes masked
+    """
+    described = logged_errors.described(failure)
+    if described is not None:
+        return described
     message = getattr(failure, "message", None)
+    if isinstance(message, dict):
+        # A dict query's wrapper, {error, set, query, parameters}: the error only
+        message = message.get("error")
     if message is None:
         message = str(failure)
     elif not isinstance(message, str):
         message = json.dumps(message, default=str)
-    lines = str(message).strip().splitlines()
+    lines = [line for line in str(message).strip().splitlines() if line.strip()]
     # An error can quote the statement as the request wrote it, encrypted literals and all
-    first = _masked(lines[0]) if lines else ""
-    # A database error can quote the value it refused, which may be one the parameters show as <redacted>
-    for secret in sorted(secrets, key=len, reverse=True):
-        first = first.replace(secret, VALUE__redacted)
-    return "failed - " + type(failure).__name__ + ": " + first[:200]
+    return _masked(lines[0].strip()) if lines else ""
 
 
-def _value(key: str, value, encrypted: bool, personal=()) -> str:
-    if SLOW_QUERY__redacted_key.search(key):
-        return json.dumps(VALUE__redacted)
-    if encrypted:
-        return json.dumps(VALUE__encrypted)
-    value = _redacted(value, set())
-    if personal:
-        value = _masked_strings(value, lambda text: _without(text, personal))
-    try:
-        rendered = json.dumps(value, default=str, ensure_ascii=False)
-    except Exception:
-        rendered = json.dumps(str(value), ensure_ascii=False)
-    return rendered if len(rendered) <= VALUE__max_length else rendered[:VALUE__max_length] + "..."
+def _outcome(failure, secrets: set, values: set = frozenset()) -> str:
+    if failure is None:
+        return "completed"
+    return "failed - " + type(failure).__name__ + ": " + _hidden(failure_line(failure), secrets, values)[:OUTCOME__max_length]
 
 
-def _parameters(parameters: dict, encrypted_names, personal=()) -> str:
-    entries = [(key, value, False) for key, value in (parameters or {}).items()] + [(key, None, True) for key in (encrypted_names or ())]
-    if len(entries) == 0:
-        return ""
-    block = "\tParameters:\n\t{\n" + ",\n".join("\t\t" + json.dumps(str(key), ensure_ascii=False) + ": " +
-                                               _value(str(key), value, encrypted, personal) for key, value, encrypted in entries) + "\n\t}\n"
-    return block if len(block) <= PARAMETERS__max_length else block[:PARAMETERS__max_length] + "\n\t[parameters truncated]\n"
+def _parameters(parameters: dict, encrypted_names) -> str:
+    kinds = parameter_kinds(parameters, encrypted_names)
+    return "\tParameters, values not shown: " + kinds + "\n" if kinds else ""
 
 
 def _statement_text(text) -> str:
@@ -629,12 +756,13 @@ def stacktrace_of(measurement: Measurement, total: float, label: str, applicatio
         so_far = ""
     else:
         route = "Route: " + _printable(_where(scope)) + " on " + (_public_url or _host)
-        account = " | account: " + (str(scope.account_id) if scope.account_id is not None else "-")
+        account = " | account: " + account_text(scope.account_id)
         so_far = "; request time so far " + _seconds(time.perf_counter() - scope.started)
+    secrets, values = _hidden_of(measurement)
     lines = [
         "Slow query: " + _seconds(total) + ", over the %g s threshold" % THRESHOLD_SECONDS,
         "Query: " + label,
-        "Outcome: " + _outcome(measurement.failure, _secrets_of(measurement)),
+        "Outcome: " + _outcome(measurement.failure, secrets, values),
         route,
         "Application: " + _printable(application or "-") + " | database: " + (measurement.database or "-") + account,
         "At: " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") + " | JAAQL " + VERSION + " | worker pid " + str(os.getpid()),
@@ -651,7 +779,7 @@ def stacktrace_of(measurement: Measurement, total: float, label: str, applicatio
         ref = _ref_of(measurement.label, query_key)
         text += "\nStatement %d of %d | query key %s%s | %s\n" % (idx + 1, len(statements), query_key,
                                                                  "" if ref is None else ", compiled query " + _printable(ref), _seconds(seconds))
-        text += _statement_text(statement_text) + _parameters(parameters, encrypted_names, scope.personal)
+        text += _statement_text(statement_text) + _parameters(parameters, encrypted_names)
     if len(statements) > STATEMENTS__max_listed:
         rest = statements[STATEMENTS__max_listed:]
         text += "\n... and %d more statements, %s together\n" % (len(rest), _seconds(sum(statement[4] for statement in rest)))
@@ -670,14 +798,14 @@ def payload_of(measurement: Measurement, total: float, label: str, application: 
     # Exactly the keys Sentinel's ingest route binds, all of them: it refuses a report with any other key
     user_agent = measurement.scope.user_agent
     return {
-        "location": _location(measurement.scope)[:LOCATION__max_length],
+        "location": report_text(_location(measurement.scope))[:LOCATION__max_length],
         "source_file": source_file_of(label),
-        "error_condensed": condensed_of(total, short_label(label), measurement),
+        "error_condensed": report_text(condensed_of(total, short_label(label), measurement))[:ERROR_CONDENSED__max_length],
         "file_line_number": None,
         "file_col_number": None,
         "version": ("JAAQL " + VERSION)[:VERSION__max_length],
         "source_system": source_system_of(application),
-        "stacktrace": stacktrace_of(measurement, total, label, application, repeats),
+        "stacktrace": report_text(stacktrace_of(measurement, total, label, application, repeats)),
         # Encrypted at rest by Sentinel, which encodes ASCII only
         "user_agent": _ascii(user_agent)[:USER_AGENT__max_length] if user_agent else "JAAQL/" + VERSION,
     }

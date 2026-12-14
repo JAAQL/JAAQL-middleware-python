@@ -514,7 +514,9 @@ def take_away(cursor, rule: str, passes: int = SECURE__passes) -> (list, list, d
 def report_to_sentinel(source: str, condensed: str, lines: list):
     """
     One report to Sentinel, where the box reports to one (SENTINEL_URL), through the sender every other report of JAAQL's goes through:
-    source is jaaql-closed@ or jaaql-opened@ and the box's host, so Sentinel files a closure, its reminders and its end each under one name
+    source is jaaql-closed@ or jaaql-opened@ and the box's host, so Sentinel files a closure, its reminders and its end each under one name.
+    The lines are the ones the box prints, which name roles, rights and statements, never a value; anything in them shaped like an e-mail
+    address (a role an account was made with, attach_as) and the query string of a URL are left out (slow_queries.report_text)
     """
     from jaaql.constants import VERSION
     from jaaql.utilities import sentinel, slow_queries, server_errors
@@ -525,12 +527,12 @@ def report_to_sentinel(source: str, condensed: str, lines: list):
     sentinel.send({
         "location": (slow_queries._public_url or slow_queries._host)[:server_errors.LOCATION__max_length],
         "source_file": (source + slow_queries._host[:slow_queries.SOURCE_FILE__max_host_length])[:server_errors.SOURCE_FILE__max_length],
-        "error_condensed": ascii_line(condensed)[:server_errors.ERROR_CONDENSED__max_length],
+        "error_condensed": slow_queries.report_text(ascii_line(condensed))[:server_errors.ERROR_CONDENSED__max_length],
         "file_line_number": None,
         "file_col_number": None,
         "version": ("JAAQL " + VERSION)[:server_errors.VERSION__max_length],
         "source_system": slow_queries.source_system_of(server_errors._box_application()),
-        "stacktrace": "\n".join(lines)[:server_errors.STACKTRACE__max_length],
+        "stacktrace": slow_queries.report_text("\n".join(lines))[:server_errors.STACKTRACE__max_length],
         "user_agent": "JAAQL/" + VERSION,
     })
 
