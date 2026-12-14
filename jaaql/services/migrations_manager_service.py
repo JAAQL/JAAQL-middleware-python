@@ -2,7 +2,7 @@ import os
 import re
 import subprocess
 
-from jaaql.utilities.utils import load_config, get_base_url, await_jaaql_installation, await_jaaql_bootup
+from jaaql.utilities.utils import load_config, get_base_url, await_jaaql_installation, await_jaaql_bootup, run_internal_service
 from jaaql.constants import ENDPOINT__install, VAULT_KEY__super_local_access_key, ENDPOINT__execute_migrations, \
     PORT__mms, ENVIRON__JAAQL__SUPER_BYPASS_KEY, VAULT_KEY__super_db_password, VAULT_KEY__jaaql_password, \
     USERNAME__superuser, USERNAME__super_db, DB__postgres
@@ -644,4 +644,4 @@ def bootup(vault_key, is_gunicorn: bool = False, install_on_bootup: bool = True)
         _run_app_migrations(base_url, bypass_header)
         flask_app = create_app()
         print("Created migration manager app host, running flask", file=sys.stderr)
-        flask_app.run(port=PORT__mms, host="0.0.0.0", threaded=True)
+        run_internal_service(flask_app, PORT__mms)

@@ -4,7 +4,7 @@
 #   sh nginx_site.sh <site file>
 #
 # from the box's environment: SERVER_ADDRESS, IS_HTTPS, IS_HTTPS_WILDCARD, SELF_CERTIFICATES, HSTS_PRELOAD, NO_CACHING, SENTINEL_URL,
-# ALLOW_UNSAFE_INLINE_SCRIPTS, ALLOW_UNLIMITED_REQUESTS, IS_FROZEN, INSTALL_PATH and JAAQL_DEV_UNSAFE_POSTGRES. It writes two servers on
+# ALLOW_UNSAFE_INLINE_SCRIPTS, ALLOW_UNLIMITED_REQUESTS, INSTALL_PATH and JAAQL_DEV_UNSAFE_POSTGRES. It writes two servers on
 # port 80, the site's (server_name SERVER_ADDRESS) and one for 127.0.0.1 and localhost, which in Certbot's layout (the site's server keeps
 # only its TLS listens) is nginx's default server for plain HTTP, whatever Host a request sends. set_web_config later replaces each
 # server's section from its charset line on with the application's nginx.config (jaaql/mvc/model.py, _merge_web_config); what comes before
@@ -78,7 +78,7 @@ write_limit() {
   fi
 }
 
-# JAAQL's /api/ location, the same in both servers but for the site's IS_FROZEN line
+# JAAQL's /api/ location, the same in both servers
 write_api_location() {
   echo "    location /api/ {" >> $SITE_FILE
   write_limit "jaaqllimit burst=10 delay=7"
@@ -88,20 +88,31 @@ write_api_location() {
   echo "        proxy_set_header X-Forwarded-Proto \$scheme;" >> $SITE_FILE
   echo "        proxy_set_header Host              \$http_host;" >> $SITE_FILE
   echo "        proxy_set_header X-JAAQL-Peer      \$jaaql_peer;" >> $SITE_FILE
-  if [ "$1" = "site" ] && [ "$IS_FROZEN" = "TRUE" ] ; then
-    echo "        return 503;"
-  fi
   echo "    }" >> $SITE_FILE
+}
+
+# A frozen box (/internal/freeze, or started with IS_FROZEN=TRUE) answers every caller but the box itself 503, the site's pages and JAAQL
+# alike, in both servers, until /internal/defrost: nginx looks for the file INSTALL_PATH/frozen at each request, so freezing and
+# defrosting need no change to this file and no reload, and the rule sits before each server's charset, where set_web_config leaves it.
+# The box's own tools (/internal/frozen and /internal/defrost among them), its cron and the rendering of documents go on as before.
+# write_password_login_rule writes it after the refusal of X-JAAQL-Peer and before the password log-in's rewrite, which ends nginx's
+# server rules, so that the anonymous log-in is frozen too
+write_frozen_rule() {
+  echo "    set \$jaaql_frozen \"\";" >> $SITE_FILE
+  echo "    if (-f $INSTALL_PATH/frozen) { set \$jaaql_frozen \"frozen \$jaaql_peer\"; }" >> $SITE_FILE
+  echo "    if (\$jaaql_frozen = \"frozen outside\") { return 503; }" >> $SITE_FILE
 }
 
 # JAAQL's password log-in (/api/oauth/token and /api/oauth/cookie) answers only the box itself. From anywhere else /api/oauth/token is
 # refused and /api/oauth/cookie logs in as the anonymous account whatever its body says, which is the log-in BATON's public frames send
 # (PUBLIC_CREDENTIALS in BATON.jaaql.ts, PASSWORD__anonymous in jaaql/constants.py), so no password sent from the internet is ever checked:
 # no api_key and no JAAQL_ACCEPTANCE_PASSWORD. A request that sends X-JAAQL-Peer, the verdict nginx gives JAAQL, is refused before
-# anything else. The rule sits before each server's charset, as set_web_config replaces a server from its charset on with the
-# application's nginx.config, and matches the normalised $uri, so no encoding, dot segment or doubled slash gets past it
+# anything else, and a frozen box's 503 comes next (write_frozen_rule). The rule sits before each server's charset, as set_web_config
+# replaces a server from its charset on with the application's nginx.config, and matches the normalised $uri, so no encoding, dot segment
+# or doubled slash gets past it
 write_password_login_rule() {
   echo "    if (\$http_x_jaaql_peer) { return 400; }" >> $SITE_FILE
+  write_frozen_rule
   echo "    if (\$jaaql_password_login = refuse) { return 403; }" >> $SITE_FILE
   echo "    if (\$jaaql_password_login = anonymous) { rewrite ^ /__jaaql_anonymous_login__? last; }" >> $SITE_FILE
   echo "    location = /__jaaql_anonymous_login__ {" >> $SITE_FILE
@@ -176,11 +187,8 @@ echo "    root $INSTALL_PATH/www;" >> $SITE_FILE
 echo "    index index.html;" >> $SITE_FILE
 echo "    location / {" >> $SITE_FILE
 write_limit "httplimit burst=24 delay=16"
-if [ "$IS_FROZEN" = "TRUE" ] ; then
-  echo "        return 503;"
-fi
 echo "    }" >> $SITE_FILE
-write_api_location site
+write_api_location
 if [ "$IS_HTTPS_WILDCARD" = "TRUE" ] || [ "$SELF_CERTIFICATES" = "TRUE" ]; then
   echo "    # listen 443 ssl http2;" >> $SITE_FILE
 fi

@@ -436,6 +436,39 @@ class TestTheEntrypointWritesTheSite(unittest.TestCase):
         self.assertNotIn("limit_req", text)
         self.assertEqual(4, text.count("proxy_set_header X-JAAQL-Peer      $jaaql_peer;"))
 
+    def test_a_frozen_box_is_decided_before_the_charset_in_both_servers_and_kept_by_set_web_config(self):
+        # The flag file INSTALL_PATH/frozen and the verdict: every caller but the box is answered 503 while the file is there, in the
+        # site's server and the localhost server alike. Up to 5.3.39 /internal/freeze wrote return 503 after the charset line, where
+        # set_web_config replaces it, when it found its markers at all (it did not: 500), and IS_FROZEN's 503 was echoed to the log
+        rule = ('    set $jaaql_frozen "";\n'
+                '    if (-f /JAAQL-middleware-python/frozen) { set $jaaql_frozen "frozen $jaaql_peer"; }\n'
+                '    if ($jaaql_frozen = "frozen outside") { return 503; }\n')
+        for environ in [{}, {"IS_HTTPS": "TRUE"}, {"IS_FROZEN": "TRUE"}, {"ALLOW_UNLIMITED_REQUESTS": "TRUE"},
+                        {"JAAQL_DEV_UNSAFE_POSTGRES": "TRUE", "SERVER_ADDRESS": "_", "NO_CACHING": "TRUE"}]:
+            with self.subTest(environ=environ):
+                text = site_config(**environ)
+                for written in [text, merged(text)]:
+                    for server in servers(written)[:2]:
+                        self.assertEqual(1, server.count(rule))
+                        self.assertLess(server.index("    if ($http_x_jaaql_peer) { return 400; }\n"), server.index(rule))
+                        self.assertLess(server.index(rule), server.index("    if ($jaaql_password_login = refuse) { return 403; }"))
+                        self.assertLess(server.index(rule), server.index("    charset UTF-8;"))
+                    self.assertNotIn("return 503", written.replace(rule, ""))
+                    self.assertNotIn("IS_FROZEN", written)
+
+    def test_is_frozen_writes_nothing_to_the_log_that_was_meant_for_the_file(self):
+        # TGhxL8B9: IS_FROZEN=TRUE echoed "return 503;" twice to the container's output instead of into jaaql.conf. The entrypoint now
+        # makes the flag file instead (test_internal_services), and nginx_site.sh no longer reads IS_FROZEN
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "jaaql.conf")
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "INSTALL_PATH": INSTALL_PATH, "SERVER_ADDRESS": SITE, "IS_FROZEN": "TRUE"}
+            printed = subprocess.run(["sh", SITE_SCRIPT, path], env=env, check=True, capture_output=True, text=True).stdout
+        self.assertNotIn("503", printed)
+        if ENTRYPOINT is not None:
+            with open(ENTRYPOINT, encoding="utf-8") as f:
+                self.assertIn('if [ "$(echo "$IS_FROZEN" | tr \'[:lower:]\' \'[:upper:]\')" = "TRUE" ] ; then\n'
+                              '  echo "Starting frozen (IS_FROZEN=TRUE)"\n  touch $INSTALL_PATH/frozen\nfi\n', f.read())
+
 
 class Echo(http.server.BaseHTTPRequestHandler):
     # Stands in for JAAQL on its unix socket: answers what nginx sent it
@@ -695,6 +728,37 @@ class TestNginxDecidesTheBox(unittest.TestCase):
         # Sentinel's own ingest location passes the verdict too
         self.assertEqual("/sentinel/reporting/error", self.assert_peer("box", "127.0.0.1", path="/api/sentinel/reporting/error")["path"])
         self.assert_peer("outside", "127.0.0.2", path="/api/sentinel/reporting/error")
+
+    def test_a_frozen_box_answers_only_itself(self):
+        # The file INSTALL_PATH/frozen, as /internal/freeze makes it, read by nginx at each request: no reload either way
+        flag = os.path.join(self.directory, "frozen")
+        for label, text in [("before set_web_config", self.site()), ("after set_web_config", merged(self.site(), install_path=self.directory))]:
+            with self.subTest(label):
+                self.serve(text)
+                self.assert_peer("outside", "127.0.0.2")
+                open(flag, "w").close()
+                try:
+                    for host in [SITE, "localhost", "127.0.0.1", "203.0.113.20", None]:
+                        for path, method, body in [("/", "GET", None), ("/index.html", "GET", None), ("/api/internal/is-alive", "GET", None),
+                                                   ("/api/internal/frozen", "GET", None), ("/api/internal/defrost", "POST", "{}"),
+                                                   ("/api/oauth/cookie", "POST", self.PASSWORD), ("/api/oauth/token", "POST", self.PASSWORD)]:
+                            with self.subTest(label, host=host, path=path):
+                                self.assertEqual((503, None), self.send("127.0.0.2", path=path, host=host, method=method, body=body))
+                    # Never counted against the rate limits either: nginx answers before it counts
+                    self.assertEqual({503}, set(self.statuses("127.0.0.2", 60)[0]))
+                    self.assertEqual((400, None), self.send("127.0.0.2", headers={"X-JAAQL-Peer": "box"}))
+                    for source in self.box_sources():
+                        for host in [SITE, "localhost"]:
+                            with self.subTest(label, source=source, host=host):
+                                self.assertEqual("/internal/frozen", self.assert_peer("box", source, host=host, path="/api/internal/frozen")["path"])
+                                self.assertEqual("/internal/defrost", self.assert_peer("box", source, host=host, path="/api/internal/defrost",
+                                                                                       method="POST", body="{}")["path"])
+                                self.assertEqual(200, self.send(source, host=host, path="/index.html")[0])
+                finally:
+                    os.remove(flag)
+                time.sleep(0.5)
+                self.assert_peer("outside", "127.0.0.2")
+                self.assert_peer("outside", "127.0.0.2", host="localhost")
 
     def test_an_application_s_real_ip_setting_changes_nothing(self):
         for label, app_config in {"in the server": REAL_IP_IN_THE_SERVER, "in /api/": REAL_IP_IN_THE_LOCATION,

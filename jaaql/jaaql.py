@@ -6,7 +6,6 @@ import pkgutil
 from jaaql.openapi.swagger_documentation import produce_all_documentation
 from jaaql.email.email_manager_service import create_flask_app as create_email_service_app
 from jaaql.services.migrations_manager_service import bootup
-from jaaql.services.shared_var_service import bootup as shared_var_bootup
 from typing import List
 from jaaql.utilities.options import parse_options, Option, OPT_KEY__profiling
 import sys
@@ -81,7 +80,6 @@ def create_app(override_config_path: str = None, controllers: [JAAQLControllerIn
     if not is_gunicorn:
         threading.Thread(target=create_email_service_app, args=[DEFAULT_VAULT_KEY], daemon=True).start()
         threading.Thread(target=bootup, args=[DEFAULT_VAULT_KEY, False], daemon=True).start()
-        threading.Thread(target=shared_var_bootup, daemon=True).start()
 
     if is_gunicorn:
         vault_key = os.environ.get(ENVIRON__vault_key)

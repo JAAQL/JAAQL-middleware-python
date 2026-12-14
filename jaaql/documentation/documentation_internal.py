@@ -158,7 +158,9 @@ DOCUMENTATION__freeze = SwaggerDocumentation(
     methods=[
         SwaggerMethod(
             name="Freeze JAAQL",
-            description="Allows only requests from local IP addresses or super user",
+            description="From now on the container's nginx answers every caller but the box itself 503 (the site's pages and JAAQL "
+                        "alike), until defrosted; it holds across a restart of gunicorn or of the container. A superuser only, in a "
+                        "container only; 422 when the box is frozen already",
             method=REST__POST
         )
     ]
@@ -168,7 +170,7 @@ DOCUMENTATION__defrost = SwaggerDocumentation(
     tags="Freeze",
     methods=SwaggerMethod(
         name="Defrost JAAQL",
-        description="Allows all requests again",
+        description="Serves every caller again. A superuser only, in a container only; 422 when the box is not frozen",
         method=REST__POST
     )
 )
@@ -178,7 +180,7 @@ DOCUMENTATION__check_frozen = SwaggerDocumentation(
     security=False,
     methods=SwaggerMethod(
         name="Check Frozen",
-        description="Allows only requests from local IP addresses or super user",
+        description="true while the box is frozen, false otherwise. While it is frozen only the box itself is answered",
         method=REST__GET
     )
 )

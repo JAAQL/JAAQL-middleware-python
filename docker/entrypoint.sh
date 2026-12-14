@@ -341,14 +341,19 @@ else
   ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 fi
 
-service cron start
-
+# The container's cron table is written whole under another name and moved into place in one step, and cron is started only once every
+# table it reads is written (below, after root's crontab). cron sees a changed table by its modification time, in whole seconds: up to
+# JAAQL 5.3.39 cron was started first and this file was written in two steps, and a cron that read it between the two, within the same
+# second, kept the first line for the life of the container, so the nightly purge never ran (the Sentinel box, from 23 November 2026).
+# This cron (Debian's) looks for changed tables by itself every minute; "service cron reload" did nothing
 CRON_FILE=/etc/cron.d/jaaql_cron
-echo "* * * * * root curl -fsS --retry 3 --max-time 20 http://127.0.0.1/api/cron >/dev/null 2>&1" > "$CRON_FILE"
-# Nightly: records of the audit trail older than 24 months and the rows of its retention rules (docker/audit_purge.sh)
-echo "17 3 * * * root sh $INSTALL_PATH/docker/audit_purge.sh >> $INSTALL_PATH/log/audit_purge.log 2>&1" >> "$CRON_FILE"
-chmod 0644 "$CRON_FILE"
-service cron reload
+{
+  echo "* * * * * root curl -fsS --retry 3 --max-time 20 http://127.0.0.1/api/cron >/dev/null 2>&1"
+  # Nightly: records of the audit trail older than 24 months and the rows of its retention rules (docker/audit_purge.sh)
+  echo "17 3 * * * root sh $INSTALL_PATH/docker/audit_purge.sh >> $INSTALL_PATH/log/audit_purge.log 2>&1"
+} > /etc/jaaql_cron.new
+chmod 0644 /etc/jaaql_cron.new
+mv -f /etc/jaaql_cron.new "$CRON_FILE"
 
 # We expect a backup here
 if [ -z "${IS_RESTORING}" ]; then
@@ -403,14 +408,12 @@ fi
 LOG_FILE=$INSTALL_PATH/log/gunicorn.log
 LOG_FILE_EMAILS=$INSTALL_PATH/log/mail_service.log
 LOG_FILE_MIGRATIONS=$INSTALL_PATH/log/migration_service.log
-LOG_FILE_SHARED_VAR_SERVICE=$INSTALL_PATH/log/shared_var_service.log
 ACCESS_LOG_FILE=$INSTALL_PATH/log/gunicorn_access.log
 
 if [ "$LOG_TO_OUTPUT" = "TRUE" ] ; then
   LOG_FILE='-'
   LOG_FILE_EMAILS=/dev/stdout
   LOG_FILE_MIGRATIONS=/dev/stdout
-  LOG_FILE_SHARED_VAR_SERVICE=/dev/stdout
   ln -sf /dev/stdout /var/log/nginx/access.log && ln -sf /dev/stderr /var/log/nginx/error.log
 fi
 
@@ -433,6 +436,15 @@ fi
 if [ "$DO_OVERWRITE" = "TRUE" ] ; then
   echo "Writing nginx config file"
   SERVER_ADDRESS="$SERVER_ADDRESS" sh $INSTALL_PATH/docker/nginx_site.sh $SITE_FILE
+fi
+
+# A box started with IS_FROZEN=TRUE is frozen from its first request: nginx answers every caller but the box itself 503 while
+# $INSTALL_PATH/frozen exists (docker/nginx_site.sh), until /internal/defrost removes it. The file is in the container, so a frozen box
+# stays frozen when the container or gunicorn restarts, and a new container starts unfrozen unless it is given IS_FROZEN=TRUE; a container
+# given IS_FROZEN=TRUE is frozen again at each of its starts, also after a defrost
+if [ "$(echo "$IS_FROZEN" | tr '[:lower:]' '[:upper:]')" = "TRUE" ] ; then
+  echo "Starting frozen (IS_FROZEN=TRUE)"
+  touch $INSTALL_PATH/frozen
 fi
 
 SERVER_PROTOCOL="http:\/\/"
@@ -589,6 +601,10 @@ if [ "$IS_HTTPS" = "TRUE" ] ; then
   fi
 fi
 
+# Every cron table is written: the container's (/etc/cron.d/jaaql_cron, above) and root's (TZ, PATH and Certbot's renewal), so cron's
+# first read of them is whole
+service cron start
+
 cd $INSTALL_PATH
 export PYTHONPATH=.
 
@@ -596,6 +612,8 @@ if [ "$JAAQL_DEBUGGING" = "TRUE" ] ; then
   export PYTHONUNBUFFERED=TRUE
 fi
 
+# JAAQL's own services beside gunicorn, the email service (port 6061) and the migrations manager (port 6062), listen on 127.0.0.1 only
+# (jaaql/utilities/utils.py, run_internal_service), and the email service takes a message only with the box's super bypass key
 if [ "$SKIP_EMAIL_SERVICE" = "TRUE" ]; then
 	echo "Skipping email service (SKIP_EMAIL_SERVICE=TRUE)"
 elif [ -f /pki/ca.cert.pem ]; then
@@ -605,7 +623,6 @@ else
 	$PY_PATH /JAAQL-middleware-python/jaaql/email/patch_ems.py > $LOG_FILE_EMAILS 2>&1 &
 fi
 $PY_PATH /JAAQL-middleware-python/jaaql/services/patch_mms.py > $LOG_FILE_MIGRATIONS 2>&1 &
-$PY_PATH /JAAQL-middleware-python/jaaql/services/patch_shared_var_service.py > $LOG_FILE_SHARED_VAR_SERVICE 2>&1 &
 
 echo "from jaaql.patch import monkey_patch" >> wsgi_patch.py
 echo "monkey_patch()" >> wsgi_patch.py

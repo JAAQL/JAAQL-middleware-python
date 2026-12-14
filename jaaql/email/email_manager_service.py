@@ -1,3 +1,4 @@
+import hmac
 import os
 import traceback
 import uuid
@@ -13,7 +14,9 @@ from selenium.webdriver.support.wait import WebDriverWait
 from jaaql.constants import *
 from urllib.parse import quote
 from jaaql.exceptions.http_status_exception import HttpStatusException
-from jaaql.utilities.utils import load_config, await_jaaql_installation, get_jaaql_connection
+from jaaql.utilities.utils import load_config, await_jaaql_installation, get_jaaql_connection, run_internal_service
+from jaaql.utilities.bootstrap_secrets import get_or_seed_vault_secret
+from monitor.main import HEADER__security_bypass
 from jaaql.utilities.utils_no_project_imports import check_allowable_file_path, time_delta_ms
 from email.utils import formatdate, make_msgid, formataddr
 from smtplib import SMTP, SMTPException, SMTPAuthenticationError
@@ -47,6 +50,7 @@ ATTR__finished_request_success = "data-jaaql-finished-request-success"
 
 ERR__email_not_found = "Email account not found with name '%s'"
 ERR__invalid_call_to_internal_email_service = "Invalid call to internal email service"
+ERR__email_service_key = "The email service takes a message only with the box's super bypass key"
 ERR__attachment_timeout = "Could not send email! Attachment took too long to render!"
 ERR__attachment_timeout_render = "Could not send email! Attachment timed out whilst rendering!"
 ERR__attachment_error = "Could not send email! Attachment rendering received error: '%s'"
@@ -1139,12 +1143,22 @@ class EmailManagerService:
         self.get_dispatcher_queue_from_key(dispatcher_key).put(email)
 
 
-def create_app(ems: EmailManagerService):
+def holds_the_service_key(given: str | None, service_key: str) -> bool:
+    return given is not None and len(service_key) != 0 and hmac.compare_digest(given.encode(), service_key.encode())
+
+
+def create_app(ems: EmailManagerService, service_key: str):
+    # The service listens on the loopback only (run_internal_service). On a box the container has the host's network, so every process on
+    # the host reaches that loopback: a message is taken only with the box's super bypass key, which JAAQL's workers send
+    # (EmailManager._send_email) and which is in the vault, readable by root on the box only. The is-alive check needs nothing
 
     app = Flask(__name__, instance_relative_config=True)
 
     @app.route(ENDPOINT__send_email, methods=["POST"])
     def send_email():
+        if not holds_the_service_key(request.headers.get(HEADER__security_bypass), service_key):
+            return jsonify(ERR__email_service_key), HTTPStatus.UNAUTHORIZED
+
         ems.send_email(Email.deserialize(request.json))
 
         return jsonify("OK")
@@ -1163,6 +1177,10 @@ def create_flask_app(vault_key=None, is_gunicorn: bool = False):
     jaaql_lookup_connection = get_jaaql_connection(config, vault)
     db_crypt_key = vault.get_obj(VAULT_KEY__db_crypt_key).encode(ENCODING__ascii)
 
-    flask_app = create_app(EmailManagerService(jaaql_lookup_connection, db_crypt_key, is_gunicorn))
+    # The key JAAQL's workers hold (BaseJAAQLModel.local_super_access_key): the vault's in a container, the fixed one outside it
+    service_key = get_or_seed_vault_secret(vault, VAULT_KEY__super_local_access_key, ENVIRON__JAAQL__SUPER_BYPASS_KEY,
+                                           generate_if_missing=True) if is_gunicorn else "00000-00000"
+
+    flask_app = create_app(EmailManagerService(jaaql_lookup_connection, db_crypt_key, is_gunicorn), service_key)
     print("Created email manager app host, running flask", file=sys.stderr)
-    flask_app.run(port=PORT__ems, host="0.0.0.0", threaded=True)
+    run_internal_service(flask_app, PORT__ems)

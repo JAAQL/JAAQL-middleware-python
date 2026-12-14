@@ -1,12 +1,15 @@
 import re
 
 from typing import Callable
-from jaaql.email.email_manager_service import Email
+from jaaql.email.email_manager_service import Email, ERR__email_service_key
+from http import HTTPStatus
+from monitor.main import HEADER__security_bypass
 import requests
 from jaaql.exceptions.http_status_exception import HttpStatusException
 from jaaql.constants import *
 from urllib.parse import quote
 from jaaql.utilities.utils_no_project_imports import load_template
+from jaaql.utilities.utils import internal_service_url
 from typing import Optional
 from jaaql.mvc.handmade_queries import *
 
@@ -33,11 +36,17 @@ ERR__expected_parameters = "Email parameters were expected"
 
 class EmailManager:
 
-    def __init__(self, is_container: bool):
+    def __init__(self, is_container: bool, service_key: str = None):
         self.is_container = is_container
+        # The box's super bypass key, which the email service asks for (jaaql/email/email_manager_service.py, create_app)
+        self.service_key = service_key
 
     def _send_email(self, email: Email):
-        requests.post("http://127.0.0.1:" + str(PORT__ems) + ENDPOINT__send_email, json=email.repr_json())
+        res = requests.post(internal_service_url(PORT__ems) + ENDPOINT__send_email, json=email.repr_json(),
+                            headers={HEADER__security_bypass: self.service_key or ""})
+        if res.status_code == HTTPStatus.UNAUTHORIZED:
+            # Never silent: the message was not sent
+            raise Exception(ERR__email_service_key + ", and refused the key this process holds")
 
     @staticmethod
     def uri_encode_replace(val):

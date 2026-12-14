@@ -408,8 +408,18 @@ class TestUpgradeOfJaaqlDatabase(JaaqlDatabaseCase):
                                                                     "aclexplode(p.proacl) a WHERE p.proname = "
                                                                     "'configure_database_for_use_with_jaaql'").fetchone()[0]))
         self.assertEqual(["search_path=pg_catalog, public, pg_temp"], rows[1][2])
-        for call in ["dblink_exec(", "quote_ident(", "audit_trail_install_script(", "does_user_own_this_database("]:
+        for call in ["dblink_exec(", "quote_ident(", "audit_trail_install_script(", "does_user_own_this_database(", "replace("]:
             self.assertEqual(source.count(call), source.count("public." + call) + source.count("pg_catalog." + call), call)
+        # dblink is given the database in one connection string, made once, the name single-quoted with a backslash and a single quote in
+        # it escaped by a backslash, as libpq reads a value (it was 'dbname=' || database)
+        with open(join(SCRIPTS, "configure_database_for_use_with_jaaql.sql"), encoding="utf-8") as f:
+            declared = [line.strip() for line in f if line.strip().startswith("connection_string text := ")]
+        self.assertEqual([r"connection_string text := 'dbname=''' || pg_catalog.replace(pg_catalog.replace(database, E'\\', E'\\\\'), "
+                          r"E'\'', E'\\\'') || '''';"], declared)
+        self.assertIn(declared[0], source)
+        self.assertNotIn("'dbname=' ||", source)
+        self.assertEqual(23, source.count("public.dblink_exec(connection_string, "))
+        self.assertEqual(source.count("dblink_exec("), source.count("public.dblink_exec(connection_string, "))
         # PUBLIC may no longer create temporary objects in database jaaql; its owner, jaaql, still may
         self.assertEqual((False, True), temporary)
 

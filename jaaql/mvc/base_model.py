@@ -317,7 +317,6 @@ class BaseJAAQLModel:
 
         self.vault = Vault(vault_key, DIR__vault)
         self.jaaql_lookup_connection = None
-        self.email_manager = EmailManager(self.is_container)
 
         self.options = options
 
@@ -374,6 +373,7 @@ class BaseJAAQLModel:
 
         self.local_jaaql_access_key = jaaql_bypass_key if self.is_container else "00000-00000"
         self.local_super_access_key = super_bypass_key if self.is_container else "00000-00000"
+        self.email_manager = EmailManager(self.is_container, self.local_super_access_key)
 
         if self.vault.has_obj(VAULT_KEY__jaaql_lookup_connection):
             if self.is_container:

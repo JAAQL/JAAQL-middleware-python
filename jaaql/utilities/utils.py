@@ -4,7 +4,7 @@ from datetime import datetime
 import os
 import glob
 from jaaql.constants import DIR__config, FILE__config, CONFIG_KEY__server, CONFIG_KEY_SERVER__port, ENVIRON__install_path, PORT__ems, PORT__mms, \
-    VAULT_KEY__db_crypt_key
+    VAULT_KEY__db_crypt_key, HOST__internal_services
 from jaaql.config_constants import *
 from jaaql.db.db_interface import DBInterface
 from jaaql.db.db_utils import create_interface
@@ -119,10 +119,21 @@ def get_external_url(config):
     return config[CONFIG_KEY__swagger][CONFIG_KEY_SWAGGER__url]
 
 
+def internal_service_url(port: int) -> str:
+    return "http://" + HOST__internal_services + ":" + str(port)
+
+
+def run_internal_service(flask_app, port: int):
+    # One of JAAQL's own services beside gunicorn (the email service, the migrations manager), on the loopback only: every caller is a
+    # process of JAAQL's own in the same container, and nothing outside the container, a neighbour or the host of a developer's box,
+    # reaches it. On a box the container has the host's network, so any process on the host still does
+    flask_app.run(port=port, host=HOST__internal_services, threaded=True)
+
+
 def await_ems_startup():
     while True:
         try:
-            if requests.get("http://127.0.0.1:" + str(PORT__ems) + "/").status_code == 200:
+            if requests.get(internal_service_url(PORT__ems) + "/").status_code == 200:
                 break
         except:
             pass
@@ -132,7 +143,7 @@ def await_ems_startup():
 def await_migrations_finished():
     while True:
         try:
-            if requests.get("http://127.0.0.1:" + str(PORT__mms) + "/").status_code == 200:
+            if requests.get(internal_service_url(PORT__mms) + "/").status_code == 200:
                 break
         except:
             pass

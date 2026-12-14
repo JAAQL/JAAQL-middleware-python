@@ -96,6 +96,10 @@ DIR__render_template = "rendered_documents"
 
 FILE__config = "config.ini"
 FILE__canned_queries = "canned_queries.jsql"
+# A frozen box: this file in INSTALL_PATH exists. The container's nginx answers every caller but the box itself 503 while it does
+# (docker/nginx_site.sh), /internal/freeze and /internal/defrost make and remove it, /internal/frozen says whether it is there, and the
+# entrypoint makes it when the box is started with IS_FROZEN=TRUE
+FILE__frozen = "frozen"
 
 ENCODING__utf = "UTF-8"
 ENCODING__ascii = "ascii"
@@ -230,9 +234,12 @@ NODE__host_node = "host"
 DB__jaaql = "jaaql"
 DB__postgres = "postgres"
 
+# JAAQL's own services beside gunicorn in the container, the email service and the migrations manager, listen on the loopback only
+# (jaaql/utilities/utils.py, run_internal_service): their callers are JAAQL's own processes in the same container. A box runs the container
+# with --net=host, where this is the host's own loopback, so the email service also asks for the box's super bypass key
+HOST__internal_services = "127.0.0.1"
 PORT__ems = 6061
 PORT__mms = 6062
-PORT__shared_var_service = 6063
 
 
 ENDPOINT__send_email = "/send-email"
@@ -254,8 +261,6 @@ ENVIRON__deep_health_application = "JAAQL_DEEP_HEALTH_APPLICATION"
 QUERY__deep_health_faults = "SELECT cause FROM deep_health.fault ORDER BY cause"
 ENDPOINT__report_sentinel_error = "/sentinel/reporting/error"
 ENDPOINT__install = "/internal/install"
-ENDPOINT__set_shared_var = "/set-shared-var"
-ENDPOINT__get_shared_var = "/get-shared-var"
 ENDPOINT__oidc_get_token = "/exchange-auth-code"
 ENDPOINT__oidc_logout = "/oidc/logout"
 ENDPOINT__oidc_post_logout = "/oidc/post-logout"
