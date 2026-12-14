@@ -16,8 +16,8 @@ A page on another site can no longer start or end a person's session with JAAQL 
   SameSite=Strict, so the browser does not send it at the end of a chain another site started, and /oidc/post-logout ends the application's
   session only when it comes back holding the state Keycloak returned, on a return the browser does not call cross-site or same-site. A
   chain a page on another host of the same site starts carries the Strict cookies, oidc_id_token among them, so /oidc/logout and
-  /oidc/post-logout use them only when Sec-Fetch-Site is same-origin or none (or absent: a browser that does not say), and /oidc/logout sends
-  a caller's id_token_hint only then. The routes are driven here as the browser drives them, the cookies and headers it sends in each case
+  /oidc/post-logout use them only when Sec-Fetch-Site is same-origin or none (or absent: a browser that does not say), and /oidc/logout never
+  sends a caller's id_token_hint, only the ID token kept for the request's own session (test_oidc_cookies). The routes are driven here as the browser drives them, the cookies and headers it sends in each case
   written out as Chromium and Firefox sent them on the test site (test_oidc_cookies covers the model's side of it).
 
     python -m unittest jaaql.test.test_cross_site_sign_in_out
@@ -111,8 +111,8 @@ class CrossSiteCase(ServerErrorCase):
         stub.refresh_expiry_ms = 604800000
         stub.use_oidc_basic = True
         for name in ["get_auth_token", "logout_cookie", "begin_oidc_logout", "finish_oidc_logout", "_end_oidc_application_session",
-                     "_oidc_logout_path", "_oidc_logout_state_cookie_attrs", "_is_usable_id_token_hint", "_end_identity_provider_session",
-                     "end_sessions", "ended_session_kept_for_ms"]:
+                     "_oidc_logout_path", "_oidc_logout_state_cookie_attrs", "_kept_id_token_of_the_session", "_end_identity_provider_session",
+                     "_signed_out_without_the_identity_provider", "identity_server_unreachable_cookie", "end_sessions", "ended_session_kept_for_ms"]:
             self.quiet.enter_context(mock.patch.object(stub, name, getattr(JAAQLModel, name).__get__(stub), create=True))
         # What the sign-out posts to the identity provider itself (the hint, in the body of a request to its end-session endpoint)
         self.posted = []
@@ -271,13 +271,14 @@ class TestTheSignOutThroughTheIdentityProvider(CrossSiteCase):
         self.assertSessionKept(back)
         self.assertNotIn(COOKIE_OIDC_LOGOUT, back)
 
-    def test_a_caller_s_id_token_hint_is_sent_only_for_a_sign_out_started_on_the_site(self):
+    def test_a_caller_s_id_token_hint_is_never_sent(self):
         # With a token of a session of its own choosing, a page elsewhere would have Keycloak end that session without asking, and a client of
-        # it with front-channel logout would return from a page on the application's origin, which carries the logout state cookie. When it is
-        # sent, JAAQL posts it to the identity provider itself; the browser goes on with the client_id either way
+        # it with front-channel logout would return from a page on the application's origin, which carries the logout state cookie; and any
+        # client could have JAAQL post a token of its choosing and wait on the identity server for it. The browser goes on with the client_id
         hint = "an.id-token.of-a-session-the-caller-chose"
         for name, headers, sent in [("a link on another site", LINK_ON_ANOTHER_SITE, False), ("a link on another host", LINK_ON_A_SIBLING_HOST, False),
-                                    ("the application's own page", CHROMIUM_ANSWERED, True), ("a browser that does not say", OLD_BROWSER_NAVIGATION, True)]:
+                                    ("the application's own page", CHROMIUM_ANSWERED, False), ("a browser that does not say", OLD_BROWSER_NAVIGATION, False),
+                                    ("a client that is no browser", BOX_TOOL, False)]:
             with self.subTest(name):
                 self.posted.clear()
                 res = self.send("GET", "/oidc/logout", headers, cookies={COOKIE_JAAQL_AUTH: A_SESSION},
@@ -311,7 +312,8 @@ class TestTheSignOutThroughTheIdentityProvider(CrossSiteCase):
         id_token = "a.kept-id-token.of-the-person"
         for name, headers in [("a current browser", CHROMIUM_ANSWERED), ("a browser that does not say", OLD_BROWSER_NAVIGATION)]:
             with self.subTest(name):
-                with mock.patch.object(self.model, "_is_usable_id_token_hint", lambda *args: True):
+                # The token is the one kept for that session (test_oidc_cookies drives _kept_id_token_of_the_session itself)
+                with mock.patch.object(self.model, "_kept_id_token_of_the_session", lambda session, token: token if session == A_SESSION else None):
                     res, query = self.begin(headers, {COOKIE_JAAQL_AUTH: A_SESSION, COOKIE_OIDC_ID_TOKEN: id_token})
                 self.assertEqual([(END_SESSION, {"id_token_hint": id_token, "client_id": CLIENT_ID})], self.posted)
                 self.assertNotIn(id_token, urllib.parse.unquote(res.headers["Location"]))

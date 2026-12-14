@@ -188,8 +188,9 @@ SENTINEL__connect_timeout = 3.05
 SENTINEL__read_timeout = 10
 
 # (connect, read) of the sign-out's POST of the ID token to the identity provider's end-session endpoint (begin_oidc_logout): the person's
-# browser waits for it, and an identity server that cannot be reached is not waited for any longer than this
-TIMEOUT__end_identity_provider_session = (3.05, 10)
+# browser waits for it, and an identity server that cannot be reached is not waited for any longer than this, as for every other call to it
+# (jaaql/utilities/identity_provider.py, TIMEOUT__default)
+TIMEOUT__end_identity_provider_session = (3.05, 5)
 
 EMAIL_PARAM__unlock_key = "JAAQL__UNLOCK_KEY"
 EMAIL_PARAM__unlock_code = "JAAQL__UNLOCK_CODE"

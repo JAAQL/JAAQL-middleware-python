@@ -31,12 +31,16 @@ A session the identity provider ends (an administrator signs the person out ther
 reset or changed, or every session of the realm is signed out) ends in JAAQL at its next refresh, at the latest token_expiry_ms later: a
 refresh of a session that began with a sign-in through Keycloak asks Keycloak's admin API about the account (identity_provider_verdict),
 once the refresh's address check has passed. An identity provider that cannot be asked (unreachable, too slow, refusing JAAQL's admin
-client) ends nothing: the refresh goes on, and the next one asks again. Keycloak forgetting a session by itself (its own idle timeout, much
+client, or already waited on by as many requests as a worker lets wait: jaaql/utilities/identity_provider.py) ends nothing: the refresh goes
+on, at once when it is busy, and the next one asks again. Keycloak forgetting a session by itself (its own idle timeout, much
 shorter than JAAQL's refresh period) ends nothing, and neither does an administrator ending one single Keycloak session (the admin API
 cannot tell the two apart; OpenID Connect back-channel logout could, and needs every site's realm client set up for it). Likewise a refresh
 of a session of an account made through /accounts whose password (api_key) was changed since is refused and ends that session, as the
 token check already refuses its tokens.
 """
+import base64
+import hashlib
+import hmac
 import math
 import threading
 import time
@@ -49,16 +53,18 @@ import requests
 
 from jaaql.db.db_utils import execute_supplied_statement, execute_supplied_statement_singleton
 from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized
-from jaaql.utilities import crypt_utils
+from jaaql.utilities import crypt_utils, identity_provider
 
 FILE__ended_sessions = "ended_sessions.sql"
 
-# What a token carries about its session: its id, and for a sign-in through Keycloak the Keycloak user and the moment Keycloak issued the
-# sign-in's ID token (its iat, on Keycloak's own clock, which is the clock of every time its admin API answers with)
+# What a token carries about its session: its id, and for a sign-in through Keycloak the Keycloak user, the moment Keycloak issued the
+# sign-in's ID token (its iat, on Keycloak's own clock, which is the clock of every time its admin API answers with) and that ID token's
+# fingerprint (a SHA-256), by which the sign-out knows the token it posts to Keycloak is the one kept for this session (is_the_kept_id_token)
 KEY__session = "session"
 KEY__identity_provider_user = "idp_user"
 KEY__identity_provider_issued_at = "idp_iat"
-CLAIMS__session = (KEY__session, KEY__identity_provider_user, KEY__identity_provider_issued_at)
+KEY__identity_provider_token = "idp_token"
+CLAIMS__session = (KEY__session, KEY__identity_provider_user, KEY__identity_provider_issued_at, KEY__identity_provider_token)
 
 # Tokens issued before sessions had an id: theirs is made from the account and the moment the token was issued
 NAMESPACE__token_without_session = uuid.UUID("5d2b0c47-3f4e-4a8e-9a61-7c1f2e8b9d30")
@@ -91,13 +97,40 @@ _admin_lock = threading.Lock()
 _last_unreachable_note = [0.0]
 
 
-def new_session(identity_provider_user: str = None, identity_provider_issued_at=None) -> dict:
+def new_session(identity_provider_user: str = None, identity_provider_issued_at=None, id_token: str = None) -> dict:
     """The session claims of a sign-in's first token"""
     claims = {KEY__session: str(uuid.uuid4())}
     if identity_provider_user and isinstance(identity_provider_issued_at, (int, float)):
         claims[KEY__identity_provider_user] = identity_provider_user
         claims[KEY__identity_provider_issued_at] = int(identity_provider_issued_at)
+    if id_token:
+        claims[KEY__identity_provider_token] = fingerprint(id_token)
     return claims
+
+
+def fingerprint(id_token: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(id_token.encode("utf-8")).digest()).rstrip(b"=").decode("ascii")
+
+
+def is_the_kept_id_token(decoded: dict, id_token: str) -> bool:
+    """
+    Whether id_token is the ID token the sign-in of the session of decoded (a session token JAAQL signed) kept: the one whose fingerprint the
+    session carries. A session of a sign-in from before the fingerprint was kept (JAAQL 5.3.39) carries the token's Keycloak user and its iat
+    instead, which that token must have
+    """
+    if not isinstance(id_token, str) or not id_token:
+        return False
+    kept = decoded.get(KEY__identity_provider_token)
+    if isinstance(kept, str):
+        return hmac.compare_digest(kept.encode("ascii", "replace"), fingerprint(id_token).encode("ascii"))
+    user, issued_at = decoded.get(KEY__identity_provider_user), decoded.get(KEY__identity_provider_issued_at)
+    if not user or not isinstance(issued_at, int):
+        return False
+    try:
+        claims = jwt.decode(id_token, options={"verify_signature": False})
+    except Exception:
+        return False
+    return claims.get("sub") == user and claims.get("iat") == issued_at
 
 
 def carried(decoded: dict) -> dict:
@@ -224,7 +257,7 @@ def identity_provider_verdict(admin_base: str, realm: str, user_id: str, issued_
     user_path = "%s/users/%s" % (base, urllib.parse.quote(user_id, safe=""))
     try:
         headers = {"Authorization": "Bearer " + _admin_token(fetch_token)}
-        user = session.get(user_path, headers=headers, timeout=TIMEOUT__identity_provider)
+        user = identity_provider.sent(session.get, user_path, headers=headers, timeout=TIMEOUT__identity_provider)
         if user.status_code == HTTPStatus.NOT_FOUND:
             try:
                 error = user.json().get("error", "")
@@ -244,7 +277,7 @@ def identity_provider_verdict(admin_base: str, realm: str, user_id: str, issued_
             return "the account is disabled at the identity provider"
         if isinstance(user.get("notBefore"), int) and issued_at < user["notBefore"]:
             return "the identity provider signed the account out"
-        credentials = session.get(user_path + "/credentials", headers=headers, timeout=TIMEOUT__identity_provider)
+        credentials = identity_provider.sent(session.get, user_path + "/credentials", headers=headers, timeout=TIMEOUT__identity_provider)
         if credentials.status_code != HTTPStatus.OK:
             _note_unreachable("it answered %d for the account's credentials" % credentials.status_code)
             return None
@@ -252,7 +285,7 @@ def identity_provider_verdict(admin_base: str, realm: str, user_id: str, issued_
             created = credential.get("createdDate")
             if credential.get("type") == "password" and isinstance(created, (int, float)) and math.floor(created / 1000) > issued_at:
                 return "the account's password was changed at the identity provider"
-        realm_answer = session.get(base, headers=headers, timeout=TIMEOUT__identity_provider)
+        realm_answer = identity_provider.sent(session.get, base, headers=headers, timeout=TIMEOUT__identity_provider)
         if realm_answer.status_code != HTTPStatus.OK:
             _note_unreachable("it answered %d for the realm" % realm_answer.status_code)
             return None
@@ -260,7 +293,8 @@ def identity_provider_verdict(admin_base: str, realm: str, user_id: str, issued_
         if isinstance(not_before, int) and issued_at < not_before:
             return "the identity provider signed every session of the realm out"
     except Exception as ex:
-        # The exception's type only: its text names the address asked, which holds the Keycloak user's id
-        _note_unreachable(type(ex).__name__)
+        # The exception's type only, or the kind of failure identity_provider.sent found: its text names the address asked, which holds the
+        # Keycloak user's id
+        _note_unreachable(ex.kind if isinstance(ex, identity_provider.Unreachable) else type(ex).__name__)
         return None
     return None

@@ -1,0 +1,241 @@
+"""
+Every call JAAQL makes to the identity provider (Keycloak) goes through here (sent, and KeySet for the realm's keys): its discovery
+document, the realm's keys (JWKS), the pushed authorization request and the token exchange of a sign-in, the end of its session at a sign-out,
+the session check at a refresh and its admin API (verification mail, security events, the admin client's own token).
+
+- Each call has a timeout: TIMEOUT__connect to connect, and TIMEOUT__answer for the answer unless the call names its own (the admin API
+  TIMEOUT__admin, and its mail-sending calls, which wait for Keycloak's SMTP transaction, TIMEOUT__admin_mail; a refresh's session check
+  less, ended_sessions.TIMEOUT__identity_provider). Certificates are verified and redirects followed as each call did before.
+- In each gunicorn worker at most WAITING__most calls wait on the identity provider at once. The next call is not made: it fails at once as
+  Unreachable (KIND__busy), as one that found the identity provider down does. So an identity provider that hangs, whatever is asked of it
+  (sign-outs, refreshes, sign-ins, a mail resent), holds at most WAITING__most of a worker's worker_connections (100, docker/gunicorn_config.py)
+  for at most a timeout each, and every other request of the box is served meanwhile. Only while the identity provider is answering (it
+  answered a call of this worker in the last SECONDS__answered_lately) does the next call wait for a place, for at most
+  SECONDS__wait_for_a_place: a burst of sign-ins at nine o'clock is then served, not refused.
+- A failure is printed as one line: the method, the address (scheme, host, port and path, an id in the path as {id}, never the query string,
+  which can hold a person's e-mail address), what was asked and the kind of failure (connection refused, no answer within so many seconds, a
+  certificate that failed verification, an error answer, busy), never a token, a cookie or a person's address. The same failure is printed at
+  most once a minute in each worker, the next line counting the repeats.
+
+Unreachable is a requests ConnectionError, so whoever caught requests' own failures catches it too; the routes that cannot go on without the
+identity provider answer it with IdentityServerUnreachable (503, error_code 1034), a sign-out ends the application's session all the same
+(JAAQLModel.begin_oidc_logout) and a refresh goes on (ended_sessions.identity_provider_verdict)
+"""
+import contextlib
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+
+import jwt
+import requests
+from jwt import PyJWKClient
+
+TIMEOUT__connect = 3.05
+TIMEOUT__answer = 5
+TIMEOUT__default = (TIMEOUT__connect, TIMEOUT__answer)
+TIMEOUT__admin = (TIMEOUT__connect, 10)
+TIMEOUT__admin_mail = (TIMEOUT__connect, 20)
+WAITING__most = 10
+SECONDS__answered_lately = 2
+SECONDS__wait_for_a_place = 1
+SECONDS__between_lines = 60
+
+KIND__busy = "not asked: %d calls already wait on it in this worker" % WAITING__most
+KIND__refused = "connection refused"
+KIND__not_resolved = "its host name could not be resolved"
+KIND__certificate = "its certificate failed verification"
+KIND__tls = "the TLS handshake failed"
+KIND__closed = "the connection closed without an answer"
+KIND__no_connection = "no connection within %s s"
+KIND__no_answer = "no answer within %s s"
+KIND__answered = "answered %d"
+
+LINE__failed = "Identity server: %s %s (%s) failed: %s"
+LINE__repeats = " (and %d more like it since the last line)"
+
+WHAT__by_path = [
+    ("/.well-known/openid-configuration", "its discovery document"),
+    ("/protocol/openid-connect/certs", "the realm's keys"),
+    ("/protocol/openid-connect/ext/par/request", "a sign-in's pushed authorization request"),
+    ("/realms/master/protocol/openid-connect/token", "the admin client's token"),
+    ("/protocol/openid-connect/token", "a sign-in's token exchange"),
+    ("/protocol/openid-connect/logout", "the end of a session at a sign-out"),
+    ("/admin/realms/", "its admin API"),
+]
+_ID_AFTER = {"users", "credentials", "clients", "groups", "sessions", "roles", "identity-provider"}
+_ID_SEGMENT = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|lightweight-.*")
+
+_waiting = threading.BoundedSemaphore(WAITING__most)
+_said = {}
+_said_lock = threading.Lock()
+_now = time.monotonic
+# When this worker last had an answer from the identity provider that was not a server error
+_last_answer = [float("-inf")]
+
+
+class Unreachable(requests.exceptions.ConnectionError):
+    """The identity provider could not be asked: down, hanging, too slow, failing verification, answering with a server error, or busy"""
+
+    def __init__(self, kind: str):
+        super().__init__("The identity server cannot be reached: " + kind)
+        self.kind = kind
+
+
+def loggable_address(url: str) -> str:
+    """The address of a call for a log line: scheme, host, port and path, an id in its path as {id}, never userinfo or the query string"""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+        host = parts.hostname or ""
+        if parts.port:
+            host += ":%d" % parts.port
+    except ValueError:
+        return "(an address that cannot be read)"
+    segments = parts.path.split("/")
+    for at in range(len(segments)):
+        if (at > 0 and segments[at - 1] in _ID_AFTER and segments[at]) or _ID_SEGMENT.fullmatch(segments[at]):
+            segments[at] = "{id}"
+    return "%s://%s%s" % (parts.scheme, host, "/".join(segments))
+
+
+def what_of(url: str) -> str:
+    path = urllib.parse.urlsplit(url or "").path
+    return next((what for part, what in WHAT__by_path if part in path), "a call")
+
+
+def _seconds(timeout, connect: bool):
+    if isinstance(timeout, (tuple, list)):
+        return timeout[0 if connect else 1]
+    return timeout
+
+
+def _causes(ex) -> list:
+    # The exception and what it wraps: requests' ConnectionError holds urllib3's MaxRetryError, whose reason is the socket's failure
+    causes, at = [], ex
+    while isinstance(at, BaseException) and all(at is not cause for cause in causes) and len(causes) < 10:
+        causes.append(at)
+        reason = getattr(at, "reason", None)
+        at = at.__cause__ or at.__context__ or (reason if isinstance(reason, BaseException) else None) or \
+            (at.args[0] if at.args and isinstance(at.args[0], BaseException) else None)
+    return causes
+
+
+def kind_of(ex, timeout=TIMEOUT__default) -> str:
+    """What failed, in words, from the exception's class and its causes, never its text, which names the address with its query string"""
+    if isinstance(ex, Unreachable):
+        return ex.kind
+    if isinstance(ex, requests.exceptions.ConnectTimeout):
+        return KIND__no_connection % _seconds(timeout, True)
+    if isinstance(ex, requests.exceptions.Timeout):
+        return KIND__no_answer % _seconds(timeout, False)
+    causes = _causes(ex)
+    answered = next((cause for cause in causes if isinstance(cause, urllib.error.HTTPError)), None)
+    if answered is not None:
+        return KIND__answered % answered.code
+    names = " ".join(type(cause).__name__ for cause in causes)
+    seen = " ".join(repr(cause) for cause in causes)
+    if isinstance(ex, requests.exceptions.SSLError) or "SSL" in names:
+        return KIND__certificate if "CERTIFICATE_VERIFY_FAILED" in seen else KIND__tls
+    if "ConnectionRefused" in names or "Errno 111" in seen or "Connection refused" in seen:
+        return KIND__refused
+    if "NameResolution" in names or "gaierror" in names or "Name or service not known" in seen or "nodename nor servname" in seen:
+        return KIND__not_resolved
+    if "timed out" in seen or "Timeout" in names:
+        return KIND__no_answer % _seconds(timeout, False)
+    if "RemoteDisconnected" in names or "Connection aborted" in seen or "ConnectionReset" in names or "BrokenPipe" in names:
+        return KIND__closed
+    return type(ex).__name__
+
+
+def say(method: str, url: str, what: str, kind: str):
+    """One line for a failed call, at most once a minute in each worker for the same failure, the next line counting the repeats"""
+    address = loggable_address(url)
+    key = (method, address, what, kind)
+    now = _now()
+    with _said_lock:
+        last = _said.get(key)
+        if last is not None and now - last[0] < SECONDS__between_lines:
+            last[1] += 1
+            return
+        repeats = last[1] if last is not None else 0
+        if len(_said) > 1000:
+            _said.clear()
+        _said[key] = [now, 0]
+    print(LINE__failed % (method, address, what, kind) + (LINE__repeats % repeats if repeats else ""))
+
+
+@contextlib.contextmanager
+def waiting(method: str, url: str, what: str):
+    """
+    A place among the WAITING__most calls that may wait on the identity provider in this worker, or Unreachable (KIND__busy) at once; but
+    while the identity provider is answering, the call waits up to SECONDS__wait_for_a_place for one
+    """
+    if not _waiting.acquire(blocking=False):
+        if _now() - _last_answer[0] > SECONDS__answered_lately or not _waiting.acquire(timeout=SECONDS__wait_for_a_place):
+            say(method, url, what, KIND__busy)
+            raise Unreachable(KIND__busy)
+    try:
+        yield
+    finally:
+        _waiting.release()
+
+
+def answered(answer):
+    # An answer that is no server error: the identity provider is answering
+    if not is_server_error(answer):
+        _last_answer[0] = _now()
+
+
+def is_server_error(answer) -> bool:
+    status = getattr(answer, "status_code", None)
+    return isinstance(status, int) and status >= 500
+
+
+def answered_with_server_error(answer) -> Unreachable:
+    """For a caller that cannot go on with an error answer (5xx), which sent has printed: the Unreachable to raise"""
+    return Unreachable(KIND__answered % answer.status_code)
+
+
+def sent(send, url: str, *args, what: str = None, **kwargs):
+    """
+    A call to the identity provider: send is requests' get, post, put or delete, or that of JAAQL's requests session to it
+    (JAAQLModel.idp_session), called with the url and the call's own arguments, as before. The call waits for a place (waiting), has a timeout
+    (TIMEOUT__default unless it gives one), and is printed as one line when it fails, raising Unreachable, or is answered with a server error
+    (5xx), whose answer it returns. what names what is asked, for that line; without it the path says
+    """
+    what = what or what_of(url)
+    if kwargs.get("timeout") is None:
+        kwargs["timeout"] = TIMEOUT__default
+    method = getattr(send, "__name__", "").upper() if getattr(send, "__name__", "") in ("get", "post", "put", "delete") else "CALL"
+    with waiting(method, url, what):
+        try:
+            answer = send(url, *args, **kwargs)
+        except Unreachable:
+            raise
+        except requests.exceptions.RequestException as ex:
+            kind = kind_of(ex, kwargs["timeout"])
+            say(method, url, what, kind)
+            raise Unreachable(kind) from ex
+        answered(answer)
+    if is_server_error(answer):
+        say(method, url, what, KIND__answered % answer.status_code)
+    return answer
+
+
+class KeySet(PyJWKClient):
+    """The realm's keys (JWKS), fetched as every other call to the identity provider: a place, a timeout, one line when it fails"""
+
+    def __init__(self, uri: str):
+        super().__init__(uri, timeout=TIMEOUT__answer)
+
+    def fetch_data(self):
+        what = what_of(self.uri)
+        with waiting("GET", self.uri, what):
+            try:
+                keys = super().fetch_data()
+            except jwt.PyJWKClientConnectionError as ex:
+                say("GET", self.uri, what, kind_of(ex, self.timeout))
+                raise
+            answered(None)
+            return keys

@@ -37,6 +37,7 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
+import jwt
 import psycopg
 
 from jaaql.constants import JWT_PURPOSE__oauth, KEY__username, KEY__password, KEY__ip_address, KEY__ip_id, KEY__created, KEY__remember_me, \
@@ -240,6 +241,30 @@ class TestSessionIds(unittest.TestCase):
         decoded = {KEY__account_id: PERSON, KEY__created: "2026-12-13T21:00:00", **oidc, "other": 1}
         self.assertEqual(oidc, ended_sessions.carried(decoded))
         self.assertEqual(oidc[ended_sessions.KEY__session], ended_sessions.session_of(decoded))
+
+    def test_a_sign_in_through_keycloak_keeps_its_id_token_s_fingerprint_and_a_refresh_carries_it(self):
+        id_token = jwt.encode({"sub": KC_USER, "iat": 1797100000}, "k" * 32, algorithm="HS256")
+        oidc = ended_sessions.new_session(KC_USER, 1797100000, id_token)
+        self.assertEqual(ended_sessions.fingerprint(id_token), oidc[ended_sessions.KEY__identity_provider_token])
+        self.assertNotIn(id_token, json.dumps(oidc))
+        decoded = {KEY__account_id: PERSON, KEY__created: "2026-12-13T21:00:00", **oidc}
+        self.assertEqual(oidc, ended_sessions.carried(decoded))
+        self.assertTrue(ended_sessions.is_the_kept_id_token(decoded, id_token))
+        another = jwt.encode({"sub": KC_USER, "iat": 1797100000, "nonce": "another"}, "k" * 32, algorithm="HS256")
+        for name, token in [("another token of the same user and second", another), ("empty", ""), ("none", None), ("no JWT", "not-a-token")]:
+            with self.subTest(name):
+                self.assertFalse(ended_sessions.is_the_kept_id_token(decoded, token))
+
+    def test_a_session_from_before_the_fingerprint_names_its_token_by_user_and_iat(self):
+        decoded = {KEY__account_id: PERSON, KEY__created: "2026-12-13T21:00:00", **ended_sessions.new_session(KC_USER, 1797100000)}
+        kept = jwt.encode({"sub": KC_USER, "iat": 1797100000}, "k" * 32, algorithm="HS256")
+        self.assertTrue(ended_sessions.is_the_kept_id_token(decoded, kept))
+        for name, claims in [("another user", {"sub": "another", "iat": 1797100000}), ("another sign-in", {"sub": KC_USER, "iat": 1797100001}),
+                             ("no iat", {"sub": KC_USER})]:
+            with self.subTest(name):
+                self.assertFalse(ended_sessions.is_the_kept_id_token(decoded, jwt.encode(claims, "k" * 32, algorithm="HS256")))
+        # A password log-in's session names no ID token at all
+        self.assertFalse(ended_sessions.is_the_kept_id_token({KEY__account_id: PERSON, **ended_sessions.new_session()}, kept))
 
     def test_a_token_from_before_has_a_session_of_its_own_that_every_copy_shares(self):
         token = {KEY__account_id: PERSON, KEY__created: "2026-12-13T21:00:00.123456"}

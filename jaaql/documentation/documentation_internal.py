@@ -391,7 +391,11 @@ DOCUMENTATION__oidc_redirect_url = SwaggerDocumentation(
     methods=SwaggerMethod(
         name="Fetch OIDC base redirect",
         description="Fetches OIDC base redirect URL, pushing the authorization request and setting the login's cookies (with EasyAuth, "
-                    "logging in)" + DESCRIPTION__head_refused,
+                    "logging in). When the identity server cannot be used (refused, no answer within 5 s, a certificate that fails "
+                    "verification, a server error, or busy: as many calls already waiting on it in the gunicorn worker as JAAQL lets wait, "
+                    "jaaql/utilities/identity_provider.py), or its discovery document cannot be had, it answers 503 at "
+                    "once with error_code 1034 and sets the cookie jaaql_identity_server_unreachable=sign-in (readable by the page, Path=/, "
+                    "5 minutes), from which BATON's sign-in card says the identity server could not be reached" + DESCRIPTION__head_refused,
         method=REST__GET,
         arguments=[
             ARG_RES__tenant,
@@ -404,7 +408,10 @@ DOCUMENTATION__oidc_redirect_url = SwaggerDocumentation(
             description="URL",
             code=HTTPStatus.FOUND,
             body="You are being redirected to the identity server..."
-        )
+        ),
+        exceptions=[
+            SwaggerResponseException(HTTPStatus.SERVICE_UNAVAILABLE, "error_code 1034, the identity server cannot be reached"),
+        ]
     )
 )
 
@@ -418,7 +425,9 @@ DOCUMENTATION__oidc_exchange_code = SwaggerDocumentation(
         name="Fetch OIDC code",
         description="Exchanges OIDC auth code for auth token, returns the token. The verified ID token is kept for the sign-out in the "
                     "oidc_id_token cookie, HttpOnly, SameSite=Strict, sent only to /oidc/logout and kept as long as the login can be "
-                    "refreshed" +
+                    "refreshed, and the session's token carries its fingerprint, so that the sign-out posts that token for that session "
+                    "only. When the token exchange or the realm's keys cannot be had from the identity server, the redirect back, without a "
+                    "session, carries the cookie jaaql_identity_server_unreachable=sign-in" +
                     DESCRIPTION__head_refused,
         method=REST__GET,
         arguments=[
@@ -473,8 +482,11 @@ DOCUMENTATION__resend_verify_email = SwaggerDocumentation(
                     "that is no Keycloak user's and one Keycloak has already verified. When Keycloak answers the send with an error, "
                     "the answer is a JAAQL error with error_code, message and descriptor null. It is 422 with error_code 1025 when "
                     "the mail service refused the address and the Keycloak e-mail guard has asked the user for another address at "
-                    "their next sign-in, and 502 with error_code 1026 for any other error. Keycloak out of reach is 500 with "
-                    "error_code 1099. An account is sent at most one mail every RESEND_VERIFY_EMAIL_COOLDOWN_SECONDS (default 60) "
+                    "their next sign-in, and 502 with error_code 1026 for any other error. Keycloak out of reach "
+                    "(refused, no answer within 5 s, a certificate that fails verification, a server error, or busy: as many calls "
+                    "already waiting on it in the gunicorn worker as JAAQL lets wait, jaaql/utilities/identity_provider.py) is 503 with "
+                    "error_code 1034, at once when it is busy. An account is sent at most one mail every "
+                    "RESEND_VERIFY_EMAIL_COOLDOWN_SECONDS (default 60) "
                     "and at most RESEND_VERIFY_EMAIL_MAX_PER_HOUR (default 5) an hour, counted per gunicorn worker "
                     "(GUNICORN_WORKERS), the send at its first sign-in included; a resend inside those limits sends nothing and "
                     "answers as the account's last send did (200, 1025 or 1026). While sends succeed, an address with an "
@@ -492,6 +504,7 @@ DOCUMENTATION__resend_verify_email = SwaggerDocumentation(
             SwaggerResponseException(HTTPStatus.UNPROCESSABLE_ENTITY,
                                      "error_code 1025, the mail service refused the address and the user's next sign-in asks for another"),
             SwaggerResponseException(HTTPStatus.BAD_GATEWAY, "error_code 1026, Keycloak did not send the verification email"),
+            SwaggerResponseException(HTTPStatus.SERVICE_UNAVAILABLE, "error_code 1034, the identity server cannot be reached"),
         ]
     )
 )
@@ -600,12 +613,12 @@ DOCUMENTATION__procedures = SwaggerDocumentation(
 
 ARG_RES__id_token_hint = SwaggerArgumentResponse(
 	name="id_token_hint",
-	description="Optional ID Token previously issued to the user. Without it, the ID token that the code exchange kept in the oidc_id_token "
-	            "cookie is the hint. JAAQL sends the hint to the OP itself, never in the redirect; a caller that puts it in this route's own "
-	            "address puts it in that address's logs, so BATON never sends one.",
+	description="Accepted for older callers and never used: JAAQL posts to the OP only the ID token it kept itself (the oidc_id_token "
+	            "cookie the code exchange set) for the session whose jaaql_auth cookie comes with the request. A caller that puts it in this "
+	            "route's own address puts it in that address's logs, so BATON never sends one.",
 	arg_type=str,
 	required=False,
-    condition="Recommended",
+    condition="Never used",
 	example=["eyJ..."]
 )
 
@@ -617,15 +630,23 @@ DOCUMENTATION__oidc_begin_logout = SwaggerDocumentation(
 		description="Sets a logout state cookie (oidc_logout, SameSite=Strict, sent only to /api/oidc/post-logout) and redirects the browser to "
 		            "the OP end-session endpoint with the same signed state and the client_id. After logout, the OP redirects to "
 		            "/api/oidc/post-logout. Before the redirect, JAAQL itself posts the ID token of the login as id_token_hint (the "
-		            "id_token_hint argument, or else the oidc_id_token cookie that the code exchange set) to the OP's end-session endpoint on "
-		            "the backchannel host (KEYCLOAK_URL), in the body of the request, so the OP ends that session without asking whether to log "
-		            "out and the end-session page then has nothing to ask either; the token is never in the redirect's address, and so never in "
-		            "an nginx log of the application's box or the identity server, also when the OP cannot be reached. Without a hint, with a "
-		            "kept token that does not verify against the realm's keys or was issued to another client, or when that post fails, the OP "
-		            "asks on its end-session page when it has a session. The oidc_id_token cookie is SameSite=Strict, so it comes only with a "
-		            "sign-out started on the site (a page on another host of the same site gets it too, which Sec-Fetch-Site: same-site gives "
-		            "away); only for one started on the application's own pages (Sec-Fetch-Site same-origin or none, or no Sec-Fetch-Site) "
-		            "does this route also clear the app session and delete the cookie at once, and only then is an id_token_hint argument used. "
+		            "oidc_id_token cookie that the code exchange set, and only when it is the one kept for the session whose jaaql_auth cookie "
+		            "came with the request, a session that has not ended; never a caller's id_token_hint argument) to the OP's end-session "
+		            "endpoint on the backchannel host (KEYCLOAK_URL), in the body of the request, so the OP ends that session without asking "
+		            "whether to log out and the end-session page then has nothing to ask either; the token is never in the redirect's address, "
+		            "and so never in an nginx log of the application's box or the identity server. Without a session, with a kept token that is "
+		            "not the session's, or when the OP refuses that post (an error answer below 500), the OP asks on its end-session page when it "
+		            "has a session. When the identity server cannot be used (refused, no answer within 5 s, a certificate that fails "
+		            "verification, a server error, or busy: as many calls already waiting on it in the gunicorn worker as JAAQL lets wait, "
+		            "jaaql/utilities/identity_provider.py), or its discovery document cannot be had (as right after a "
+		            "restart), the browser is not sent to it but straight back to redirect_uri; where this route ended the app session, with the "
+		            "cookie jaaql_identity_server_unreachable=sign-out (readable by the page, Path=/, 5 minutes), from which BATON says so, and "
+		            "with the OP's own session cookies (KEYCLOAK_IDENTITY, KEYCLOAK_SESSION under /realms/<realm>/ on the application's origin) "
+		            "deleted, so that the next sign-in in that browser asks for the password. The oidc_id_token cookie is SameSite=Strict, so it "
+		            "comes only with a sign-out started on the site (a page on another host of the same site gets it too, which Sec-Fetch-Site: "
+		            "same-site gives away); only for one started on the application's own pages (Sec-Fetch-Site same-origin or none, or no "
+		            "Sec-Fetch-Site) does this route also clear the app session and delete the cookie at once, before it asks the identity "
+		            "server anything. "
 		            "Otherwise, as when a page on another site sends the browser here, nothing is cleared here, and /api/oidc/post-logout clears "
 		            "the app session only if the logout state cookie comes back to it, which a browser sends only when the sign-out started on "
 		            "the site or the OP's question was answered there, never at the end of a chain a page on another site started, even when "

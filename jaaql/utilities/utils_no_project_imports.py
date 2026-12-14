@@ -76,6 +76,9 @@ COOKIE_OIDC = "oidc"
 COOKIE_OIDC_RETURN = "oidc_return"
 COOKIE_OIDC_ID_TOKEN = "oidc_id_token"
 COOKIE_OIDC_LOGOUT = "oidc_logout"
+# Set beside an answer that could not use the identity server, for the page to read (not HttpOnly) and delete: "sign-out" when a sign-out
+# ended the application's session without it, "sign-in" when a sign-in could not start or come back for want of it
+COOKIE_IDENTITY_SERVER_UNREACHABLE = "jaaql_identity_server_unreachable"
 COOKIE_FLAG_HTTP_ONLY = "HttpOnly"
 COOKIE_FLAG_SECURE = "Secure"
 COOKIE_ATTR_SAME_SITE = "SameSite"
@@ -115,7 +118,7 @@ def get_sloppy_cookie_attrs():
 
 def format_cookie(name, value, attributes, is_https: bool):
     cookie_flags = [COOKIE_FLAG_HTTP_ONLY]
-    if name == COOKIE_LOGIN_MARKER:
+    if name in (COOKIE_LOGIN_MARKER, COOKIE_IDENTITY_SERVER_UNREACHABLE):
         cookie_flags = []
     if is_https:
         cookie_flags.append(COOKIE_FLAG_SECURE)

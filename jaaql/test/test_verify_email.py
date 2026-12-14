@@ -45,7 +45,7 @@ from jaaql.mvc.model import JAAQLModel
 from jaaql.openapi.swagger_documentation import SwaggerFlatResponse, RESPONSE__200_ok
 from jaaql.test.test_server_errors import ServerErrorCase
 from jaaql.test.test_slow_queries import closed_port
-from jaaql.utilities import sentinel, verify_email_resends
+from jaaql.utilities import sentinel, verify_email_resends, identity_provider
 
 REALM = "pubbl"
 # Built from parts, so that a search of the log for the address cannot find the test's own source
@@ -281,10 +281,13 @@ class TestResendVerifyEmail(VerifyEmailCase):
             already = self.resend()
         self.assertEqual((sent.status_code, sent.get_data()), (already.status_code, already.get_data()))
 
-    def test_keycloak_out_of_reach_answers_500_with_error_code_1099_as_before(self):
+    def test_keycloak_out_of_reach_answers_503_with_error_code_1034(self):
+        # The identity server cannot be reached (jaaql/utilities/identity_provider.py): 503, IdentityServerUnreachable, where it was 500 with
+        # error_code 1099, and still reported once, without the address
         with mock.patch.dict(os.environ, {"KEYCLOAK_URL": "http://127.0.0.1:%d" % closed_port(), "KEYCLOAK_REALM": REALM}):
             (status, _, data), reports = self.answers(self.resend)
-        self.assertEqual((500, 1099), (status, json.loads(data)["error_code"]))
+        self.assertEqual((503, 1034), (status, json.loads(data)["error_code"]))
+        self.assertEqual("The identity server cannot be reached at the moment. Please try again in a moment.", json.loads(data)["message"])
         self.assertEqual(1, len(reports))
         self.assertNoAddress(json.dumps(reports[0]))
 
@@ -306,8 +309,8 @@ class TestResendVerifyEmail(VerifyEmailCase):
     def test_the_documentation_names_the_contract(self):
         method = DOCUMENTATION__resend_verify_email.methods[0]
         self.assertEqual(["email"], [argument.name for argument in method.body])
-        self.assertEqual({422, 502, 500}, {int(exception.code) for exception in method.exceptions})
-        for text in ["error_code 1025", "error_code 1026", "error_code 1099", "JSON body", "RESEND_VERIFY_EMAIL_COOLDOWN_SECONDS",
+        self.assertEqual({422, 502, 503, 500}, {int(exception.code) for exception in method.exceptions})
+        for text in ["error_code 1025", "error_code 1026", "error_code 1034", "JSON body", "RESEND_VERIFY_EMAIL_COOLDOWN_SECONDS",
                      "RESEND_VERIFY_EMAIL_MAX_PER_HOUR", "per gunicorn worker"]:
             self.assertIn(text, method.description)
         # Not the claim that the answer hides which addresses have an account
@@ -543,9 +546,14 @@ class TestNewAccountVerificationEmail(unittest.TestCase):
         self.assertEqual([], fake.sends())
 
     def test_keycloak_out_of_reach_is_logged_without_the_url(self):
-        # The error's own text names the URL, the user lookup's query string included
-        text = self.send("http://127.0.0.1:%d" % closed_port())
-        self.assertEqual("Warning: the verification email of a new account was not sent: ConnectionError\n", text)
+        # The error's own text names the URL, the user lookup's query string included: the line names the address without its query string
+        # and the kind of failure (jaaql/utilities/identity_provider.py), and the warning what was not done
+        url = "http://127.0.0.1:%d" % closed_port()
+        with mock.patch.object(identity_provider, "_said", {}):
+            text = self.send(url)
+        self.assertEqual("Identity server: POST %s/realms/master/protocol/openid-connect/token (the admin client's token) failed: connection "
+                         "refused\nWarning: the verification email of a new account was not sent: the identity server cannot be reached: "
+                         "connection refused\n" % url, text)
 
     def test_the_lookup_refused_is_logged_by_its_status(self):
         fake = self.fake()

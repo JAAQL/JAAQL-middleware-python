@@ -2,7 +2,9 @@ from http import HTTPStatus
 
 from jaaql.mvc.exception_queries import SECURITY_EVENT_TYPE__create, SECURITY_EVENT_TYPE__delete, \
     SECURITY_EVENT_TYPE__reset
-from jaaql.mvc.model import JAAQLModel, ERR__anonymous_secure_webhook
+import jwt
+
+from jaaql.mvc.model import JAAQLModel, ERR__anonymous_secure_webhook, UNREACHABLE__sign_in
 from jaaql.mvc.public_frames import anonymous_refused, ERR__anonymous_route_refused
 from jaaql.mvc.base_controller import BaseJAAQLController
 from jaaql.mvc import cross_site
@@ -14,10 +16,11 @@ from jaaql.db.db_interface import DBInterface
 from flask import request
 import queue
 
-from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_OIDC_LOGOUT, COOKIE_JAAQL_AUTH
+from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_OIDC_LOGOUT, COOKIE_JAAQL_AUTH, \
+    COOKIE_IDENTITY_SERVER_UNREACHABLE
 from monitor.main import HEADER__security
 from jaaql.interpreter.interpret_jaaql import KEY_query, KEY_parameters
-from jaaql.utilities import server_errors, sentinel_ingest, slow_queries
+from jaaql.utilities import server_errors, sentinel_ingest, slow_queries, identity_provider
 from jaaql.utilities.server_errors import ANSWERED__oidc_exchange
 
 
@@ -240,6 +243,10 @@ class JAAQLController(BaseJAAQLController):
                 # Swallowed into the redirect, so seen here as any failed request would be: a server-side failure is reported, never a refused
                 # login (jaaql/utilities/server_errors.py)
                 server_errors.request_failed(e, ENDPOINT__oidc_get_token, self.model.has_installed, answered=ANSWERED__oidc_exchange)
+                if isinstance(e, (identity_provider.Unreachable, jwt.PyJWKClientConnectionError)):
+                    # The token exchange or the realm's keys could not be had (jaaql/utilities/identity_provider.py): the page is told the
+                    # identity server could not be reached, beside the redirect without a session
+                    response.cookies[COOKIE_IDENTITY_SERVER_UNREACHABLE] = self.model.identity_server_unreachable_cookie(UNREACHABLE__sign_in)
                 # Redirect to the saved return URL if available (survives OIDC cookie consumption),
                 # otherwise fall back to the app root
                 return_url = request.cookies.get(COOKIE_OIDC_RETURN)
@@ -279,7 +286,7 @@ class JAAQLController(BaseJAAQLController):
 
         @self.publish_route(ENDPOINT__oidc_logout, DOCUMENTATION__oidc_begin_logout, answers_head=False)
         def begin_oidc_logout(http_inputs: dict, response: JAAQLResponse):
-            # inputs: application, tenant, provider, optional schema, redirect_uri, optional id_token_hint
+            # inputs: application, tenant, provider, optional schema, redirect_uri, optional id_token_hint (accepted, never used)
             self.model.begin_oidc_logout(http_inputs, response, request.cookies.get(COOKIE_OIDC_ID_TOKEN),
                                          started_on_the_site=cross_site.started_on_the_site(request.headers),
                                          session_token=request.cookies.get(COOKIE_JAAQL_AUTH))

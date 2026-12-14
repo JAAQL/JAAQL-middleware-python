@@ -214,6 +214,7 @@ class ErrorStubModel(StubModel):
     _send_new_account_verification_email = JAAQLModel._send_new_account_verification_email
     handle_procedure = JAAQLModel.handle_procedure
     exchange_auth_code = JAAQLModel.exchange_auth_code
+    identity_server_unreachable_cookie = JAAQLModel.identity_server_unreachable_cookie
     _gate_run_singleton = JAAQLModel._gate_run_singleton
     _run_federation_procedure = JAAQLModel._run_federation_procedure
     send_email = JAAQLModel.send_email
@@ -457,12 +458,13 @@ class TestWhatIsReported(ServerErrorCase):
         with mock.patch.dict(os.environ, {"KEYCLOAK_URL": "http://127.0.0.1:%d" % closed_port(), "KEYCLOAK_REALM": "lesbij"}), \
                 mock.patch.object(self.model, "call_proc", lambda inputs, account_id, verification_hook=None:
                                   self.model.resend_verification_email(email)):
-            (status, _, _), reports = self.answers(self.call_proc)
-        self.assertEqual(500, status)
+            (status, _, data), reports = self.answers(self.call_proc)
+        # The identity server out of reach (jaaql/utilities/identity_provider.py): 503 with error_code 1034, reported once as what reached for it
+        self.assertEqual((503, 1034), (status, json.loads(data)["error_code"]))
         self.assertEqual(1, len(reports))
         self.assertServerContract(reports[0])
-        self.assertTrue(reports[0]["error_condensed"].startswith("ConnectionError: "), reports[0]["error_condensed"])
-        self.assertEqual("jaaql/mvc/model.py", reports[0]["source_file"])
+        self.assertEqual("Unreachable: The identity server cannot be reached: connection refused", reports[0]["error_condensed"])
+        self.assertIn("\nAnswered: 503 (error_code 1034)\n", reports[0]["stacktrace"])
         report = json.dumps(reports[0])
         self.assertNotIn("someone", report)
         self.assertNotIn("example.com", report)
@@ -1238,7 +1240,9 @@ class TestTheCodeExchange(ServerErrorCase):
         self.assertRedirected(answer)
         self.assertEqual(1, len(reports))
         self.assertServerContract(reports[0])
-        self.assertTrue(reports[0]["error_condensed"].startswith("ConnectionError: "), reports[0]["error_condensed"])
+        # Seen as the identity server out of reach (jaaql/utilities/identity_provider.py), named by the class of the failure only
+        self.assertTrue(reports[0]["error_condensed"].startswith("Unreachable: The identity server cannot be reached: ConnectionError"),
+                        reports[0]["error_condensed"])
         self.assertNotIn("client_id=x", json.dumps(reports[0]))
         self.assertIn("\nAnswered: 302, to the page the login started from or the application, not logged in\n", reports[0]["stacktrace"])
         # The authorization code, still unredeemed, and the state are never sent: the route's inputs are named only

@@ -15,13 +15,14 @@ except ImportError:
     orjson = None
 from datetime import datetime, date, time
 from jaaql.exceptions.custom_http_status import CustomHTTPStatus
-from jaaql.exceptions.jaaql_interpretable_handled_errors import UnhandledJaaqlServerError, NotYetInstalled, client_error, UserUnauthorized
+from jaaql.exceptions.jaaql_interpretable_handled_errors import UnhandledJaaqlServerError, NotYetInstalled, client_error, UserUnauthorized, \
+    IdentityServerUnreachable
 import dataclasses
 import decimal
 from queue import Queue
 from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JAAQL_AUTH, COOKIE_LOGIN_MARKER, COOKIE_ATTR_PATH
 from jaaql.utilities.utils import time_delta_ms, Profiler
-from jaaql.utilities import sentinel, slow_queries, server_errors
+from jaaql.utilities import sentinel, slow_queries, server_errors, identity_provider
 from jaaql.mvc import box_peer, cross_site
 from flask import Response, Flask, request, jsonify, current_app, has_request_context
 from flask.json.provider import DefaultJSONProvider
@@ -590,11 +591,18 @@ class BaseJAAQLController:
             def routed_function(view_func_local, **kwargs):
                 # The request's scope: who asked, on which route, the server faults noted while it runs. Its queries are timed for
                 # slow-query reports unless those are off or the route is a deploy or tooling one. A failed request is seen here, before
-                # Flask answers it, for a server-error report (jaaql/utilities/server_errors.py), and raised on unchanged
+                # Flask answers it, for a server-error report (jaaql/utilities/server_errors.py), and raised on unchanged; but for the identity
+                # server out of reach on a route that cannot go on without it (jaaql/utilities/identity_provider.py), answered 503 with error_code
+                # 1034 (IdentityServerUnreachable) and reported as what reached for it
                 with slow_queries.request_scope(route, request.method, request.path, request.headers.get(HEADER__user_agent),
                                                 slow=route not in SLOW_QUERY__unreported_routes and slow_queries.enabled()):
                     try:
                         return handle_route(view_func_local, **kwargs)
+                    except identity_provider.Unreachable as unreachable:
+                        answer = IdentityServerUnreachable()
+                        server_errors.request_failed(unreachable, route, self.model.has_installed, answered=server_errors.answered_of(answer))
+                        setattr(answer, server_errors.ATTR__seen, True)
+                        raise answer from unreachable
                     except BaseException as ex:
                         server_errors.request_failed(ex, route, self.model.has_installed)
                         raise
@@ -988,6 +996,9 @@ class BaseJAAQLController:
         def interpretable_response(error: JaaqlInterpretableHandledError):
             res = jsonify(interpretable_body(error))
             res.status = error.response_code
+            if getattr(error, "cookie", None):
+                # IdentityServerUnreachable's cookie, which tells the page why
+                res.headers.add("Set-Cookie", error.cookie)
             return BaseJAAQLController._cors(res)
 
         @app.errorhandler(HttpStatusException)

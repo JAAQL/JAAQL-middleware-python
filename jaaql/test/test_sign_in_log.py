@@ -293,7 +293,8 @@ class TestTheSignInLog(SignInLogCase):
         self.assertSignedIn(self.sign_in(Federating(), known=False, token=id_token(email_verified=False)))
         logged = self.logged()
         self.assertNothingPersonal(logged)
-        self.assertIn("Warning: the verification email of a new account was not sent: ConnectionError", logged)
+        self.assertIn("Warning: the verification email of a new account was not sent: the identity server cannot be reached: connection refused",
+                      logged)
 
     def test_a_failure_before_the_procedure_runs(self):
         # The registry's parameters cannot be read: the log says so, the values never reach it

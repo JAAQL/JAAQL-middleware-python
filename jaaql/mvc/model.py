@@ -39,10 +39,10 @@ from jaaql.utilities.cron import check_if_should_fire_cron
 from jaaql.utilities.utils import get_jaaql_root, get_base_url
 from jaaql.db.db_utils import create_interface, jaaql__encrypt, create_interface_for_db, jaaql__decrypt, requested_database
 from jaaql.db.db_utils_no_circ import submit, get_required_db, objectify, _describe_rejected_value
-from jaaql.utilities import crypt_utils, slow_queries, server_errors, verify_email_resends, process_slots
+from jaaql.utilities import crypt_utils, slow_queries, server_errors, verify_email_resends, process_slots, identity_provider
 from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JAAQL_AUTH, COOKIE_OIDC, COOKIE_OIDC_RETURN, \
     COOKIE_LOGIN_MARKER, get_sloppy_cookie_attrs, COOKIE_ATTR_MAX_AGE, COOKIE_ATTR_PATH, COOKIE_OIDC_ID_TOKEN, COOKIE_ATTR_SAME_SITE, \
-    COOKIE_VAL_STRICT, COOKIE_OIDC_LOGOUT
+    COOKIE_VAL_STRICT, COOKIE_OIDC_LOGOUT, COOKIE_IDENTITY_SERVER_UNREACHABLE, COOKIE_VAL_LAX, COOKIE_ATTR_EXPIRES, format_cookie
 from jaaql.mvc.response import *
 from jaaql.mvc import box_peer
 from jaaql.mvc.box_peer import is_the_box
@@ -237,6 +237,17 @@ def audit_trail_install_function() -> str:
 # another issuer or audience than JAAQL's configuration expects. Anyone can send the rest: a key Keycloak does not publish, an algorithm
 # not allowed, a response expired or malformed
 JARM__servers_failures = (jwt.PyJWKClientConnectionError, jwt.InvalidIssuerError, jwt.InvalidAudienceError)
+
+ERR__discovery_not_json = "answered with something that is no discovery document"
+
+# What the cookie COOKIE_IDENTITY_SERVER_UNREACHABLE says to the page: a sign-out ended the application's session without the identity server,
+# or a sign-in could not start or come back for want of it
+UNREACHABLE__sign_out = "sign-out"
+UNREACHABLE__sign_in = "sign-in"
+SECONDS__unreachable_cookie = 300
+# Keycloak's own cookies in the browser that hold its session (its single sign-on): on the application's origin, as BATON's installRealm sets the
+# realm's frontendUrl to the application's address, under the realm's path
+KEYCLOAK__session_cookies = ("KEYCLOAK_IDENTITY", "KEYCLOAK_SESSION")
 
 MODIFIER__allow_conflicts = " ON CONFLICT DO NOTHING"
 
@@ -493,6 +504,8 @@ def _keycloak_failure_description(ex) -> str:
     # names the URL it failed on and a user lookup's query string is the address
     if isinstance(ex, JaaqlInterpretableHandledError):
         return type(ex).__name__
+    if isinstance(ex, identity_provider.Unreachable):
+        return "the identity server cannot be reached: " + ex.kind
     status = getattr(getattr(ex, "response", None), "status_code", None)
     return type(ex).__name__ + ("" if status is None else " (Keycloak answered %s)" % status)
 
@@ -1095,13 +1108,27 @@ WHERE
         }
 
     def fetch_discovery_content(self, database: str, provider: str, tenant: str, discovery_url: str = None):
+        # Kept in each worker once fetched. A discovery document that cannot be had (the identity server down, hanging or busy in this worker,
+        # an error answer, something that is no JSON) is identity_provider.Unreachable: a sign-in cannot start without it, and a sign-out
+        # ends the application's session without it (begin_oidc_logout)
         lookup = database + ":" + provider + ":" + tenant
         discovery = self.DISCOVERY_CACHE.get(lookup)
         if not discovery:
-            res = requests.get(discovery_url)
+            res = identity_provider.sent(requests.get, discovery_url)
+            what = identity_provider.what_of(discovery_url)
             if res.status_code != 200:
-                raise Exception(f"Failed to fetch discovery document for {provider}, {tenant} with url {discovery_url}")
-            self.DISCOVERY_CACHE[lookup] = res.json()
+                if res.status_code < 500:
+                    identity_provider.say("GET", discovery_url, what, identity_provider.KIND__answered % res.status_code)
+                raise identity_provider.Unreachable(identity_provider.KIND__answered % res.status_code)
+            try:
+                content = res.json()
+            except ValueError:
+                identity_provider.say("GET", discovery_url, what, ERR__discovery_not_json)
+                raise identity_provider.Unreachable(ERR__discovery_not_json)
+            if not isinstance(content, dict):
+                identity_provider.say("GET", discovery_url, what, ERR__discovery_not_json)
+                raise identity_provider.Unreachable(ERR__discovery_not_json)
+            self.DISCOVERY_CACHE[lookup] = content
             discovery = self.DISCOVERY_CACHE[lookup]
         return discovery
 
@@ -1119,7 +1146,8 @@ WHERE
         lookup = database + ":" + provider + ":" + tenant
         jwks = self.JWKS_CACHE.get(lookup)
         if not jwks:
-            self.JWKS_CACHE[lookup] = PyJWKClient(jwks_url)
+            # Fetched as every call to the identity provider is: a place in this worker, a timeout, one line when it fails
+            self.JWKS_CACHE[lookup] = identity_provider.KeySet(jwks_url)
             jwks = self.JWKS_CACHE[lookup]
         return jwks
 
@@ -1231,6 +1259,9 @@ WHERE
                 if isinstance(jarms_ex, JARM__servers_failures):
                     server_errors.request_failed(jarms_ex, ENDPOINT__oidc_get_token, self.has_installed,
                                                  answered=server_errors.ANSWERED__oidc_exchange)
+                if isinstance(jarms_ex, (identity_provider.Unreachable, jwt.PyJWKClientConnectionError)):
+                    # The realm's keys could not be had: the page is told the identity server could not be reached
+                    response.cookies[COOKIE_IDENTITY_SERVER_UNREACHABLE] = self.identity_server_unreachable_cookie(UNREACHABLE__sign_in)
                 response.response_code = HTTPStatus.FOUND
                 response.raw_headers["Location"] = oidc_state[KEY__redirect_uri]
                 return
@@ -1277,11 +1308,14 @@ WHERE
                 "kid": self.jwks["keys"][0]["kid"]
             })
 
-        token_response = self.idp_session.post(
+        token_response = identity_provider.sent(
+            self.idp_session.post,
             token_endpoint,
             data=token_request_payload,
             **kwargs
         )
+        if identity_provider.is_server_error(token_response):
+            raise identity_provider.answered_with_server_error(token_response)
 
         token_data = token_response.json()
         if token_data.get("error") == "invalid_grant":
@@ -1339,12 +1373,13 @@ WHERE
 
         sub = id_payload.get("sub")
 
-        # A session of its own, which a refresh asks Keycloak about (jaaql/mvc/ended_sessions.py): its user, and when it issued this sign-in
+        # A session of its own, which a refresh asks Keycloak about (jaaql/mvc/ended_sessions.py): its user, when it issued this sign-in, and
+        # the fingerprint of the ID token kept for the sign-out, which posts that token for this session only (begin_oidc_logout)
         account, address = self._federate_and_issue_jwt(
             sub, provider, tenant, id_payload, ip_address, response,
             application=application, schema=oidc_state["schema"],
             database_user_registry=database_user_registry,
-            session=ended_sessions.new_session(sub, id_payload.get("iat"))
+            session=ended_sessions.new_session(sub, id_payload.get("iat"), id_token)
         )
 
         # Kept for the sign-out, which sends it to the identity provider as id_token_hint (begin_oidc_logout)
@@ -1684,6 +1719,21 @@ WHERE
             response.raw_headers["Location"] = redirect_target
             return
 
+        try:
+            self._start_sign_in(inputs, response)
+        except identity_provider.Unreachable as unreachable:
+            # Neither a hang nor a server error: 503 at once with JAAQL's error body (error_code 1034), which BATON's sign-in card shows as
+            # "signing in is not possible at the moment", and the cookie that tells it why
+            raise IdentityServerUnreachable(cookie=self.identity_server_unreachable_cookie(UNREACHABLE__sign_in)) from unreachable
+
+    def identity_server_unreachable_cookie(self, what: str) -> str:
+        """The cookie that tells the page the identity server could not be used (what: UNREACHABLE__sign_out or UNREACHABLE__sign_in)"""
+        return format_cookie(COOKIE_IDENTITY_SERVER_UNREACHABLE, what, {COOKIE_ATTR_SAME_SITE: COOKIE_VAL_LAX, COOKIE_ATTR_PATH: "/",
+                                                                        COOKIE_ATTR_MAX_AGE: str(SECONDS__unreachable_cookie)}, self.is_https)
+
+    def _start_sign_in(self, inputs: dict, response: JAAQLResponse):
+        # A sign-in through the identity provider: its discovery document and, but for OIDC basic, the pushed authorization request, each of
+        # which raises identity_provider.Unreachable when the identity server cannot be used
         schema = inputs.get(KEY__schema, None)
         application = application__select(self.jaaql_lookup_connection, inputs[KEY__application])
         if not schema:
@@ -1815,11 +1865,14 @@ WHERE
                     "kid": self.jwks["keys"][0]["kid"]
                 })
 
-            par_response = self.idp_session.post(
+            par_response = identity_provider.sent(
+                self.idp_session.post,
                 par_endpoint,
                 data=par_payload,
                 **kwargs
             )
+            if identity_provider.is_server_error(par_response):
+                raise identity_provider.answered_with_server_error(par_response)
 
             if par_response.status_code not in (200, 201):
                 print(par_response.status_code)
@@ -2758,13 +2811,13 @@ WHERE
 
     from typing import Any, Dict
 
-    def _kc_get_token(self, timeout=20) -> str:
+    def _kc_get_token(self, timeout=identity_provider.TIMEOUT__admin) -> str:
         kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
         kc_client_id = os.environ.get("KEYCLOAK_REALM_ADMIN_ID", "admin")
         kc_client_secret = self.vault.get_obj(VAULT_KEY__keycloak_realm_admin_secret) \
             if self.vault.has_obj(VAULT_KEY__keycloak_realm_admin_secret) \
             else os.environ.get("KEYCLOAK_REALM_ADMIN_SECRET", "admin")
-        resp = requests.post(
+        resp = identity_provider.sent(requests.post,
             f"{kc_base}/realms/master/protocol/openid-connect/token",
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             data={
@@ -2785,11 +2838,11 @@ WHERE
         # The Keycloak user (its UserRepresentation) whose username is exactly this one
         kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
         kc_realm = os.environ["KEYCLOAK_REALM"]
-        r = requests.get(
+        r = identity_provider.sent(requests.get,
             f"{kc_base}/admin/realms/{kc_realm}/users",
             headers={"Authorization": f"Bearer {access_token}"},
             params={"username": username, "exact": "true"},
-            timeout=20,
+            timeout=identity_provider.TIMEOUT__admin,
         )
         r.raise_for_status()
         for u in r.json() or []:
@@ -2806,10 +2859,10 @@ WHERE
         """
         kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
         kc_realm = os.environ["KEYCLOAK_REALM"]
-        r = requests.put(
+        r = identity_provider.sent(requests.put,
             f"{kc_base}/admin/realms/{kc_realm}/users/{user_id}/send-verify-email",
             headers={"Authorization": f"Bearer {access_token}"},
-            timeout=20,
+            timeout=identity_provider.TIMEOUT__admin_mail,
         )
         if 200 <= r.status_code < 300:
             return
@@ -2826,10 +2879,10 @@ WHERE
         kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
         kc_realm = os.environ["KEYCLOAK_REALM"]
         try:
-            r = requests.get(
+            r = identity_provider.sent(requests.get,
                 f"{kc_base}/admin/realms/{kc_realm}/users/{user_id}",
                 headers={"Authorization": f"Bearer {access_token}"},
-                timeout=20,
+                timeout=identity_provider.TIMEOUT__admin,
             )
             r.raise_for_status()
             actions = r.json().get("requiredActions")
@@ -2911,20 +2964,20 @@ WHERE
         # password could still use. Group membership and other required actions are not credentials and stay as they are
         kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
         kc_realm = os.environ["KEYCLOAK_REALM"]
-        creds = requests.get(
+        creds = identity_provider.sent(requests.get,
             f"{kc_base}/admin/realms/{kc_realm}/users/{user_id}/credentials",
             headers={"Authorization": f"Bearer {access_token}"},
-            timeout=20,
+            timeout=identity_provider.TIMEOUT__admin,
         )
         creds.raise_for_status()
         for c in creds.json():
             cid = c.get("id")
             if not cid:
                 continue
-            d = requests.delete(
+            d = identity_provider.sent(requests.delete,
                 f"{kc_base}/admin/realms/{kc_realm}/users/{user_id}/credentials/{cid}",
                 headers={"Authorization": f"Bearer {access_token}"},
-                timeout=20,
+                timeout=identity_provider.TIMEOUT__admin,
             )
             if d.status_code != HTTPStatus.NO_CONTENT:
                 d.raise_for_status()
@@ -2935,10 +2988,10 @@ WHERE
         # or a factor, set its own new password and enrol its own factor
         kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
         kc_realm = os.environ["KEYCLOAK_REALM"]
-        r = requests.post(
+        r = identity_provider.sent(requests.post,
             f"{kc_base}/admin/realms/{kc_realm}/users/{user_id}/logout",
             headers={"Authorization": f"Bearer {access_token}"},
-            timeout=20,
+            timeout=identity_provider.TIMEOUT__admin,
         )
         if r.status_code != HTTPStatus.NO_CONTENT:
             r.raise_for_status()
@@ -2991,14 +3044,14 @@ WHERE
     def _kc_set_temp_password(self, access_token: str, user_id: str, temp_pw: str) -> None:
         kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
         kc_realm = os.environ["KEYCLOAK_REALM"]
-        r = requests.put(
+        r = identity_provider.sent(requests.put,
             f"{kc_base}/admin/realms/{kc_realm}/users/{user_id}/reset-password",
             headers={
                 "Authorization": f"Bearer {access_token}",
                 "Content-Type": "application/json",
             },
             json={"type": "password", "value": temp_pw, "temporary": True},
-            timeout=20,
+            timeout=identity_provider.TIMEOUT__admin,
         )
         r.raise_for_status()
 
@@ -3008,14 +3061,14 @@ WHERE
         uid = self._kc_find_user_id_by_username(access_token, username)
         if uid:
             return uid
-        r = requests.post(
+        r = identity_provider.sent(requests.post,
             f"{kc_base}/admin/realms/{kc_realm}/users",
             headers={
                 "Authorization": f"Bearer {access_token}",
                 "Content-Type": "application/json",
             },
             json={"username": username, "email": username, "enabled": True, "emailVerified": True},
-            timeout=20,
+            timeout=identity_provider.TIMEOUT__admin,
         )
         if r.status_code == HTTPStatus.CONFLICT.value:
             # Race with another creator: fetch id again
@@ -3103,11 +3156,11 @@ WHERE
         # (also one made meanwhile), which is then left as it is
         kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
         kc_realm = os.environ["KEYCLOAK_REALM"]
-        r = requests.post(
+        r = identity_provider.sent(requests.post,
             f"{kc_base}/admin/realms/{kc_realm}/users",
             headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
             json={"username": username, "email": username, "enabled": True, "emailVerified": False},
-            timeout=20,
+            timeout=identity_provider.TIMEOUT__admin,
         )
         if r.status_code == HTTPStatus.CONFLICT.value:
             return None
@@ -3119,11 +3172,11 @@ WHERE
         # Keycloak mails the address a link through which its owner verifies it and sets their own password (execute-actions-email)
         kc_base = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
         kc_realm = os.environ["KEYCLOAK_REALM"]
-        r = requests.put(
+        r = identity_provider.sent(requests.put,
             f"{kc_base}/admin/realms/{kc_realm}/users/{user_id}/execute-actions-email",
             headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
             json=KEYCLOAK__sign_up_actions,
-            timeout=20,
+            timeout=identity_provider.TIMEOUT__admin_mail,
         )
         if 200 <= r.status_code < 300:
             return
@@ -3246,10 +3299,10 @@ WHERE
 
         kc_base = os.environ["KEYCLOAK_URL"].rstrip("/")
         kc_realm = os.environ["KEYCLOAK_REALM"]
-        d = requests.delete(
+        d = identity_provider.sent(requests.delete,
             f"{kc_base}/admin/realms/{kc_realm}/users/{user_id}",
             headers={"Authorization": f"Bearer {access_token}"},
-            timeout=20,
+            timeout=identity_provider.TIMEOUT__admin,
         )
         if d.status_code not in (HTTPStatus.NO_CONTENT,):
             d.raise_for_status()
@@ -3880,19 +3933,29 @@ WHERE
                           inputs.get(KEY__application) if isinstance(inputs, dict) else None))
 
 
-    def _is_usable_id_token_hint(self, id_token: str, discovery: dict, database: str, provider: str, tenant: str, client_id: str):
-        # Keycloak answers a hint it cannot verify (signed with a key the realm no longer has, as after the realm was made again) with an
-        # error page, "Invalid parameter: id_token_hint", and leaves the session as it was. So the kept ID token is sent only when it is
-        # signed with a key of the realm and was issued to this client; otherwise the sign-out asks, as it did before the token was kept.
-        # Its expiry is not checked: Keycloak takes an ID token past its expiry as a hint
-        try:
-            signing_key = self.fetch_jwks_client(database, provider, tenant, discovery).get_signing_key_from_jwt(id_token)
-            jwt.decode(id_token, signing_key.key, algorithms=discovery.get("id_token_signing_alg_values_supported"), audience=client_id,
-                       options={"verify_exp": False, "verify_iss": False})
-            return True
-        except Exception as ex:
-            print(f"The kept ID token is not sent as id_token_hint: {type(ex).__name__}: {ex}")
-            return False
+    def _kept_id_token_of_the_session(self, session_token: str, id_token: str):
+        """
+        The ID token to post to the identity provider at a sign-out: the one JAAQL kept itself (the oidc_id_token cookie the code exchange set)
+        for the session whose cookie the request carries, or None. The session cookie must be one JAAQL signed (past its expiry is fine while
+        it can still be refreshed), of a person's session that has not ended, and the token the one its sign-in kept
+        (ended_sessions.is_the_kept_id_token). A token a caller sends (id_token_hint) is never posted, and a request without a session posts
+        nothing: else anyone could have JAAQL post a token of their choosing and wait on the identity server for it
+        """
+        if not session_token or not id_token:
+            return None
+        decoded = crypt_utils.jwt_decode(self.vault.get_obj(VAULT_KEY__jwt_crypt_key), session_token, JWT_PURPOSE__oauth, allow_expired=True)
+        if not isinstance(decoded, dict) or ended_sessions.is_anonymous(decoded) or ended_sessions.KEY__session not in decoded:
+            why = "the request carries no session of a person's sign-in"
+        elif datetime.fromisoformat(decoded[KEY__created]) + timedelta(milliseconds=self.refresh_expiry_ms) < datetime.now():
+            why = "the session can no longer be refreshed"
+        elif not ended_sessions.is_the_kept_id_token(decoded, id_token):
+            why = "the ID token that came with it is not the one kept for its session"
+        elif ended_sessions.has_ended(self.jaaql_lookup_connection, decoded):
+            why = "its session has ended already"
+        else:
+            return id_token
+        print("The sign-out posts no ID token to the identity provider, as " + why)
+        return None
 
     def _end_identity_provider_session(self, end_session: str, id_token: str, client_id: str, discovery_url: str) -> bool:
         # The ID token goes to the identity provider from here, in the body of a POST to its end-session endpoint on the backchannel host
@@ -3901,34 +3964,60 @@ WHERE
         # Keycloak behind it, and no configuration shortens them. Keycloak, given the hint without a browser of its own, ends the session the
         # token names (it answers 200 with its logged-out page, or 400 for a hint it cannot verify); the browser then goes on to the
         # end-session page with the client_id only, which asks nothing when Keycloak has no session any more, so the sign-out stays one click.
-        # When this fails (the identity server refuses, times out or presents a certificate that fails verification, or refuses the hint) the
-        # browser goes on all the same, and Keycloak asks there if it still has the session
-        try:
-            answer = self.idp_session.post(
-                _rewrite_endpoint_to_origin(end_session, _keycloak_backchannel_origin(discovery_url)),
-                data={"id_token_hint": id_token, "client_id": client_id}, allow_redirects=False, timeout=TIMEOUT__end_identity_provider_session)
-        except requests.RequestException as ex:
-            print(f"The identity provider's session was not ended from the server, so its sign-out page asks if it still has one: "
-                  f"{type(ex).__name__}: {ex}")
-            return False
+        # When Keycloak refuses the hint (an error answer below 500) the browser goes on all the same and Keycloak asks there if it still has
+        # the session (False). When the identity server cannot be used (refused, no answer within TIMEOUT__end_identity_provider_session, a
+        # certificate that fails verification, a server error, busy in this worker) this raises identity_provider.Unreachable, and the browser
+        # is not sent to it (begin_oidc_logout)
+        answer = identity_provider.sent(self.idp_session.post, _rewrite_endpoint_to_origin(end_session, _keycloak_backchannel_origin(discovery_url)),
+                                        data={"id_token_hint": id_token, "client_id": client_id}, allow_redirects=False,
+                                        timeout=TIMEOUT__end_identity_provider_session)
+        if identity_provider.is_server_error(answer):
+            raise identity_provider.answered_with_server_error(answer)
         if answer.status_code >= 400:
             print(f"The identity provider's session was not ended from the server, so its sign-out page asks if it still has one: it answered "
                   f"{answer.status_code}")
             return False
         return True
 
+    def _signed_out_without_the_identity_provider(self, response: JAAQLResponse, final_app_redirect: str, ended: bool, base_url: str,
+                                                  discovery_url: str):
+        """
+        A sign-out that could not use the identity server (its discovery document or the end of its session could not be had: down, hanging,
+        too slow, failing verification, a server error, busy in this worker). The browser is not sent to the identity server's sign-out page,
+        which would answer nginx's 502 or 504 at best: it goes back to where the application wants it, at once.
+
+        When this sign-out ended the application's session (ended: started on the site, with the kept ID token), the page is told so
+        (COOKIE_IDENTITY_SERVER_UNREACHABLE "sign-out"), and the browser forgets Keycloak's session: its session cookies (KEYCLOAK__session_cookies,
+        on the application's origin under the realm's path, where BATON's installRealm puts Keycloak's pages) are deleted, so that the next
+        sign-in in this browser asks for the password, the identity server not having been told to end the session. Keycloak keeps that session
+        until its own idle timeout, held by no browser. A sign-out that ended nothing (a page elsewhere sent the browser here) changes nothing
+        """
+        if ended:
+            response.cookies[COOKIE_IDENTITY_SERVER_UNREACHABLE] = self.identity_server_unreachable_cookie(UNREACHABLE__sign_out)
+            realm = ended_sessions.realm_of(discovery_url)
+            if realm:
+                path = urllib.parse.urlsplit(base_url).path.rstrip("/") + "/realms/" + urllib.parse.quote(realm, safe="") + "/"
+                for name in KEYCLOAK__session_cookies:
+                    # As Keycloak sets them (Secure, SameSite=None, on http://localhost too), so the browser takes the deletion
+                    response.cookies[name] = format_cookie(name, "", {COOKIE_ATTR_PATH: path, COOKIE_ATTR_MAX_AGE: "0",
+                                                                      COOKIE_ATTR_EXPIRES: "Thu, 01 Jan 1970 00:00:00 GMT",
+                                                                      COOKIE_ATTR_SAME_SITE: "None"}, True)
+        response.response_code = HTTPStatus.FOUND
+        response.raw_headers["Location"] = final_app_redirect
+
     def begin_oidc_logout(self, inputs: dict, response: JAAQLResponse, id_token_cookie: str = None, started_on_the_site: bool = True,
                           session_token: str = None):
         """
-		Start RP-initiated logout: clear app cookies (when the kept ID token came with the request), set the logout state cookie (Strict), and
-		302 to OP end-session.
+		Start RP-initiated logout: end the application's session (when the kept ID token came with the request), post the kept ID token to the
+		identity provider (when it is the one kept for the session whose cookie came with it), set the logout state cookie (Strict), and 302 to
+		OP end-session. When the identity server cannot be used, 302 back to the application at once instead (_signed_out_without_the_identity_provider).
 		inputs requires:
 			- KEY__application
 			- KG__user_registry__provider
 			- KG__user_registry__tenant
 			- KEY__redirect_uri (final place in your app after logout, e.g. "logged-out" or "")
-			- optional: "id_token_hint" (if you persisted the ID token)
-		id_token_cookie: the oidc_id_token cookie the code exchange set, the hint when the inputs carry none
+			- optional: "id_token_hint", accepted for older callers and never used: only the kept ID token of the request's session is posted
+		id_token_cookie: the oidc_id_token cookie the code exchange set
 		started_on_the_site: False when the browser says a page on another site or another host started the request (jaaql/mvc/cross_site.py)
 		session_token: the session cookie (jaaql_auth), whose session ends on the server where the application's session ends here
 		"""
@@ -3952,7 +4041,7 @@ WHERE
         if not schema:
             schema = application[KG__application__default_schema]
 
-        # Resolve registry and discovery
+        # Resolve the registry, from JAAQL's own database only: nothing here asks the identity server yet
         database = application_schema__select(self.jaaql_lookup_connection, inputs[KEY__application], schema)
         user_registry = user_registry__select(self.jaaql_lookup_connection, inputs[KG__user_registry__provider], inputs[KG__user_registry__tenant])
         db_user_registry = database_user_registry__select(
@@ -3960,24 +4049,47 @@ WHERE
         	inputs[KG__user_registry__provider], inputs[KG__user_registry__tenant],
         	database[KG__application_schema__database]
         )
-
-        discovery = self.fetch_discovery_content(
-        	database[KG__application_schema__database],
-        	inputs[KG__user_registry__provider],
-        	inputs[KG__user_registry__tenant],
-        	user_registry[KG__user_registry__discovery_url]
-        )
-
-        end_session = discovery.get("end_session_endpoint")
-        if not end_session:
-            # Fallback for older KC if discovery is missing the field
-            issuer = discovery.get("issuer", "").rstrip("/")
-            end_session = issuer + "/protocol/openid-connect/logout"
+        client_id = db_user_registry[KG__database_user_registry__client_id]
 
         # Final hop inside YOUR app after KC returns
         final_app_redirect = application[KG__application__base_url] + "/" + (inputs.get(KEY__redirect_uri) or "")
         # The URL that KC will call after it logs the user out (your handler)
         post_logout = application[KG__application__base_url] + "/api" + ENDPOINT__oidc_post_logout
+
+        # The kept ID token comes only with a sign-out started on the site: it is SameSite=Strict, and this route is a GET that a page on any
+        # other site can send the browser to. A page on another host of the same site gets it too, which the browser's Sec-Fetch-Site gives
+        # away (started_on_the_site). So only for a sign-out started on the application's own pages does the application's own session end
+        # here, at once, before the identity server is asked anything, so that it ends whatever the identity server does. Otherwise the identity
+        # provider asks "Do you want to log out?" when it has a session, and the application's session ends when it returns to
+        # /oidc/post-logout (finish_oidc_logout) with the logout state cookie, which the browser sends there only after a sign-out started on
+        # the site or a question answered there; when it has no session it asks nothing, and a sign-out a page elsewhere started then ends
+        # nothing either. Leaving the token alone also keeps the person's own next sign-out one click.
+        # The token is posted only when it is the one kept for the session whose cookie came with it, and only once (_kept_id_token_of_the_session),
+        # which is read before that session ends here; a caller's id_token_hint never is: with a token of a session of its own choosing in the
+        # hint, Keycloak would end that one without asking, and a client of it with front-channel logout would make Keycloak return from a page
+        # of its own, on the application's origin, from which the browser does send the logout state cookie
+        on_the_site = bool(id_token_cookie) and started_on_the_site
+        kept_id_token = self._kept_id_token_of_the_session(session_token, id_token_cookie) if on_the_site else None
+        if on_the_site:
+            self._end_oidc_application_session(response, session_token)
+        # Optional: clear the UI helper marker
+        response.set_cookie(COOKIE_LOGIN_MARKER, value="", is_https=self.is_https, attributes=get_sloppy_cookie_attrs())
+
+        try:
+            discovery = self.fetch_discovery_content(database[KG__application_schema__database], inputs[KG__user_registry__provider],
+                                                     inputs[KG__user_registry__tenant], user_registry[KG__user_registry__discovery_url])
+            end_session = discovery.get("end_session_endpoint")
+            if not end_session:
+                # Fallback for older KC if discovery is missing the field
+                issuer = discovery.get("issuer", "").rstrip("/")
+                end_session = issuer + "/protocol/openid-connect/logout"
+            if kept_id_token:
+                self._end_identity_provider_session(end_session, kept_id_token, client_id, user_registry[KG__user_registry__discovery_url])
+        except requests.RequestException:
+            # identity_provider.Unreachable among them, each already printed as one line
+            self._signed_out_without_the_identity_provider(response, final_app_redirect, on_the_site, application[KG__application__base_url],
+                                                           user_registry[KG__user_registry__discovery_url])
+            return
 
         # The logout round trip's state: the identity provider hands it back to /oidc/post-logout as it was given, signed so that that route
         # knows where the application wants to land and where the logout state cookie lives (and nothing else) whether or not that cookie
@@ -3993,43 +4105,14 @@ WHERE
 
         response.set_cookie(COOKIE_OIDC_LOGOUT, value=state, attributes=self._oidc_logout_state_cookie_attrs(cookie_path), is_https=self.is_https)
 
-        # The kept ID token comes only with a sign-out started on the site: it is SameSite=Strict, and this route is a GET that a page on any
-        # other site can send the browser to. A page on another host of the same site gets it too, which the browser's Sec-Fetch-Site gives
-        # away (started_on_the_site). So only for a sign-out started on the application's own pages does the application's own session end
-        # here, at once, and the token is used, once. Otherwise the identity provider asks "Do you want to log out?" when it has a session, and
-        # the application's session ends when it returns to /oidc/post-logout (finish_oidc_logout) with the logout state cookie, which the
-        # browser sends there only after a sign-out started on the site or a question answered there; when it has no session it asks nothing,
-        # and a sign-out a page elsewhere started then ends nothing either. Leaving the token alone also keeps the person's own next sign-out
-        # one click
-        on_the_site = bool(id_token_cookie) and started_on_the_site
-        if on_the_site:
-            self._end_oidc_application_session(response, session_token)
-        # Optional: clear the UI helper marker
-        response.set_cookie(COOKIE_LOGIN_MARKER, value="", is_https=self.is_https, attributes=get_sloppy_cookie_attrs())
-
         # Build front-channel logout URL (Keycloak requires either id_token_hint OR client_id with post_logout_redirect_uri). It carries the
-        # client_id, never the ID token (_end_identity_provider_session)
+        # client_id, never the ID token (_end_identity_provider_session): with its session ended by the post, Keycloak asks nothing there
         url = urllib.parse.urlsplit(end_session)
         q = dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
 
         q["post_logout_redirect_uri"] = post_logout
         q["state"] = state
-        q["client_id"] = db_user_registry[KG__database_user_registry__client_id]  # KC >= 18 accepts this fallback
-
-        # With the ID token of the login (the one the code exchange kept, unless the caller sent one), Keycloak ends that session
-        # without asking whether to log out, and then the end-session page asks nothing either; with only the client_id it asks on its
-        # logout-confirm page when it has a session, as it did before the token was kept. Neither is used for a sign-out a page elsewhere
-        # started: with a token of a session of its own choosing in the hint, Keycloak would end that one without asking, and a client of it
-        # with front-channel logout would make Keycloak return from a page of its own, on the application's origin, from which the browser
-        # does send the logout state cookie
-        id_token_hint = inputs.get("id_token_hint") if started_on_the_site else None
-        if not id_token_hint and on_the_site and self._is_usable_id_token_hint(
-                id_token_cookie, discovery, database[KG__application_schema__database], inputs[KG__user_registry__provider],
-                inputs[KG__user_registry__tenant], db_user_registry[KG__database_user_registry__client_id]):
-            id_token_hint = id_token_cookie
-        if id_token_hint:
-            self._end_identity_provider_session(end_session, id_token_hint, db_user_registry[KG__database_user_registry__client_id],
-                                                user_registry[KG__user_registry__discovery_url])
+        q["client_id"] = client_id  # KC >= 18 accepts this fallback
 
         logout_url = urllib.parse.urlunsplit((
             url.scheme, url.netloc, url.path,

@@ -547,6 +547,24 @@ class RequestRefused(JaaqlInterpretableHandledError):
         )
 
 
+
+class IdentityServerUnreachable(JaaqlInterpretableHandledError):
+    # The identity server (Keycloak) could not be asked what the request needs: down, hanging, too slow, failing verification, answering with
+    # a server error, or already waited on by as many requests as a worker lets wait (jaaql/utilities/identity_provider.py). Not the client's:
+    # 503, and reported as any server error is. cookie: a Set-Cookie value the answer carries (JAAQLModel.identity_server_unreachable_cookie)
+    def __init__(self, descriptor=None, cookie: str = None):
+        self.cookie = cookie
+        super().__init__(
+            error_code=1034,
+            http_response_code=503,
+            table_name=None,
+            message="The identity server cannot be reached at the moment. Please try again in a moment.",
+            column_name=None,
+            _set=None,
+            index=None,
+            descriptor=descriptor
+        )
+
 # The error a client error (4xx) is answered with when it was raised with a status and a message alone (an HttpStatusException, or werkzeug's
 # own answer to a request it cannot route or read), by its status
 CLIENT_ERRORS__by_status = {
