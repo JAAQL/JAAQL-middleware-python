@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
-from jaaql.mvc import model, base_model
+from jaaql.mvc import model, base_model, application_functions
 from jaaql.mvc.model import JAAQLModel
 from jaaql.mvc.public_frames import PublicFrames, same_sql, view_sql, prepared_sql
 from jaaql.mvc import controller as controller_module
@@ -53,8 +53,8 @@ def stub_model(public=PUBLIC):
     stub._lookup_cached_query = lambda trimmed: JAAQLModel._lookup_cached_query(stub, trimmed)
     stub.public_frames = lambda: JAAQLModel.public_frames(stub)
     stub._hold_anonymous_to_the_application = lambda inputs: JAAQLModel._hold_anonymous_to_the_application(stub, inputs)
-    # Whether a public name has one function is asked of the database (test_a_public_name_with_more_than_one_function_...): not here
-    stub._one_function_guard = lambda guard, name: guard
+    # Which functions of the name the database has is asked of it (test_a_public_name_with_more_than_one_function_...): not here
+    stub._application_function_guard = lambda guard, name, anonymous: guard
     return stub
 
 
@@ -62,7 +62,9 @@ class AnonymousCase(unittest.TestCase):
 
     def run_route(self, route, inputs, anonymous, public=PUBLIC):
         stub = stub_model(public)
+        # A person's account keeps no special right (jaaql/mvc/application_functions.py)
         with mock.patch.object(model, "submit", return_value="submitted") as submitted, \
+                mock.patch.object(model, "keeps_every_right", return_value=False), \
                 mock.patch.object(model, "is_federation_procedure", return_value=False):
             if route == "execute":
                 result = JAAQLModel.execute(stub, inputs, "account", is_the_anonymous_user=anonymous)
@@ -150,7 +152,7 @@ class TestCallProc(AnonymousCase):
     def test_a_public_name_with_more_than_one_function_is_refused_in_the_database_the_call_resolves_to(self):
         for functions, refused in [(2, True), (1, False)]:
             stub = stub_model()
-            stub._one_function_guard = lambda guard, name: JAAQLModel._one_function_guard(stub, guard, name)
+            stub._application_function_guard = lambda guard, name, anonymous: JAAQLModel._application_function_guard(stub, guard, name, anonymous)
             stub._super_interface = lambda database: "super interface of " + database
             asked = []
 
@@ -160,10 +162,11 @@ class TestCallProc(AnonymousCase):
 
             def count(interface, query, parameters=None, as_objects=False):
                 asked.append((interface, parameters["name"]))
-                return {"functions": functions}
+                return {"own": functions, "from_extensions": 0}
 
             with mock.patch.object(model, "submit", side_effect=resolve), mock.patch.object(model, "is_federation_procedure", return_value=False), \
-                    mock.patch.object(model, "execute_supplied_statement_singleton", side_effect=count), \
+                    mock.patch.object(model, "keeps_every_right", return_value=False), \
+                    mock.patch.object(application_functions, "execute_supplied_statement_singleton", side_effect=count), \
                     contextlib.redirect_stdout(io.StringIO()) as printed:
                 if refused:
                     with self.assertRaises(RequestForbidden):
@@ -172,9 +175,9 @@ class TestCallProc(AnonymousCase):
                 else:
                     self.assertEqual("submitted", JAAQLModel.call_proc(stub, {"query": "demo.insert", "parameters": {}}, "account",
                                                                        is_the_anonymous_user=True))
-                # A person's call is not asked about
-                JAAQLModel.call_proc(stub, {"query": "demo.insert", "parameters": {}}, "account")
-            self.assertEqual([("super interface of database", "demo.insert")], asked)
+                # A person's call is asked about too, and served whatever the number of functions: PostgreSQL picks by the arguments
+                self.assertEqual("submitted", JAAQLModel.call_proc(stub, {"query": "demo.insert", "parameters": {}}, "account"))
+            self.assertEqual([("super interface of database", "demo.insert")] * 2, asked)
 
     def test_a_person_calls_every_procedure_as_before(self):
         for name in ["person.update", "demo.insert"]:

@@ -501,12 +501,17 @@ class TestJaaqlDatabaseGuard(unittest.TestCase):
                                config=None, get_db_crypt_key=lambda: b"key", jaaql_lookup_connection="lookup", cached_canned_query_service=None,
                                prevent_arbitrary_queries=False, query_cache_is_stale=lambda: False, reload_cache=mock.Mock())
         stub._lookup_cached_query = lambda trimmed: JAAQLModel._lookup_cached_query(stub, trimmed)
-        with mock.patch.object(model, "submit", return_value="submitted") as submitted, \
+        stub._application_function_guard = lambda guard, name, anonymous: JAAQLModel._application_function_guard(stub, guard, name, anonymous)
+        stub._super_interface = mock.Mock(side_effect=AssertionError("database jaaql is refused before its catalog is read"))
+        patch, asked_while_called = self.may_use(set())
+        with patch, mock.patch.object(model, "submit", return_value="submitted") as submitted, \
                 mock.patch.object(model, "is_federation_procedure", return_value=False):
             JAAQLModel.submit(stub, {"query": "SELECT 1"}, "person-role", ip_address="127.0.0.1")
             JAAQLModel.call_proc(stub, {"query": "account.update", "parameters": {}}, "person-role")
             JAAQLModel.execute(stub, {"query": {"a": "index.frame.ts:0"}}, "person-role")
             JAAQLModel.submit(stub, {"query": "SELECT 1"}, "dba", server_authored_query=True)
+        # /call-proc asks once whether the account keeps every right (jaaql/mvc/application_functions.py): a person does not
+        self.assertEqual(["person-role"], asked_while_called)
         guards = [call.kwargs.get("database_guard") for call in submitted.call_args_list]
         self.assertTrue(all(callable(guard) for guard in guards[:3]), guards)
         self.assertIsNone(guards[3])

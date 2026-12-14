@@ -20,6 +20,7 @@ it creates and drops the databases jaaql and jaaql_test_public_frames and those 
 """
 import contextlib
 import io
+import json
 import os
 import threading
 import time
@@ -98,7 +99,7 @@ class PostgresRoutesModel(StubModel):
     shallow_federate_batch_potential_with_api_key = JAAQLModel.shallow_federate_batch_potential_with_api_key
     get_vault_repeatable_salt = BaseJAAQLModel.get_vault_repeatable_salt
     get_repeatable_salt = BaseJAAQLModel.get_repeatable_salt
-    _one_function_guard = JAAQLModel._one_function_guard
+    _application_function_guard = JAAQLModel._application_function_guard
     _super_interface = JAAQLModel._super_interface
 
     def __init__(self, vault, lookup, accounts):
@@ -622,6 +623,89 @@ class TestUpgradeOfJaaqlDatabase(JaaqlDatabaseCase):
         self.assertEqual(200, send("dba", "/submit", {"query": "SELECT configure_database_for_use_with_jaaql(:database)", "database": "jaaql",
                                                       "parameters": {"database": OWNED_DATABASE}}).status_code)
         self.assertEqual((True, True, False, True), self.configured(OWNED_DATABASE))
+
+    def test_a_signed_in_person_calls_only_the_applications_own_functions_and_the_deploy_jaaql_and_the_superuser_any(self):
+        send = self.routes()
+        with psycopg.connect(self.admin_uri.rsplit("/", 1)[0] + "/" + HTTP_SITE_DATABASE, autocommit=True) as db:
+            # The extensions every generated site adds (create_application_database.jqli), and dblink, which none adds
+            for extension in ["unaccent", "pg_trgm", "dblink"]:
+                db.execute("CREATE EXTENSION IF NOT EXISTS " + extension)
+            db.execute("SET ROLE dba")
+            # Functions as the generated SQL and the hand-written procedures name them, unqualified, so in schema public; one with the name
+            # of an extension's function; a PROCEDURE; and a function of another schema
+            db.execute("""
+                CREATE FUNCTION "note.add"(title text) RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN length(title); END $$;
+                CREATE FUNCTION "note.add+"(title text) RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;
+                CREATE FUNCTION "boeking.aanmaken-les"(lesson int) RETURNS int LANGUAGE sql AS $$ SELECT lesson + 1 $$;
+                CREATE FUNCTION "aanstelling__$log.check_overlaps"() RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
+                CREATE FUNCTION "BS.iso_extended_week_number"(d date) RETURNS text LANGUAGE sql AS $$ SELECT to_char(d, 'IYYY-"W"IW') $$;
+                CREATE FUNCTION "who.am_i"() RETURNS TABLE (person text) LANGUAGE sql AS $$ SELECT session_user::text $$;
+                CREATE FUNCTION digest(note int) RETURNS text LANGUAGE sql AS $$ SELECT 'the application''s own digest' $$;
+                CREATE PROCEDURE "note.archive"() LANGUAGE sql AS $$ SELECT 1 $$;
+                CREATE SCHEMA admin;
+                CREATE FUNCTION admin."only.here"() RETURNS int LANGUAGE sql AS $$ SELECT 3 $$;
+                GRANT USAGE ON SCHEMA admin TO registered;
+            """)
+
+        def call(account, name, parameters=None, explicit_types=None):
+            body = {"application": "httpsite", "query": name, "parameters": parameters or {}}
+            if explicit_types:
+                body["explicit_types"] = explicit_types
+            answer = send(account, "/call-proc", body)
+            return answer.status_code, answer.get_json()
+
+        # What a page calls, in every shape a real procedure's name has
+        served = [("note.add", {"title": "four"}, None, 4), ("note.add+", {"title": "x"}, None, 2),
+                  ("boeking.aanmaken-les", {"lesson": 1}, None, 2), ("aanstelling__$log.check_overlaps", {}, None, True),
+                  ("BS.iso_extended_week_number", {"d": "2026-12-14"}, {"d": "date"}, "2026-W51"), ("who.am_i", {}, None, self.person)]
+        for name, parameters, explicit_types, expected in served:
+            with self.subTest(served=name):
+                status, body = call("person", name, parameters, explicit_types)
+                self.assertEqual(200, status, body)
+                self.assertEqual(expected, body["_jaaql_procedure"]["rows"][0][0])
+
+        xml = {"query": "SELECT 1 AS one", "nulls": True, "tableforest": False, "targetns": ""}
+        xml_types = {"query": "text", "nulls": "boolean", "tableforest": "boolean", "targetns": "text"}
+        refused = [
+            # PostgreSQL's own: any SQL, every table, server facts, settings
+            ("query_to_xml", xml, xml_types), ("query_to_xmlschema", xml, xml_types), ("ts_stat", {"query": "SELECT to_tsvector('x')"}, None),
+            ("database_to_xml", {"nulls": True, "tableforest": False, "targetns": ""}, None), ("version", {}, None),
+            ("pg_backend_pid", {}, None), ("pg_logical_emit_message", {"transactional": True, "prefix": "jaaql_test", "message": "m"}, None),
+            ("set_config", {"setting_name": "x.y", "new_value": "1", "is_local": True}, None), ("pg_advisory_unlock_all", {}, None),
+            # The extensions' (pgcrypto and plpgsql_check from configure_database_for_use_with_jaaql, unaccent, pg_trgm, dblink), also where the
+            # application has a function of the same name (digest)
+            ("gen_random_uuid", {}, None), ("plpgsql_profiler_reset_all", {}, None), ("plpgsql_check_profiler", {"enable": True}, None),
+            ("unaccent", {"_1": "e"}, None), ("show_limit", {}, None), ("dblink_get_connections", {}, None), ("digest", {"note": 1}, None),
+            # A PROCEDURE, another schema's, JAAQL's helpers in their own schemas, and a name nothing has
+            ("note.archive", {}, None), ("only.here", {}, None), ("jaaql__reset_session_authorization", {}, None), ("audit.coverage", {}, None),
+            ("no.such.procedure", {}, None), ("no.such.procedure", {"a": 1}, None)]
+        answers = set()
+        for name, parameters, explicit_types in refused:
+            with self.subTest(refused=name):
+                status, body = call("person", name, parameters, explicit_types)
+                self.assertEqual(422, status, body)
+                self.assertEqual("The application has no procedure %r" % name, body["message"])
+                answers.add((status, json.dumps(body, sort_keys=True).replace(repr(name), "<name>")))
+        # One answer for all of them, the name aside: nothing in it says which functions exist
+        self.assertEqual(1, len(answers), answers)
+        answer = json.loads(answers.pop()[1])
+        self.assertEqual((1005, "42883"), (answer["error_code"], answer["descriptor"]["sqlstate"]))
+
+        # A function that is there, with an argument it does not take, is PostgreSQL's to answer, as before
+        status, body = call("person", "note.add", {"nope": "x"})
+        self.assertEqual((422, 1005, "42883"), (status, body["error_code"], body["descriptor"]["sqlstate"]))
+        self.assertTrue(body["descriptor"]["message_primary"].startswith("function public.note.add(nope => "), body)
+
+        # The deploy (dba), jaaql and the superuser keep what they had: any function on the search path
+        for account in ["dba", USERNAME__jaaql, USERNAME__super_db]:
+            with self.subTest(account=account):
+                status, body = call(account, "query_to_xml", xml, xml_types)
+                self.assertEqual(200, status, body)
+                self.assertIn("<one>1</one>", body["_jaaql_procedure"]["rows"][0][0])
+                status, body = call(account, "digest", {"note": 1})
+                self.assertEqual((200, "the application's own digest"), (status, body["_jaaql_procedure"]["rows"][0][0]))
+                status, body = call(account, "note.add", {"title": "four"})
+                self.assertEqual((200, 4), (status, body["_jaaql_procedure"]["rows"][0][0]))
 
     def test_database_jaaql_runs_queries_only_for_jaaql_a_superuser_and_dba(self):
         interface = create_interface(CONFIG, self.address, self.port, "jaaql", "jaaql", JAAQL_PASSWORD)

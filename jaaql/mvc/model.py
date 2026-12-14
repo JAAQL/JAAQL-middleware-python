@@ -63,6 +63,8 @@ from jaaql.mvc.public_frames import PublicFrames, anonymous_refused, grant_publi
     ERR__anonymous_route_refused, ERR__anonymous_sql_refused, ERR__anonymous_procedure_refused, SECURITY_EVENT__anonymous_type
 from jaaql.mvc import ended_sessions
 from jaaql.mvc import jaaql_database_rights
+from jaaql.mvc.application_functions import called_name, application_function_guard
+from jaaql.mvc.jaaql_database_rights import keeps_every_right
 from jaaql.mvc.jaaql_database_rights import SecuringState, jaaql_database_guard, LOCK__secure_jaaql_database, SECURE__lock_timeout, \
     SECURE__retry_seconds, SECURE__opening_seconds, LINE__secured, LINE__changed, LINE__closed, LINE__opened, ERR__jaaql_database_unsecured, \
     ERR__jaaql_database_closed, SENTINEL__closed_source, SENTINEL__opened_source, FILE__secure_jaaql_rights, JaaqlDatabaseUnsecured, \
@@ -156,9 +158,6 @@ QUERY__anonymous_email_views = """SELECT DISTINCT T.data_view, S.database FROM e
 # The database procedure /security-event runs, as the caller, for each event a public frame starts
 QUERY__public_security_event_procedures = """SELECT DISTINCT database_procedure FROM security_event
     WHERE application = %(application)s AND type = 'C' AND name = ANY(%(names)s) ORDER BY 1"""
-# The functions /call-proc could run for a name: those of that name on the search path (a PROCEDURE cannot be called by SELECT)
-QUERY__functions_named = """SELECT count(*) AS functions FROM pg_catalog.pg_proc p WHERE p.proname = :name AND p.prokind = 'f'
-    AND p.pronamespace IN (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = ANY(pg_catalog.current_schemas(false)))"""
 LINE__no_public_key = ("Public frames: the queries.json of application %s does not say which frames are public, as the site was built by a BATON "
                        "older than 1.20.48: its public pages are closed to visitors until it is deployed again with BATON 1.20.48 or later")
 
@@ -3844,7 +3843,7 @@ WHERE
             query_name = inputs["query"]
             if re.fullmatch(REGEX__dmbs_procedure_name, query_name) is None:
                 raise HttpStatusException("Unsafe procedure name " + query_name)
-            query = "SELECT * FROM \"" + query_name + "\"("
+            arguments = ""
 
             parameter_keys = list(parameters.keys())
             introduced = False
@@ -3859,46 +3858,42 @@ WHERE
                 parameter_value = parameters[parameter_key]
 
                 if introduced:
-                    query += ","
+                    arguments += ","
 
                 if explicit_type and parameter_value is not None and explicit_type[0] != "_":
-                    query += f"\n\t{parameter_key} => :{parameter_key}::{explicit_type}"
+                    arguments += f"\n\t{parameter_key} => :{parameter_key}::{explicit_type}"
                 else:
-                    query += f"\n\t{parameter_key} => :{parameter_key}{absent}"
+                    arguments += f"\n\t{parameter_key} => :{parameter_key}{absent}"
 
                 introduced = True
 
-            query += " )"
+            arguments += " )"
 
         # A federation procedure links an account to the application's users from the claims JAAQL vouches for, so
         # only JAAQL may run it (as the jaaql role); a login calling it could link itself to someone else
         if is_federation_procedure(self.jaaql_lookup_connection, query_name):
             raise RequestForbidden(ERR__federation_procedure_refused)
 
+        # jaaql, a superuser and dba call any function on the search path, as before; every other account, the anonymous account too, only
+        # a function of the application's schema public that no extension brings, named in that schema (jaaql/mvc/application_functions.py)
+        every_right = not is_the_anonymous_user and keeps_every_right(self.jaaql_lookup_connection, account_id)
         inputs["query"] = {
-            "_jaaql_procedure": query
+            "_jaaql_procedure": "SELECT * FROM " + called_name(query_name, every_right) + "(" + arguments
         }
 
         guard = jaaql_database_guard(self.jaaql_lookup_connection, account_id, inputs.get(KEY__database), inputs.get(KEY__application))
-        if is_the_anonymous_user:
-            guard = self._one_function_guard(guard, query_name)
+        if not every_right:
+            guard = self._application_function_guard(guard, query_name, is_the_anonymous_user)
         return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
                       self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, db_cache=None,
                       slow_query_label=slow_queries.Label("call-proc", query_name), client_sql=True, database_guard=guard)
 
-    def _one_function_guard(self, guard, name: str):
-        # For the anonymous account's /call-proc, in the database the call resolves to: SELECT * FROM "<name>"(...) picks among the functions
-        # of that name by the arguments the caller sends, so a public name with more than one would run one no public frame calls. Refused,
-        # and none of them is granted either (grant_public_frames)
-        def one_function(database: str):
-            guard(database)
-            functions = execute_supplied_statement_singleton(self._super_interface(database), QUERY__functions_named, {"name": name},
-                                                             as_objects=True)["functions"]
-            if functions > 1:
-                print("Public frames: the anonymous account may not call %s, which has %d functions of that name in database %s: a public "
-                      "procedure must have one" % (name, functions, database))
-                raise anonymous_refused(ERR__anonymous_procedure_refused % name)
-        return one_function
+    def _application_function_guard(self, guard, name: str, is_the_anonymous_user: bool):
+        # For /call-proc by an account that does not keep every right, in the database the call resolves to: only a function of schema public
+        # that no extension brings, anything else answered as an unknown procedure. For the anonymous account also only a name with one such
+        # function: SELECT * FROM public."<name>"(...) picks among several by the arguments the caller sends, so a public name with more would
+        # run one no public frame calls. Refused, and none of them is granted either (grant_public_frames)
+        return application_function_guard(guard, self._super_interface, name, _describe_rejected_value(name), is_the_anonymous_user)
 
     def submit(self, inputs: dict, account_id: str, verification_hook: Queue = None, as_objects: bool = False, singleton: bool = False, ip_address: str = None,
                server_authored_query: bool = False, is_the_anonymous_user: bool = False):

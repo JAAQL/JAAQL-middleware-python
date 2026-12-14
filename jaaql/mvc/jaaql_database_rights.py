@@ -575,6 +575,14 @@ def to_container_output(lines: list):
         os.close(fd)
 
 
+def keeps_every_right(jaaql_connection, account_id: str) -> bool:
+    # Whether the account is jaaql, a superuser or a member of dba, as which the deploy and the box's own tools act: these alone may run
+    # anything in database jaaql, name the database a request runs in, and call any function through /call-proc
+    # (jaaql/mvc/application_functions.py). Asked of the jaaql role's own connection
+    return execute_supplied_statement_singleton(jaaql_connection, QUERY__may_use_jaaql_database, {"role": account_id},
+                                                as_objects=True)["may_use"]
+
+
 def jaaql_database_guard(jaaql_connection, account_id: str, named_database=None, application=None):
     """
     For the database a request of /submit, /call-proc or /execute resolves to (db_utils_no_circ.get_required_db): database jaaql is refused,
@@ -586,8 +594,7 @@ def jaaql_database_guard(jaaql_connection, account_id: str, named_database=None,
     def guard(database: str):
         if database != DB__jaaql and named_database is None:
             return
-        if not execute_supplied_statement_singleton(jaaql_connection, QUERY__may_use_jaaql_database, {"role": account_id},
-                                                    as_objects=True)["may_use"]:
+        if not keeps_every_right(jaaql_connection, account_id):
             if database != DB__jaaql:
                 message = ERR__database_choice_refused % account_id
             elif application is not None and named_database is None:
