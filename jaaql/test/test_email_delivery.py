@@ -247,6 +247,42 @@ class TestAMessageNobodyWaitsFor(DispatcherCase):
                 self.assertEqual(1, len(self.lines))
                 self.assertIn("(attempt 1 of 4)", self.lines[0])
 
+    def test_a_message_the_mail_server_may_have_taken_is_not_sent_again(self):
+        # The mail server takes the message at the end of its DATA, and its 250 never reaches JAAQL: the connection drops, or the answer comes
+        # later than the connection's timeout (a mail server that scans a message before it answers). smtplib raises SMTPServerDisconnected for
+        # both, which was tried again, so that the recipient got the message twice or more (up to 5.3.40 it was logged and not sent again)
+        for how in ["dropped", "late"]:
+            with self.subTest(how=how):
+                server = StubSMTP()
+                self.addCleanup(server.close)
+                server.server.handle_error = lambda request, client_address: None
+                stubbed = server.smtp_class()
+
+                def taken():
+                    if how == "dropped":
+                        raise ConnectionAbortedError("the connection is lost before the 250")
+                    time.sleep(1)
+                server.on_message = taken
+
+                class Impatient(stubbed):
+                    def __init__(self, *args, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        self.sock.settimeout(0.3)
+                self.lines.clear()
+                self.queue.put(an_email())
+                thread = threading.Thread(target=self.service.dispatcher_thread, args=[DISPATCHER_KEY, self.info], daemon=True)
+                with mock.patch.object(email_manager_service, "SMTP", Impatient):
+                    thread.start()
+                    self.assertTrue(self.wait_for(lambda: len(server.messages) == 1), self.lines)
+                    time.sleep(1.5)
+                    self.service.dispatchers = {}
+                    thread.join(15)
+                self.service.dispatchers = {DISPATCHER_KEY: (self.info, self.queue)}
+                self.assertEqual(1, len(server.messages), self.lines)
+                self.assertEqual(1, len(self.lines), self.lines)
+                self.assertTrue(self.lines[0].startswith("Could not tell whether the mail server took an e-mail through dispatcher '%s': "
+                                                         "SMTPServerDisconnected: Connection unexpectedly closed" % DISPATCHER_KEY), self.lines)
+
     def test_a_message_whose_sender_waits_is_not_tried_again(self):
         smtp, tries = self.smtp_down_for(StubSMTP(), 10)
         self.run_dispatcher(smtp)

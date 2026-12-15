@@ -20,6 +20,7 @@ from monitor.main import HEADER__security_bypass
 from jaaql.utilities.utils_no_project_imports import check_allowable_file_path, time_delta_ms
 from email.utils import formatdate, make_msgid, formataddr
 from smtplib import SMTP, SMTPException, SMTPAuthenticationError, SMTPRecipientsRefused, SMTPServerDisconnected
+import smtplib
 import base64
 from base64 import urlsafe_b64encode as b64e
 from typing import Union, List
@@ -71,11 +72,18 @@ LINE__whitelist_refused = ("%d of the e-mail's %d recipients refused by the whit
                            "not sent to them")
 # A message nobody waits for that a dispatcher could not send for any reason but the mail server's refusal or a refused login (the mail server
 # cannot be reached or drops the connection, its certificate is not accepted, an attachment fails to render) is tried again after each of
-# these waits, and given up, in the log, after the last. Up to 5.3.40 it was lost at the first failure, and its dispatcher's thread ended
+# these waits, and given up, in the log, after the last. Up to 5.3.40 it was lost at the first failure, and its dispatcher's thread ended.
+# Not once its DATA has begun: the mail server may have taken it (a connection dropped, or a 250 later than the connection's timeout), and
+# it is not sent twice (SMTP__data_code)
 SECONDS__dispatch_retry_waits = (5, 30, 120)
 LINE__dispatch_retry = "Could not send an e-mail through dispatcher '%s' (attempt %d of %d): %s. Trying again in %g s"
 LINE__dispatch_given_up = "Gave up an e-mail through dispatcher '%s' after %d attempts: %s"
 LINE__dispatch_failed = "Could not send an e-mail through dispatcher '%s': %s. Its sender is told so"
+LINE__dispatch_maybe_taken = ("Could not tell whether the mail server took an e-mail through dispatcher '%s': %s. It is not tried again, as it "
+                              "may have been sent")
+# smtplib.SMTP.data, which sends a message's DATA command, its text and the end of it, and reads the mail server's answer: a failure raised in
+# it may come after the mail server took the message
+SMTP__data_code = smtplib.SMTP.data.__code__
 REGEX__email_address = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 EMAIL__shown = "<e-mail address>"
 
@@ -1173,11 +1181,22 @@ class EmailManagerService:
         return hashlib.md5(json.dumps(dispatcher_info, default=str).encode()).hexdigest()
 
     @staticmethod
+    def may_have_been_taken(ex: Exception) -> bool:
+        # Whether ex was raised once the message's DATA had begun (smtplib.SMTP.data): from then on the mail server may have taken it, whatever
+        # it answers or fails to answer after it. A failure before (connecting, STARTTLS, the login, MAIL FROM, RCPT TO) leaves it unsent
+        tb = ex.__traceback__
+        while tb is not None:
+            if tb.tb_frame.f_code is SMTP__data_code:
+                return True
+            tb = tb.tb_next
+        return False
+
+    @staticmethod
     def again_or_given_up(dispatcher_key: str, email, ex: Exception):
         """
         A message the dispatcher could not send, not for the mail server's refusal or a refused login: the message to try again once the wait
         before its next attempt is over, or None once it is given up. A message whose sender waits is not tried again: its sender is told it
-        failed, and may send it again itself
+        failed, and may send it again itself. Nor is one the mail server may have taken (may_have_been_taken)
         """
         if email is None:
             print(LINE__dispatch_failed % (dispatcher_key, failure_of(ex)), file=sys.stderr)
@@ -1187,6 +1206,9 @@ class EmailManagerService:
             print(LINE__dispatch_failed % (dispatcher_key, failure_of(ex)), file=sys.stderr)
             traceback.print_exc()
             settle(email, STATE__failed, failure_of(ex))
+            return None
+        if EmailManagerService.may_have_been_taken(ex):
+            print(LINE__dispatch_maybe_taken % (dispatcher_key, failure_of(ex)), file=sys.stderr)
             return None
         email.attempts = getattr(email, "attempts", 0) + 1
         attempts = len(SECONDS__dispatch_retry_waits) + 1
