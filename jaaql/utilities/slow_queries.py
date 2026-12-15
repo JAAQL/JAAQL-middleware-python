@@ -231,16 +231,29 @@ def without_personal(text: str) -> str:
     return _without(text, scope.personal)
 
 
+def _hide_request_values():
+    # For a database error's line in the log: the values of the request's own parameters where they stand as words of their own, as a
+    # report hides them (server_errors.INPUT__value_keys), which a procedure's RAISE can quote. None outside a request with inputs
+    scope = _scope.get()
+    if scope is None or not isinstance(scope.inputs, dict):
+        return None
+    from jaaql.utilities import server_errors
+    values = set()
+    server_errors._input_values(scope.inputs, values)
+    return (lambda text: hide_values(text, values)) if values else None
+
+
 def print_exc():
     # traceback.print_exc(), with a database error shown without the values it refused (DETAIL: Key (email)=(...), Failing row contains
-    # (...): jaaql/utilities/logged_errors.py) and without the personal values the request has noted, which a procedure's RAISE can quote
-    sys.stderr.write(without_personal(logged_errors.format_exc()))
+    # (...), the input a cast could not read: jaaql/utilities/logged_errors.py) or the request's own values, and without the personal values
+    # the request has noted, which a procedure's RAISE can quote
+    sys.stderr.write(without_personal(logged_errors.format_exc(hide=_hide_request_values())))
 
 
 def loggable(ex) -> str:
-    # str(ex) as JAAQL prints it: a database error without the values it refused (logged_errors), and without the personal values the
-    # request has noted
-    return without_personal(logged_errors.loggable(ex))
+    # str(ex) as JAAQL prints it: a database error without the values it refused (logged_errors) or the request's own values, and without
+    # the personal values the request has noted
+    return without_personal(logged_errors.loggable(ex, _hide_request_values()))
 
 
 def _without(text: str, values) -> str:

@@ -551,8 +551,11 @@ fi
 # failed (jaaql/utilities/logged_errors.py). log_lock_waits=on: a statement that waits for a lock longer than
 # deadlock_timeout (1 s) is logged with its STATEMENT, so the other statement of a deadlock is named again whenever it had
 # waited that long. Given on the command line, which no setting in postgresql.conf or postgresql.auto.conf outranks, so they
-# hold on a data directory an older image made as on a new one: the image never rewrites those files
-docker-entrypoint.sh postgres -c max_connections=300 -c log_error_verbosity=terse -c log_lock_waits=on $(sh /pg_dev_settings.sh) &
+# hold on a data directory an older image made as on a new one: the image never rewrites those files. log_line_prefix adds
+# each line's SQLSTATE, by which sed takes out of a data exception's ERROR line (class 22) the input PostgreSQL quotes in it
+# (invalid input syntax for type integer: "...", value "..." is out of range): PostgreSQL has no setting that leaves it out.
+# Its lines stay on the container's stderr
+docker-entrypoint.sh postgres -c max_connections=300 -c log_error_verbosity=terse -c log_lock_waits=on -c "log_line_prefix=%m [%p] %e " $(sh /pg_dev_settings.sh) 2>&1 | sed -u -E 's/^([^[]*\[[0-9]+\] 22[0-9A-Z]{3} ERROR:  [^"]*)".*"/\1"<redacted>"/' >&2 &
 
 # PID 1 is this shell, so the kernel discards any signal whose disposition is still the default:
 # a `docker stop` therefore waited out the full grace period and SIGKILLed the container, taking

@@ -9,9 +9,11 @@ A line here keeps what tells an operator what failed and where: PostgreSQL's pri
 schema, table, column, data type and constraint the error names, where in a procedure it was raised (the PL/pgSQL and SQL function frames of
 its CONTEXT, which name a function, its argument types and a line), and which fields the client got that the line leaves out. A JAAQL handled
 error (SQLSTATE JQ000: the error records of a generated or handwritten procedure, a JSON array in the primary message) is named by its
-records' tables, columns and error codes, without their messages, which can quote a record's key. An error without a SQLSTATE was raised in
-the client library, not by the server, refused no value, and is shown as it is. Only the log changes: the client's answer is built from the
-exception itself
+records' tables, columns and error codes, without their messages, which can quote a record's key. A data exception (SQLSTATE class 22)
+quotes in its primary message itself the input it could not read (invalid input syntax for type integer: "...", value "..." is out of range,
+invalid input value for enum ...: "..."), so its quoted text is shown as "<redacted>". An error without a SQLSTATE was raised in the client
+library, not by the server, refused no value, and is shown as it is. Only the log changes: the client's answer is built from the exception
+itself
 """
 import json
 import re
@@ -25,6 +27,10 @@ from jaaql.exceptions.http_status_exception import JaaqlInterpretableHandledErro
 
 CONTEXT__frame = re.compile(r'(PL/pgSQL function .+ line \d+ at .+|SQL function ".+" (statement \d+|during startup|during inlining))')
 RECORD__max_shown = 10
+# PostgreSQL quotes an input it could not read as "%s", without escaping a quote inside it: from the first quote to the last is the input
+QUOTED__input = re.compile(r'".*"', re.DOTALL)
+SQLSTATE__class_data_exception = "22"
+VALUE__redacted = "<redacted>"
 
 
 def _records(records) -> str:
@@ -52,11 +58,18 @@ def _handled_records(sqlstate, primary):
     return records if isinstance(records, list) else None
 
 
+def without_input(sqlstate, primary: str) -> str:
+    """PostgreSQL's primary message without the input a data exception quotes in it"""
+    if str(sqlstate or "").startswith(SQLSTATE__class_data_exception) and isinstance(primary, str):
+        return QUOTED__input.sub('"' + VALUE__redacted + '"', primary)
+    return primary
+
+
 def line(sqlstate, primary, schema=None, table=None, column=None, datatype=None, constraint=None, context=None, detail=None,
          hint=None, query=None) -> str:
     """One line for an error the server raised, from its fields: none of the values it refused"""
     records = _handled_records(sqlstate, primary)
-    first = _records(records) if records is not None else (primary or "").split("\n")[0]
+    first = _records(records) if records is not None else without_input(sqlstate, (primary or "").split("\n")[0])
     names = [label + " " + str(value) for label, value in (("schema", schema), ("table", table), ("column", column), ("data type", datatype),
                                                            ("constraint", constraint)) if value]
     frames, left_out = [], []
@@ -118,9 +131,13 @@ def described(ex):
 _described = described
 
 
-def loggable(ex) -> str:
-    """str(ex) as JAAQL's log may show it"""
-    described_line = _described(ex)
+def _shown(described_line, hide):
+    return described_line if hide is None or described_line is None else hide(described_line)
+
+
+def loggable(ex, hide=None) -> str:
+    """str(ex) as JAAQL's log may show it. hide: what else a database error's line leaves out (the request's own values)"""
+    described_line = _shown(_described(ex), hide)
     return str(ex) if described_line is None else described_line
 
 
@@ -129,16 +146,16 @@ def _type_name(ex) -> str:
     return kind.__qualname__ if kind.__module__ in ("builtins", "__main__") else kind.__module__ + "." + kind.__qualname__
 
 
-def _format(ex, seen, outer=None) -> list:
+def _format(ex, seen, outer=None, hide=None) -> list:
     seen.add(id(ex))
     lines = []
     if ex.__cause__ is not None and id(ex.__cause__) not in seen:
-        lines += _format(ex.__cause__, seen)
+        lines += _format(ex.__cause__, seen, hide=hide)
         lines.append("\nThe above exception was the direct cause of the following exception:\n\n")
     elif ex.__context__ is not None and not ex.__suppress_context__ and id(ex.__context__) not in seen:
-        lines += _format(ex.__context__, seen)
+        lines += _format(ex.__context__, seen, hide=hide)
         lines.append("\nDuring handling of the above exception, another exception occurred:\n\n")
-    described_line = _described(ex)
+    described_line = _shown(_described(ex), hide)
     if described_line is None and not outer:
         lines += traceback.format_exception(type(ex), ex, ex.__traceback__, chain=False)
     else:
@@ -153,13 +170,13 @@ def _format(ex, seen, outer=None) -> list:
     return lines
 
 
-def format_exc(ex=None, outer=None) -> str:
+def format_exc(ex=None, outer=None, hide=None) -> str:
     """
     traceback.format_exc() (of ex, or of the exception being handled), with every exception of its chain that database_error_line knows
     shown by its line instead of its text. outer: the frames above where ex was caught, shown before its own (a report's, which starts its
-    traceback where the request entered JAAQL)
+    traceback where the request entered JAAQL). hide: what else those lines leave out
     """
     ex = sys.exception() if ex is None else ex
     if ex is None:
         return "NoneType: None\n"
-    return "".join(_format(ex, set(), outer))
+    return "".join(_format(ex, set(), outer, hide))

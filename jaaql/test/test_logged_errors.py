@@ -69,6 +69,10 @@ SCHEMA = """
     BEGIN
         EXECUTE format('UPDATE person SET name = %L WHERE email = %L AND id = %L', p_name, p_email, 'none');
     END $f$;
+    CREATE FUNCTION find(p_email text) RETURNS void LANGUAGE plpgsql AS $f$
+    BEGIN
+        RAISE EXCEPTION 'No person with the address %', p_email;
+    END $f$;
     CREATE FUNCTION handled(p_email text) RETURNS void LANGUAGE plpgsql AS $f$
     BEGIN
         RAISE EXCEPTION '%', json_build_array(json_build_object('table_name', 'person', 'index', null, 'error_code', 'ALREADY_EXISTS',
@@ -96,8 +100,12 @@ CASES = [
      ['(SQLSTATE 23505; schema public, table person, constraint person_email_key; in PL/pgSQL function book(text,text) line 8 at SQL '
       'statement; not logged: DETAIL, the rest of CONTEXT)']),
     ("dynamic SQL in a procedure", "SELECT rename(%s, %s)", [EMAIL, OTHER_NAME], OTHER_NAME,
-     ['invalid input syntax for type integer: "none"', '(SQLSTATE 22P02; in PL/pgSQL function rename(text,text) line 3 at EXECUTE; '
+     ['invalid input syntax for type integer: "<redacted>"', '(SQLSTATE 22P02; in PL/pgSQL function rename(text,text) line 3 at EXECUTE; '
       'not logged: QUERY)']),
+    ("a parameter the server cannot cast", "SELECT %s::integer", [EMAIL], EMAIL,
+     ['invalid input syntax for type integer: "<redacted>" (SQLSTATE 22P02']),
+    ("a number out of range", "SELECT %s::smallint", ["%d" % (AGE * 100)], str(AGE * 100),
+     ['value "<redacted>" is out of range for type smallint (SQLSTATE 22003']),
     ("JSON the server cannot read", "SELECT %s::json", ['{"email": "' + EMAIL + '", "name": ' + OTHER_NAME + '}'], EMAIL,
      ['invalid input syntax for type json (SQLSTATE 22P02; not logged: DETAIL, the rest of CONTEXT)']),
     ("a procedure's JAAQL handled error", "SELECT handled(%s)", [EMAIL], EMAIL,
@@ -106,14 +114,16 @@ CASES = [
 ]
 
 
-# What PostgreSQL's log keeps of each: its primary message. Left out here, a JAAQL handled error, whose primary message is the procedure's
-# own JSON: a generated procedure's ALREADY_EXISTS quotes the key it refused there, which no setting of the server's log can leave out
+# What PostgreSQL's log keeps of each: its primary message, a data exception's without the input it quotes (the entrypoint's sed). Left out
+# here, a JAAQL handled error, whose primary message is the procedure's own JSON: a generated procedure's ALREADY_EXISTS quotes the key it
+# refused there, which no setting of the server's log can leave out
 SERVER_LOG_CASES = [case for case in CASES if not case[4][0].startswith("JAAQL handled error")]
 SERVER_LOG_ERRORS = ['duplicate key value violates unique constraint "person_email_key"',
                      'insert or update on table "person" violates foreign key constraint "person_team_fkey"',
                      'null value in column "name" of relation "person" violates not-null constraint',
                      'new row for relation "person" violates check constraint "person_age_check"', "A person needs a name",
-                     'invalid input syntax for type integer: "none"', "invalid input syntax for type json"]
+                     'invalid input syntax for type integer: "<redacted>"', "invalid input syntax for type json",
+                     'value "<redacted>" is out of range for type smallint']
 
 
 def admin_uri():
@@ -261,6 +271,20 @@ class TestTheAnswerAndTheLog(PostgresCase):
                 self.assertIn("not logged: DETAIL", logged)
                 self.assertNotIn("DETAIL:", logged)
 
+    def test_a_raise_that_names_a_value_of_the_request(self):
+        # A procedure's own message quoting a parameter: the request's values are left out of the line, as a report leaves them out
+        inputs = {"query": "SELECT find(:email)", "parameters": {"email": OTHER_EMAIL}}
+        printed = io.StringIO()
+        with slow_queries.request_scope("/submit", "POST", "/api/submit"), self.assertLogs(level=logging.WARNING) as logs, \
+                contextlib.redirect_stderr(printed):
+            slow_queries.note_application(inputs)
+            with self.assertRaises(JaaqlInterpretableHandledError) as raised:
+                InterpretJAAQL(self.interface).transform(json.loads(json.dumps(inputs)))
+        self.assertIn("No person with the address " + OTHER_EMAIL, raised.exception.message)
+        logged = printed.getvalue() + "\n".join(logs.output)
+        self.assertNoValue(logged, "what JAAQL printed and logged")
+        self.assertIn("No person with the address <redacted> (SQLSTATE P0001", logged)
+
 
 def _postgres_binaries():
     for directory in sorted(glob.glob("/usr/lib/postgresql/*/bin"), key=lambda path: int(re.sub(r"\D", "", path) or 0), reverse=True):
@@ -269,8 +293,7 @@ def _postgres_binaries():
     return None
 
 
-def entrypoint_settings():
-    """The -c settings docker/entrypoint.sh starts PostgreSQL with (the image keeps the script as /entrypoint.sh)"""
+def _entrypoint_line():
     here = os.path.dirname(os.path.abspath(__file__))
     for path in (os.path.join(here, "..", "..", "docker", "entrypoint.sh"), "/entrypoint.sh"):
         if os.path.isfile(path):
@@ -278,9 +301,24 @@ def entrypoint_settings():
                 for script_line in script:
                     started = re.fullmatch(r"\s*docker-entrypoint\.sh postgres (.*?)(\$\(.*)?&\s*", script_line.rstrip("\n"))
                     if started:
-                        tokens = shlex.split(started.group(1))
-                        return [tokens[i + 1] for i in range(len(tokens) - 1) if tokens[i] == "-c"]
+                        return started
     return None
+
+
+def entrypoint_settings():
+    """The -c settings docker/entrypoint.sh starts PostgreSQL with (the image keeps the script as /entrypoint.sh)"""
+    started = _entrypoint_line()
+    if started is None:
+        return None
+    tokens = shlex.split(started.group(1))
+    return [tokens[i + 1] for i in range(len(tokens) - 1) if tokens[i] == "-c"]
+
+
+def entrypoint_filter():
+    """The command docker/entrypoint.sh pipes PostgreSQL's log through, as sh runs it"""
+    started = _entrypoint_line()
+    piped = re.search(r"\|\s*(.*?)\s*(>&2\s*)?$", started.group(2) or "") if started is not None else None
+    return piped.group(1) if piped else None
 
 
 PG_BIN = _postgres_binaries()
@@ -300,6 +338,7 @@ class TestThePostgresServerLog(LogCase):
     @classmethod
     def setUpClass(cls):
         cls.settings = entrypoint_settings()
+        cls.filter = entrypoint_filter()
         if cls.settings is None:
             raise unittest.SkipTest("docker/entrypoint.sh is not here")
         cls.root = tempfile.mkdtemp(prefix="jaaql-test-server-log-")
@@ -385,13 +424,18 @@ class TestThePostgresServerLog(LogCase):
         second.close()
         self.assertEqual([[42, EMAIL]], failures)
 
-    def read(self, log_path):
+    def read(self, log_path, filtered=False):
+        # filtered: as the container's output shows it, through the entrypoint's filter
         with open(log_path, encoding="utf-8") as log:
-            return log.read()
+            if not filtered:
+                return log.read()
+            return subprocess.run(["sh", "-c", self.filter], stdin=log, stdout=subprocess.PIPE, check=True).stdout.decode("utf-8")
 
     def test_the_entrypoint_starts_postgres_with_a_terse_log(self):
         self.assertIn("log_error_verbosity=terse", self.settings)
         self.assertIn("log_lock_waits=on", self.settings)
+        self.assertIn("log_line_prefix=%m [%p] %e ", self.settings)
+        self.assertTrue(self.filter and self.filter.startswith("sed -u "), self.filter)
 
     def test_on_a_new_and_on_an_older_data_directory(self):
         for name, older in (("new", False), ("older", True)):
@@ -403,8 +447,12 @@ class TestThePostgresServerLog(LogCase):
                                              "'log_lock_waits') ORDER BY name").fetchall()
                     self.assertEqual([("log_error_verbosity", "terse", "command line"), ("log_lock_waits", "on", "command line")], shown)
                     self.refuse_everything(connect)
-                written = self.read(log_path)
+                self.assertIn("ERROR:  invalid input syntax for type integer: \"" + EMAIL + "\"", self.read(log_path),
+                              "the server itself writes the input it could not read")
+                written = self.read(log_path, filtered=True)
                 self.assertNoValue(written, "PostgreSQL's log")
+                self.assertRegex(written, r"\[\d+\] 22P02 ERROR:  invalid input syntax for type integer: \"<redacted>\"")
+                self.assertRegex(written, r"\[\d+\] 00000 LOG:  ")
                 for field in ("DETAIL:", "HINT:", "QUERY:", "CONTEXT:"):
                     self.assertNotIn(field, written)
                 for refused in SERVER_LOG_ERRORS:

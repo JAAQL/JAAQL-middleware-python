@@ -281,7 +281,7 @@ class DBInterface(ABC):
 
         except Exception as ex:
             if self.output_exceptions:
-                traceback.print_exc()
+                slow_queries.print_exc()
             err = ex
 
         if commit:
