@@ -178,8 +178,10 @@ if [ "$IS_HTTPS_WILDCARD" = "TRUE" ]; then
 else
   echo "    server_name $SERVER_ADDRESS www.$SERVER_ADDRESS;" >> $SITE_FILE
 fi
+# www.<box> is the main address's other name: its certificate names both, and a request for it goes to the main address. Certbot's HTTP-01
+# challenge for it still reaches Certbot's location: Certbot puts a rewrite ... break before this rule while it lasts
 if [ "$IS_HTTPS" = "TRUE" ] ; then
-  echo "    if (\$host = www.$SERVER_ADDRESS) { return 301 https://$SERVER_ADDRESS\$request_uri; }"
+  echo "    if (\$host = www.$SERVER_ADDRESS) { return 301 https://$SERVER_ADDRESS\$request_uri; }" >> $SITE_FILE
 fi
 write_password_login_rule
 echo "$SECURITY_HEADERS$HSTS_HEADER" >> $SITE_FILE

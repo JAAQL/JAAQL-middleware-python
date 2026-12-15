@@ -428,7 +428,7 @@ class TestTheEntrypointWritesTheSite(unittest.TestCase):
                                      sorted(line.strip() for line in server.splitlines() if line.strip().startswith("limit_req zone")))
                     self.assertEqual(2, server.count("proxy_set_header X-JAAQL-Peer      $jaaql_peer;"))
                     # Before anything else of the server's rules, and before the charset line, which set_web_config keeps
-                    self.assertEqual("    if ($http_x_jaaql_peer) { return 400; }", re.search(r"(?m)^    if .*$", server).group(0))
+                    self.assertEqual("    if ($http_x_jaaql_peer) { return 400; }", re.search(r"(?m)^    if (?!\(\$host = www\.).*$", server).group(0))
                     self.assertLess(server.index("if ($http_x_jaaql_peer)"), server.index("    charset UTF-8;"))
 
     def test_unlimited_requests_leave_out_every_limit(self):
@@ -455,6 +455,25 @@ class TestTheEntrypointWritesTheSite(unittest.TestCase):
                         self.assertLess(server.index(rule), server.index("    charset UTF-8;"))
                     self.assertNotIn("return 503", written.replace(rule, ""))
                     self.assertNotIn("IS_FROZEN", written)
+
+    def test_an_https_box_sends_www_to_its_main_address(self):
+        # TGhxL8B9: the redirect was echoed to the container's output instead of into jaaql.conf, so www.<box> was served as a second name
+        redirect = "    if ($host = www.%s) { return 301 https://%s$request_uri; }\n" % (SITE, SITE)
+        for environ, expected in [({}, 0), ({"IS_HTTPS": "FALSE"}, 0), ({"IS_HTTPS": "TRUE"}, 1), ({"IS_HTTPS": "TRUE", "IS_HTTPS_WILDCARD": "TRUE"}, 1)]:
+            with self.subTest(environ=environ), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "jaaql.conf")
+                env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "INSTALL_PATH": INSTALL_PATH, "SERVER_ADDRESS": SITE, **environ}
+                printed = subprocess.run(["sh", SITE_SCRIPT, path], env=env, check=True, capture_output=True, text=True).stdout
+                self.assertNotIn("return 301", printed)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                site, localhost = servers(text)[:2]
+                self.assertEqual(expected, site.count(redirect))
+                self.assertNotIn("www.", localhost)
+                if expected:
+                    # The first of the site's rules, before the charset line, which set_web_config keeps
+                    self.assertLess(site.index(redirect), site.index("    if ($http_x_jaaql_peer) { return 400; }"))
+                    self.assertEqual(1, servers(merged(text))[0].count(redirect))
 
     def test_is_frozen_writes_nothing_to_the_log_that_was_meant_for_the_file(self):
         # TGhxL8B9: IS_FROZEN=TRUE echoed "return 503;" twice to the container's output instead of into jaaql.conf. The entrypoint now
@@ -605,6 +624,23 @@ class TestNginxDecidesTheBox(unittest.TestCase):
         status = int(head.split(b" ")[1])
         return status, json.loads(rest) if b"\r\nX-Stand-In: jaaql" in head else None
 
+    def head(self, source, path="/", host=SITE, headers=None):
+        # The status and the head nginx answers a GET with
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(30)
+            s.bind((source, 0))
+            s.connect(("127.0.0.1", self.port))
+            lines = ["GET %s HTTP/1.1" % path, "Host: " + host] + ["%s: %s" % item for item in (headers or {}).items()] + ["Connection: close"]
+            s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            answer = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                answer += chunk
+        head = answer.partition(b"\r\n\r\n")[0].decode("latin-1") + "\r\n"
+        return int(head.split(" ")[1]), head
+
     def assert_peer(self, expected, source, **kwargs):
         status, seen = self.send(source, **kwargs)
         self.assertEqual(200, status, kwargs)
@@ -705,6 +741,18 @@ class TestNginxDecidesTheBox(unittest.TestCase):
         self.assert_peer("outside", "127.0.0.2", host="203.0.113.20")
         self.assert_limited("127.0.0.2", 40, ["203.0.113.20", None])
         self.assert_never_limited("127.0.0.1", 120, ["203.0.113.20"])
+
+    def test_an_https_box_sends_www_to_its_main_address(self):
+        for label, text in [("before set_web_config", self.site(IS_HTTPS="TRUE")),
+                            ("after set_web_config", merged(self.site(IS_HTTPS="TRUE"), install_path=self.directory))]:
+            with self.subTest(label):
+                self.serve(text)
+                for source in ["127.0.0.2", "127.0.0.1"]:
+                    for path in ["/", "/api/internal/is-alive?x=1", "/api/oauth/token"]:
+                        status, head = self.head(source, path=path, host="www." + SITE)
+                        self.assertEqual(301, status, (source, path))
+                        self.assertIn("\r\nLocation: https://%s%s\r\n" % (SITE, path), head)
+                self.assert_peer("outside", "127.0.0.2")
 
     def test_the_bridge_gateway_is_outside_on_a_box_that_is_not_a_developer_s(self):
         # Here the loopback's 127.0.0.2 stands in for the gateway: written where 172.17.0.1 is, it is the box on a developer's box only
