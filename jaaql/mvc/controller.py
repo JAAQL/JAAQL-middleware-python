@@ -182,8 +182,10 @@ class JAAQLController(BaseJAAQLController):
         # the BATON runtime its site was last deployed with, and an older one's sendEmail (BATON.library.ts) hands only plain text to the
         # caller's onFailure and throws on JAAQL's error body, which a cloud procedure such as Sentinel's DrainOutbox would never hear back from
         @self.publish_route('/email', DOCUMENTATION__emails, error_body=False, error_body_if_accepted=True)
-        def send_email(is_the_anonymous_user: bool, account_id: str, http_inputs: dict, username: str, auth_token: str):
-            return self.model.send_email(is_the_anonymous_user, account_id, http_inputs, username, auth_token)
+        def send_email(is_the_anonymous_user: bool, account_id: str, http_inputs: dict, username: str, auth_token: str, ip_address: str,
+                       box_acts_for: str):
+            return self.model.send_email(is_the_anonymous_user, account_id, http_inputs, username, auth_token, ip_address=ip_address,
+                                         box_acts_for=box_acts_for)
 
         # Every GET route below published with answers_head False acts, so a HEAD to it is answered 405 and does nothing (JAAQLRule): /cron
         # starts the cron jobs due, /flush-cache flushes every worker's cache, the OIDC routes begin, complete and end a login (a pushed
@@ -192,6 +194,7 @@ class JAAQLController(BaseJAAQLController):
         @self.publish_route('/cron', DOCUMENTATION__cron, answers_head=False)
         def cron(ip_address: str):
             self.model.execute_cron_jobs(ip_address)
+
 
         @self.publish_route('/build-time', DOCUMENTATION__last_successful_build_timestamp)
         def build_time(http_inputs: dict, ip_address: str):
@@ -275,11 +278,12 @@ class JAAQLController(BaseJAAQLController):
         # does not exist, and the anonymous account, which every visitor shares, may not ask for one
         @self.publish_route('/documents', DOCUMENTATION__document, error_body=False, error_body_if_accepted=True)
         def documents(http_inputs: dict, auth_token: str, ip_address: str, response: JAAQLResponse, account_id: str,
-                      is_the_anonymous_user: bool):
+                      is_the_anonymous_user: bool, box_acts_for: str):
             if self.is_get():
                 return self.model.fetch_document(http_inputs, response, account_id)
             else:
-                return self.model.render_document(http_inputs, auth_token, ip_address, account_id, is_the_anonymous_user)
+                return self.model.render_document(http_inputs, auth_token, ip_address, account_id, is_the_anonymous_user,
+                                                  box_acts_for=box_acts_for)
 
         # The address GET /documents answers, which BATON opens in a new tab: that navigation carries the session cookie (Path /api) and no
         # Authentication-Token header, so the route asks for no session it would answer 401 without, but takes the session it carries. A

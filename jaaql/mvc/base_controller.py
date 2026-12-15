@@ -54,6 +54,9 @@ ARG__auth_token = "auth_token"
 ARG__auth_token_for_refresh = "auth_token_for_refresh"
 ARG__connection = "connection"
 ARG__is_the_anonymous_user = "is_the_anonymous_user"
+# The person the box's own process acts for: the account a request with the super bypass key names in X-JAAQL-Specify-User (BATON's cloud
+# runtime for a procedure that runs for a person), else None
+ARG__box_acts_for = "box_acts_for"
 ARG__verification_hook = "verification_hook"
 ARG_START__connection = "connection__"
 ARG_START__jaaql_connection = "jaaql_" + ARG_START__connection
@@ -681,6 +684,7 @@ class BaseJAAQLController:
 
                     easyauth_resolved = False
                     used_bypass = False
+                    box_acts_for = None
                     if self.model.use_easyauth and security_key is None:
                         easyauth_principal_id = request.headers.get("X-MS-CLIENT-PRINCIPAL-ID")
                         if easyauth_principal_id:
@@ -706,6 +710,7 @@ class BaseJAAQLController:
                             username = USERNAME__super_db if bypass_super else USERNAME__jaaql
                             if bypass_user:
                                 username = bypass_user
+                                box_acts_for = bypass_user
                             account_id, ip_id = self.model.get_bypass_user(username, ip_addr)
 
                             if verification_hook:
@@ -798,6 +803,9 @@ class BaseJAAQLController:
                             if not the_documentation.security:
                                 raise Exception(ERR__method_required_is_the_anonymous_user)
                             supply_dict[ARG__is_the_anonymous_user] = is_public
+
+                        if ARG__box_acts_for in view_func_args:
+                            supply_dict[ARG__box_acts_for] = box_acts_for
 
                         self.perform_profile(request_id, "Fetch args")
                         if ARG__profiler in view_func_args:

@@ -22,6 +22,7 @@ import json
 import os
 import unittest
 import uuid
+from unittest import mock
 
 import psycopg
 
@@ -36,11 +37,11 @@ from jaaql.mvc.model import JAAQLModel, FILE__document_requests
 from jaaql.test.test_client_errors import statement_of
 from jaaql.test.test_ended_sessions import EndedSessionsModel
 from jaaql.test.test_server_errors import ServerErrorCase, ENVIRON__test_postgres_uri, CONFIG
-from jaaql.test.test_slow_queries import CRYPT_KEY
+from jaaql.test.test_slow_queries import CRYPT_KEY, SUPER_KEY
 from jaaql.utilities import crypt_utils
 from jaaql.utilities.utils import get_jaaql_root
 from jaaql.utilities.utils_no_project_imports import COOKIE_JAAQL_AUTH
-from monitor.main import HEADER__security
+from monitor.main import HEADER__security, HEADER__security_bypass, HEADER__security_specify_user
 
 # Invented people and data only
 PERSON_A, PERSON_A_NAME, PERSON_A_PASSWORD = "spe_test_person_a", "wendelien.a@example.invalid", "Spe-person-A-Password-1"
@@ -60,6 +61,7 @@ class DocumentOwnerModel(EndedSessionsModel):
     fetch_document = JAAQLModel.fetch_document
     fetch_document_stream = JAAQLModel.fetch_document_stream
     _rendered_document = JAAQLModel._rendered_document
+    session_for_the_box = JAAQLModel.session_for_the_box
 
 
 @unittest.skipUnless(os.environ.get(ENVIRON__test_postgres_uri), "set " + ENVIRON__test_postgres_uri + " to run against a scratch Postgres")
@@ -264,6 +266,37 @@ class TestOnlyTheAccountThatAskedGetsTheDocument(ServerErrorCase):
         self.assertEqual([], self.admin("SELECT uuid FROM document_request"))
         self.assertEqual([], self.lines())
         self.assertNoReport()
+
+    def test_parameters_that_are_no_object_are_refused_at_once(self):
+        # Until 5.3.41 they were taken (200) and the renderer failed on them three times with growing pauses, holding every other render up
+        a = self.log_in(PERSON_A_NAME, PERSON_A_PASSWORD)
+        for parameters in [[1, 2], "a string", 3]:
+            with self.subTest(parameters=parameters):
+                res = self.send("POST", "/documents", a, headers={"Accept": "application/json"},
+                                json={"application": APPLICATION, "name": TEMPLATE, "create_file": True, "parameters": parameters})
+                self.assertEqual((400, 1029), (res.status_code, res.get_json()["error_code"]))
+                self.assertIn("Expected 'parameters' to be an object", res.get_json()["message"])
+        self.assertEqual([], self.admin("SELECT uuid FROM document_request"))
+        # None at all is as before
+        self.ask(a, parameters={})
+
+    def test_a_cloud_procedure_renders_for_the_person_it_runs_for(self):
+        # BATON's cloud runtime sets itself up with the box's key and the person's user name (X-JAAQL-Specify-User), and has no session of
+        # theirs: until 5.3.41 POST /documents answered 401 (and the runtime then signed out). Now the page is rendered in a new session of
+        # that person's account, which is theirs to fetch as any document they asked for
+        with mock.patch.object(self.model, "get_bypass_user", return_value=(PERSON_A, None)):
+            res = self.send("POST", "/documents", None, headers={HEADER__security_bypass: SUPER_KEY,
+                                                                 HEADER__security_specify_user: PERSON_A_NAME},
+                            json={"application": APPLICATION, "name": TEMPLATE, "create_file": True, "parameters": {"pupil": 7}})
+        self.assertEqual(200, res.status_code, res.get_data())
+        document_id = res.get_json()["document_id"]
+        stored = self.claims(self.stored_token(document_id))
+        self.assertEqual((PERSON_A, PERSON_A_NAME, False), (stored["account_id"], stored["username"], stored["is_the_anonymous_user"]))
+        self.assertIn(ended_sessions.KEY__session, stored)
+        self.assertEqual([(PERSON_A,)], self.admin("SELECT requested_by FROM document_request WHERE uuid = %s", (document_id,)))
+        self.render(document_id)
+        a = self.log_in(PERSON_A_NAME, PERSON_A_PASSWORD)
+        self.assertEqual((200, "application/pdf", CONTENT), self.fetch(a, document_id))
 
     def test_a_document_of_nobody_is_given_to_nobody(self):
         # As a box's rows rendered before 5.3.40 are: requested_by empty

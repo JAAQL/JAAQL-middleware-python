@@ -104,8 +104,12 @@ KEY__template_base = "template_base"
 # route gives to anyone) at once, whatever its template: a document of a template removed since was never purged while this joined
 # document_template
 QUERY__purge_rendered_documents = "DELETE FROM document_request WHERE requested_by is null OR (completed is not null and completed < current_timestamp - interval '5 minutes') RETURNING uuid as document_id, create_file, 'pdf' as render_as"
-# The template of the document's own application: until 5.3.40 any application's template of the same name could be the one rendered
-QUERY__fetch_unrendered_document = "SELECT able.content_path as url, a.base_url, 'pdf' as render_as, rd.uuid as document_id, rd.encrypted_parameters as parameters, rd.create_file, rd.encrypted_access_token as oauth_token FROM document_request rd INNER JOIN document_template able ON rd.application = able.application AND rd.template = able.name INNER JOIN application a ON rd.application = a.name WHERE rd.completed is null ORDER BY rd.request_timestamp LIMIT 1"
+# The template of the document's own application: until 5.3.40 any application's template of the same name could be the one rendered. The
+# oldest document first, but one that has failed an attempt (deferred, its ids joined by commas) only when no other waits: until 5.3.41 its
+# next attempts came straight after, so that one document whose page never finishes held every other render up for three timeouts
+QUERY__fetch_unrendered_document = "SELECT able.content_path as url, a.base_url, 'pdf' as render_as, rd.uuid as document_id, rd.encrypted_parameters as parameters, rd.create_file, rd.encrypted_access_token as oauth_token FROM document_request rd INNER JOIN document_template able ON rd.application = able.application AND rd.template = able.name INNER JOIN application a ON rd.application = a.name WHERE rd.completed is null ORDER BY rd.uuid::text = ANY(string_to_array(:deferred, ',')), rd.request_timestamp LIMIT 1"
+KEY__deferred = "deferred"
+LINE__parameters_not_an_object = "Not rendering %s: its parameters are no object (%s), which its page cannot be given"
 # The document is kept in its row, a file or not: GET /rendered_documents gives it to the account that asked for it, and nothing is written
 # under www any more
 QUERY__mark_rendered_document_completed = "UPDATE document_request SET completed = current_timestamp, file_name = :file_name, content = :content WHERE uuid = :document_id"
@@ -563,7 +567,6 @@ class DrivenChrome:
 
     def render_document_requests(self):
         consecutive_failures = 0
-        last_resp = None
 
         # Per-document attempt tracking
         doc_failures = {}  # { document_id (str): int }
@@ -574,21 +577,30 @@ class DrivenChrome:
             resp = None
 
             try:
-                # Re-use the same response only if we've explicitly chosen to retry it
-                resp = last_resp if last_resp is not None else execute_supplied_statement_singleton(
+                # A document that failed an attempt is tried again (doc_failures), but behind every other document waiting (deferred)
+                resp = execute_supplied_statement_singleton(
                     self.db_interface,
                     QUERY__fetch_unrendered_document,
+                    {KEY__deferred: ",".join(sorted(doc_failures))},
                     as_objects=True,
                     decrypt_columns=[KEY__parameters, KEY__oauth_token],
                     encryption_key=self.db_key
                 )
-                last_resp = None
 
                 parameters = {}
                 if resp[KEY__parameters]:
                     parameters = json.loads(resp[KEY__parameters])
 
                 document_id = str(resp[KEY__document_id])
+
+                if not isinstance(parameters, dict):
+                    # Asked for before POST /documents refused it (5.3.41): its page cannot be given it, whatever is tried, so it is given up at
+                    # once. Until then it was tried three times with growing pauses, holding every other render up for up to 30 s
+                    print(LINE__parameters_not_an_object % (self.logged_as(document_id), type(parameters).__name__))
+                    execute_supplied_statement(self.db_interface, QUERY__mark_rendered_document_completed_with_error,
+                                               {KEY__document_id: resp[KEY__document_id]})
+                    doc_failures.pop(document_id, None)
+                    continue
 
                 if self.session_ended(resp[KEY__oauth_token]):
                     # Asked for in a session signed out since: no request of the page would be answered
@@ -675,7 +687,6 @@ class DrivenChrome:
                     except Exception:
                         traceback.print_exc()
                     doc_failures.pop(document_id, None)
-                    last_resp = None
                     consecutive_failures = 0
                     continue
 
@@ -688,12 +699,9 @@ class DrivenChrome:
                     is_timeout = "Render timeout after" in str(ex)
 
                     if attempt_no < max_attempts_per_doc:
-                        # 1st failure: retry once with same Chrome
-                        if attempt_no == 1:
-                            last_resp = resp
-
-                        # 2nd failure *and* it's a timeout: restart Chrome, then retry once more
-                        elif attempt_no == restart_after_attempt and is_timeout:
+                        # Tried again, behind every other document waiting (deferred in the fetch); after a 2nd failure that is a timeout,
+                        # with Chrome restarted first
+                        if attempt_no == restart_after_attempt and is_timeout:
                             print(
                                 f"{self.logged_as(document_id)} has timed out twice, "
                                 "restarting Chrome then trying once more"
@@ -702,15 +710,11 @@ class DrivenChrome:
                                 self.restart_chrome(
                                     reason=f"{self.logged_as(document_id)} timed out twice"
                                 )
-                                last_resp = resp
                             except Exception as restart_error:
                                 print(f"Failed to restart Chrome: {restart_error}")
                                 traceback.print_exc()
                                 # Don't spin if restart keeps failing
                                 time.sleep(30)
-                        else:
-                            # Non-timeout 2nd failure: just retry once more without restarting
-                            last_resp = resp
                     else:
                         # We are at or beyond max attempts for this document: give up
                         print(
@@ -728,10 +732,11 @@ class DrivenChrome:
                             traceback.print_exc()
 
                         doc_failures.pop(document_id, None)
-                        last_resp = None
 
-                # Back-off sleep to avoid hammering
-                time.sleep(min(consecutive_failures * 2, 10))
+                # Back-off only while failures follow each other (Chrome itself in trouble): never after a document's first failure,
+                # which held every other render up for its pause too
+                if consecutive_failures > 1:
+                    time.sleep(min((consecutive_failures - 1) * 2, 10))
 
     def start_chrome(self):
         try:

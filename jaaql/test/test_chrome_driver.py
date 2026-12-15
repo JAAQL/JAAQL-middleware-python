@@ -117,12 +117,15 @@ class TestTheRenderLoop(unittest.TestCase):
     one Chrome would be held up for minutes, every other render waiting behind it. Any other timeout is tried again as before
     """
 
-    def run_loop(self, renders, ended):
+    def run_loop(self, renders, ended, parameters=None, seen=None):
         # The render loop over one queued document: renders, what each call of chrome_page_to_pdf does; ended, what each question whether
-        # the session was signed out answers. Returns what it did: the renders, the statements, the restarts
-        row = {"url": "report.html", "base_url": "https://lesbij.example", "render_as": "pdf", "document_id": DOCUMENT_ID, "parameters": None,
-               "create_file": True, "oauth_token": TOKEN}
+        # the session was signed out answers; parameters, the row's (as decrypted). Returns what it did: the renders, the statements, the
+        # restarts; seen, when given, takes what each fetch was given and each pause
+        row = {"url": "report.html", "base_url": "https://lesbij.example", "render_as": "pdf", "document_id": DOCUMENT_ID,
+               "parameters": parameters, "create_file": True, "oauth_token": TOKEN}
         done, statements, restarts, asked = [], [], [], list(ended)
+        seen = seen if seen is not None else {}
+        seen.update(fetched=[], paused=[])
         chrome = DrivenChrome.__new__(DrivenChrome)
         chrome.db_interface = None
         chrome.db_key = b"unused"
@@ -130,6 +133,7 @@ class TestTheRenderLoop(unittest.TestCase):
         loops = []
 
         def fetch(*args, **kwargs):
+            seen["fetched"].append(args[2] if len(args) > 2 else None)
             loops.append(1)
             if len(loops) > 20:
                 raise Stop()
@@ -150,7 +154,8 @@ class TestTheRenderLoop(unittest.TestCase):
                 mock.patch.object(DrivenChrome, "chrome_page_to_pdf", side_effect=render, autospec=False), \
                 mock.patch.object(DrivenChrome, "session_ended", side_effect=lambda token: asked.pop(0) if asked else False), \
                 mock.patch.object(DrivenChrome, "restart_chrome", side_effect=lambda reason: restarts.append(reason)), \
-                mock.patch.object(email_manager_service.time, "sleep"), mock.patch("builtins.print"):
+                mock.patch.object(email_manager_service.time, "sleep", side_effect=lambda seconds: seen["paused"].append(seconds)), \
+                mock.patch("builtins.print"):
             with self.assertRaises(Stop):
                 chrome.render_document_requests()
         return done, statements, restarts
@@ -169,6 +174,27 @@ class TestTheRenderLoop(unittest.TestCase):
         self.assertEqual(3, len(done))
         self.assertEqual(1, len(restarts))
         self.assertEqual([email_manager_service.QUERY__mark_rendered_document_completed_with_error], statements)
+
+    def test_parameters_that_are_no_object_are_given_up_at_once(self):
+        # Asked for before POST /documents refused them (5.3.41): until then tried three times with growing pauses, the queue held for up to
+        # 30 s by one request
+        for parameters in ["[1, 2]", "\"a string\"", "3"]:
+            with self.subTest(parameters=parameters):
+                seen = {}
+                done, statements, restarts = self.run_loop([], [False] * 4, parameters=parameters, seen=seen)
+                self.assertEqual(([], [], [email_manager_service.QUERY__mark_rendered_document_completed_with_error]), (done, restarts, statements))
+                self.assertEqual([], seen["paused"])
+
+    def test_a_document_that_failed_is_tried_again_behind_every_other_and_without_a_pause(self):
+        # Until 5.3.41 it was tried again at once, a pause after each failure, so that one page that never finishes held every other render up
+        # for three timeouts: now each attempt holds the queue for one render at most, and the next goes behind every other document waiting
+        seen = {}
+        failure = Exception("Chrome lost its tab")
+        done, statements, restarts = self.run_loop([failure, None], [False] * 4, seen=seen)
+        self.assertEqual(2, len(done))
+        self.assertEqual([{"deferred": ""}, {"deferred": DOCUMENT_ID}], seen["fetched"][:2])
+        self.assertEqual([], seen["paused"])
+        self.assertEqual([email_manager_service.QUERY__mark_rendered_document_completed], statements)
 
     def test_a_rendered_document_is_kept_in_its_row_a_file_or_not(self):
         done, statements, restarts = self.run_loop([None], [False])

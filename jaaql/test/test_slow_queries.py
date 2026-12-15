@@ -1048,6 +1048,7 @@ class TestSlowQueriesAgainstPostgres(SlowQueryCase):
                                                                                model.KG__application__name: "app",
                                                                                model.KG__application__templates_source: "templates"}), \
                 mock.patch.object(model, "email_template__select", return_value=template), \
+                mock.patch.object(model, "account__select", return_value={model.KG__account__email: "someone@example.com"}), \
                 mock.patch.object(model, "fetch_document_templates_for_email_template", return_value=[]):
             JAAQLModel.send_email(stub_model, False, TEST_ROLE, {"application": APPLICATION, "template": "slow_mail", "parameters": {"t": 0.6}},
                                   "someone@example.com", None)

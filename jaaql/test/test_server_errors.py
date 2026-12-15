@@ -874,7 +874,8 @@ class TestWhatIsNeverReported(ServerErrorCase):
         with mock.patch.object(model, "application__select", return_value={model.KG__application__base_url: PUBLIC_URL,
                                                                            model.KG__application__name: "app",
                                                                            model.KG__application__templates_source: "templates"}), \
-                mock.patch.object(model, "email_template__select", return_value=template):
+                mock.patch.object(model, "email_template__select", return_value=template), \
+                mock.patch.object(model, "account__select", return_value={model.KG__account__email: "someone@example.com"}):
             for route, call in calls.items():
                 with self.subTest(route=route), self.interface(RaisingInterface(lambda: pg.UndefinedFunction("function does not exist"),
                                                                                 role=ACCOUNT)):
@@ -1394,6 +1395,7 @@ class TestTheCodeExchange(ServerErrorCase):
         answer, reports = self.exchange(post=raiser(AssertionError), state="other")
         self.assertRedirected(answer)
         self.assertEqual([], reports)
+
     def test_a_token_endpoint_that_refuses_the_client_is_a_refused_login_not_a_server_error(self):
         # Until 5.3.41 any other refusal than invalid_grant had no id_token, which went to the JWT library: a DecodeError, reported as a
         # server error, and the sign-in card said signing in was not possible at the moment

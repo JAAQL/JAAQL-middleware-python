@@ -126,6 +126,8 @@ KEY__started = "started"
 OIDC__open_sign_ins = 3
 
 ERR__call_proc_parameters_malformed = "Expected 'parameters' to be an object of the procedure's arguments by name, not %s"
+ERR__email_parameters_not_an_object = "Expected 'parameters' to be an object of the e-mail's data view's columns by name, not %s"
+ERR__document_parameters_not_an_object = "Expected 'parameters' to be an object of the document page's parameters by name, not %s"
 ERR__prepare_database_missing = "Expected 'database'"
 ERR__prepare_queries_malformed = "Expected 'queries' to be a list of objects, each with its query, file, line_number and name, not %s"
 ERR__account_role_exists = "The role '%s' already exists, so no account can be created as it"
@@ -2951,13 +2953,22 @@ WHERE
 
         return send_file(buffer, as_attachment=bool(inputs.get(KEY__as_attachment)), download_name=res[KG__document_request__file_name])
 
-    def render_document(self, inputs: dict, auth_token: str, ip_address: str, account_id: str, is_the_anonymous_user: bool = False):
+    def render_document(self, inputs: dict, auth_token: str, ip_address: str, account_id: str, is_the_anonymous_user: bool = False,
+                        box_acts_for: str = None):
         # Given only to the account that asks for it (requested_by), so never to the anonymous account, which every visitor of every
         # public page shares: no site renders a document for a visitor. Plain text as the route's other client errors (JAAQL's error body,
         # error_code 1028, to a request whose Accept names application/json), which an older BATON runtime's render reads quietly
         if is_the_anonymous_user:
             raise HttpStatusException(ERR__anonymous_route_refused % ERR__anonymous_document, HTTPStatus.FORBIDDEN)
-        inputs[KEY__oauth_token] = self.refresh_auth_token(auth_token, ip_address)
+        # An object of the page's parameters or nothing, refused at once: the renderer failed on anything else three times with growing
+        # pauses, holding every other render up for as long as 30 s
+        if inputs.get(KEY__parameters) is not None and not isinstance(inputs[KEY__parameters], dict):
+            raise HttpStatusException(ERR__document_parameters_not_an_object % _describe_rejected_value(inputs[KEY__parameters]),
+                                      HTTPStatus.BAD_REQUEST)
+        # The page is rendered in a session of the person who asks: their own, refreshed, or for a cloud procedure that runs for a person
+        # (the box's key and X-JAAQL-Specify-User, which has no session to refresh) a new one of that person's account
+        inputs[KEY__oauth_token] = self.session_for_the_box(account_id, box_acts_for, ip_address) if box_acts_for else \
+            self.refresh_auth_token(auth_token, ip_address)
         inputs[KEY__requested_by] = account_id
         if inputs[KEY__parameters] is not None:
             inputs[KEY__parameters] = json.dumps(inputs[KEY__parameters])
@@ -2965,7 +2976,35 @@ WHERE
                                                     encryption_key=self.get_db_crypt_key(), encrypt_parameters=[KEY__parameters, KEY__oauth_token],
                                                     as_objects=True)
 
-    def send_email(self, is_the_anonymous_user: bool, account_id: str, inputs: dict, username: str, auth_token: str):
+    def session_for_the_box(self, account_id: str, username: str, ip_address: str) -> str:
+        """
+        A session token of the account the box's own process acts for (the super bypass key with X-JAAQL-Specify-User: a cloud procedure
+        that runs for a person), in which JAAQL's browser renders a document or an e-mail's attachment for it, as a person's own refreshed
+        token is for a person's request. Only the box holds that key, and with it acts as that account on every route already; the token is
+        kept encrypted in the document's row and given to that one render, and lasts as long as any token (token_expiry_ms)
+        """
+        account = fetch_account_from_id(self.jaaql_lookup_connection, account_id, singleton_code=HTTPStatus.UNAUTHORIZED)
+        if username == USERNAME__anonymous:
+            raise HttpStatusException(ERR__anonymous_route_refused % ERR__anonymous_document, HTTPStatus.FORBIDDEN)
+        encrypted_salted_ip_address = jaaql__encrypt(ip_address, self.get_db_crypt_key(), self.get_repeatable_salt(account[KG__account__id]))
+        address = execute_supplied_statement_singleton(self.jaaql_lookup_connection, QUERY___add_or_update_validated_ip_address,
+                                                       {KG__validated_ip_address__account: account[KG__account__id],
+                                                        KG__validated_ip_address__encrypted_salted_ip_address: encrypted_salted_ip_address},
+                                                       as_objects=True)[KG__validated_ip_address__uuid]
+        return crypt_utils.jwt_encode(self.vault.get_obj(VAULT_KEY__jwt_crypt_key), {
+            KEY__account_id: str(account[KG__account__id]),
+            KEY__username: username,
+            KEY__password: None if account[KG__account__api_key] is None else str(account[KG__account__api_key]),
+            KEY__ip_address: ip_address,
+            KEY__ip_id: str(address),
+            KEY__created: datetime.now().isoformat(),
+            KEY__is_the_anonymous_user: False,
+            KEY__remember_me: False,
+            **ended_sessions.new_session()
+        }, JWT_PURPOSE__oauth, expiry_ms=self.token_expiry_ms)
+
+    def send_email(self, is_the_anonymous_user: bool, account_id: str, inputs: dict, username: str, auth_token: str, ip_address: str = None,
+                   box_acts_for: str = None):
         if is_the_anonymous_user:
             # A template of the application whose queries.json is loaded, whichever the request names: its anonymous templates' data views
             # are what the anonymous account's role may read (JAAQLModel.apply_public_frames)
@@ -2984,6 +3023,17 @@ WHERE
 
         if fetched_template[KG__email_template__fixed_address]:
             username = fetched_template[KG__email_template__fixed_address]
+        elif not is_the_anonymous_user:
+            # The signed-in person: their account's e-mail address, or its username where it has none (an account a deploy federated, whose
+            # username is the address), as /signed-in-account names them. The token's username is the identity server's user id for a person
+            # who signed in through it (until 5.3.41 the mail went "To: <that id>", nowhere); an account without either keeps it, as before
+            account = account__select(self.jaaql_lookup_connection, self.get_db_crypt_key(), account_id)
+            username = account[KG__account__email] or account[KG__account__username] or username
+        if inputs.get(KEY__parameters) is None:
+            inputs[KEY__parameters] = {}
+        if not isinstance(inputs[KEY__parameters], dict):
+            raise HttpStatusException(ERR__email_parameters_not_an_object % _describe_rejected_value(inputs[KEY__parameters]),
+                                      HTTPStatus.BAD_REQUEST)
 
         # [25/10/23] The below code is disabled as send email allows only for sending to the current email
         # Anonymous email templates must be sent to the domain recipient
@@ -3042,6 +3092,9 @@ WHERE
         attachment_base_url = ""
         if self.is_container:
             attachment_base_url = app[KG__application__base_url]
+        if attachments and box_acts_for:
+            # As for a document (render_document): a cloud procedure's request has no session of the person's
+            auth_token = self.session_for_the_box(account_id, box_acts_for, ip_address)
 
         self.email_manager.construct_and_send_email(app[KG__application__templates_source],
                                                     fetched_template[KG__email_template__dispatcher], fetched_template,
