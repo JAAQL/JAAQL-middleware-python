@@ -1162,10 +1162,16 @@ class EmailManagerService:
 
     def send_email(self, email: Email):
         dispatcher_key = self.form_dispatcher_key(email.application, email.dispatcher)
-        if dispatcher_key not in self.dispatchers:
+        # The dispatchers as the database holds them now. Up to 5.3.40 only the manager thread's reload every 15 seconds read them, so an
+        # email queued within 15 seconds of a dispatcher being pointed at another mail server (a test sink) still went out through the old
+        # one. Without the database, the last reload's dispatchers still send
+        try:
             self.update_dispatchers()
+        except Exception:
             if dispatcher_key not in self.dispatchers:
-                raise Exception("Unable to find dispatcher with key '" + dispatcher_key + "'")
+                raise
+        if dispatcher_key not in self.dispatchers:
+            raise Exception("Unable to find dispatcher with key '" + dispatcher_key + "'")
         self.get_dispatcher_queue_from_key(dispatcher_key).put(email)
 
 
