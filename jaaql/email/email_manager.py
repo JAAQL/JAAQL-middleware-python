@@ -1,7 +1,7 @@
 import re
 
 from typing import Callable
-from jaaql.email.email_manager_service import Email, ERR__email_service_key
+from jaaql.email.email_manager_service import Email, ERR__email_service_key, SECONDS__await_delivery
 from http import HTTPStatus
 from monitor.main import HEADER__security_bypass
 import requests
@@ -30,6 +30,7 @@ EMAIL_HTML__end = "\r\n</body>\r\n</html>"
 
 SUBJECT_MARKER = "Subject: "
 
+ERR__email_service_refused = "The email service did not take the message: it answered %d"
 ERR__unexpected_parameters = "Email parameters were not expected"
 ERR__expected_parameters = "Email parameters were expected"
 
@@ -41,12 +42,25 @@ class EmailManager:
         # The box's super bypass key, which the email service asks for (jaaql/email/email_manager_service.py, create_app)
         self.service_key = service_key
 
-    def _send_email(self, email: Email):
-        res = requests.post(internal_service_url(PORT__ems) + ENDPOINT__send_email, json=email.repr_json(),
-                            headers={HEADER__security_bypass: self.service_key or ""})
+    def _send_email(self, email: Email, await_delivery: bool = False) -> Optional[dict]:
+        """
+        Hands the message to the email service, which sends it from its dispatcher's queue. With await_delivery, waits for the outcome and
+        returns it (state delivered, failed with its reason, or queued when it is still waiting after SECONDS__await_delivery); else None as
+        soon as the service has the message
+        """
+        url = internal_service_url(PORT__ems) + ENDPOINT__send_email
+        headers = {HEADER__security_bypass: self.service_key or ""}
+        if await_delivery:
+            res = requests.post(url, json={**email.repr_json(), KEY__await_delivery: True}, headers=headers, timeout=SECONDS__await_delivery + 30)
+        else:
+            res = requests.post(url, json=email.repr_json(), headers=headers)
         if res.status_code == HTTPStatus.UNAUTHORIZED:
             # Never silent: the message was not sent
             raise Exception(ERR__email_service_key + ", and refused the key this process holds")
+        if res.status_code >= 400:
+            # Neither: the service did not queue it (a dispatcher it does not know), which a caller was told was sent until 5.3.41
+            raise Exception(ERR__email_service_refused % res.status_code)
+        return res.json() if await_delivery else None
 
     @staticmethod
     def uri_encode_replace(val):
@@ -62,7 +76,7 @@ class EmailManager:
 
     def construct_and_send_email(self, application_templates_source: Optional[str], dispatcher: str, template: dict, to_email: str,
                                  parameters: Optional[dict], attachments=None, attachment_access_token: str = None,
-                                 attachment_base_url: str = ""):
+                                 attachment_base_url: str = "", await_delivery: bool = False) -> Optional[dict]:
         loaded_template = load_template(self.is_container, application_templates_source, template[KG__email_template__content_url])
 
         loaded_template = self.perform_replacements(loaded_template, REPLACE__str, EmailManager.replace_html_tags, REGEX__email_parameter, parameters)
@@ -85,8 +99,8 @@ class EmailManager:
             for attachment in attachment_list:
                 attachment.format_attachment_url(attachment_base_url, self.is_container)
 
-        self._send_email(Email(template[KEY__application], template[KG__email_template__name], dispatcher, to_email, subject, body,
-                               attachments=attachments, attachment_access_token=attachment_access_token))
+        return self._send_email(Email(template[KEY__application], template[KG__email_template__name], dispatcher, to_email, subject, body,
+                                      attachments=attachments, attachment_access_token=attachment_access_token), await_delivery)
 
     def perform_replacements(self, html_template: str, replace_str: str, replace_func: Callable, replace_regex: str, args: dict = None):
         if args is None:

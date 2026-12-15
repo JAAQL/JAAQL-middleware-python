@@ -606,6 +606,38 @@ class IdentityRealmUnknown(JaaqlInterpretableHandledError):
         )
 
 
+class EmailNotDelivered(JaaqlInterpretableHandledError):
+    # POST /email with await_delivery: the dispatcher could not hand the message to the mail server (an SMTP refusal, a login refused, a
+    # certificate the service does not accept, a mail server that cannot be reached, an attachment that failed). reason: as mail_service.log
+    # shows it, without a recipient's address. The message is not sent later
+    def __init__(self, reason: str, descriptor=None):
+        super().__init__(
+            error_code=1036,
+            http_response_code=502,
+            table_name=None,
+            message="The e-mail was not delivered: " + (reason or "the email service gave no reason"),
+            column_name=None,
+            _set=None,
+            index=None,
+            descriptor=descriptor
+        )
+
+
+class EmailStillQueued(JaaqlInterpretableHandledError):
+    # POST /email with await_delivery: the message was still queued when the wait ended (SECONDS__await_delivery). It may yet be sent
+    def __init__(self, seconds: int, descriptor=None):
+        super().__init__(
+            error_code=1037,
+            http_response_code=504,
+            table_name=None,
+            message="The e-mail was not delivered within %d seconds: it is still queued and may yet be sent" % seconds,
+            column_name=None,
+            _set=None,
+            index=None,
+            descriptor=descriptor
+        )
+
+
 ERR__identity_realm_unknown = ("The identity server has no realm '%s', which this application signs in with, so signing in is not possible "
                                "until that realm exists or the application's identity provider names the right one. Trying again will not help.")
 ERR__identity_discovery_missing = ("The identity server has no discovery document at %s, the address this application signs in with, so signing "

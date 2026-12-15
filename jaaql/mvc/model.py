@@ -28,7 +28,8 @@ from jwt import PyJWKClient
 from jaaql.documentation.documentation_internal import KEY__code, KEY__redirect_uri, KEY__state
 from jaaql.exceptions.jaaql_interpretable_handled_errors import *
 from jaaql.db.db_pg_interface import DBPGInterface, QUERY__dba_query_external
-from jaaql.email.email_manager_service import EmailAttachment
+from jaaql.email.email_manager_service import EmailAttachment, STATE__delivered, STATE__failed, SECONDS__await_delivery, \
+    KEY__delivery_state, KEY__delivery_reason
 from jaaql.mvc.base_model import BaseJAAQLModel, VAULT_KEY__jwt_crypt_key
 from jaaql.utilities.bootstrap_secrets import get_or_seed_vault_secret
 from jaaql.utilities.vault import DIR__vault
@@ -3096,11 +3097,19 @@ WHERE
             # As for a document (render_document): a cloud procedure's request has no session of the person's
             auth_token = self.session_for_the_box(account_id, box_acts_for, ip_address)
 
-        self.email_manager.construct_and_send_email(app[KG__application__templates_source],
-                                                    fetched_template[KG__email_template__dispatcher], fetched_template,
-                                                    username, email_replacement_data,
-                                                    attachments=attachments, attachment_access_token=auth_token,
-                                                    attachment_base_url=attachment_base_url)
+        await_delivery = inputs.get(KEY__await_delivery) is True
+        delivery = self.email_manager.construct_and_send_email(app[KG__application__templates_source],
+                                                               fetched_template[KG__email_template__dispatcher], fetched_template,
+                                                               username, email_replacement_data,
+                                                               attachments=attachments, attachment_access_token=auth_token,
+                                                               attachment_base_url=attachment_base_url,
+                                                               await_delivery=await_delivery)
+        # Told to the caller who waits for it (await_delivery), and never reported to Sentinel: it is the mail server's answer, and a
+        # Sentinel that mails its alerts would report its own failing mail to itself
+        if await_delivery and delivery.get(KEY__delivery_state) == STATE__failed:
+            raise client_fault(EmailNotDelivered(delivery.get(KEY__delivery_reason)))
+        if await_delivery and delivery.get(KEY__delivery_state) != STATE__delivered:
+            raise client_fault(EmailStillQueued(SECONDS__await_delivery))
 
     from typing import Any, Dict
 

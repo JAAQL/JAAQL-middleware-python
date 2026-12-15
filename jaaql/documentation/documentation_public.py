@@ -127,7 +127,17 @@ DOCUMENTATION__emails = SwaggerDocumentation(
                 example="my_template"
             ),
             ARG_RES__event_application,
-            ARG_RES__parameters
+            ARG_RES__parameters,
+            SwaggerArgumentResponse(
+                name=KEY__await_delivery,
+                description="Wait until the e-mail service has handed the message to the mail server, or failed to, for at most 120 s, and "
+                            "answer the outcome: 200 when it was delivered to the mail server, 502 (error_code 1036) when it was not, with "
+                            "the mail server's answer or the failure in the message, and 504 (error_code 1037) when it is still queued, "
+                            "when it may yet be sent. Without it the answer is 200 as soon as the e-mail service has the message",
+                arg_type=bool,
+                required=False,
+                condition="Defaults to false"
+            )
         ]
     )
 )

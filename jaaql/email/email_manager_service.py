@@ -56,6 +56,17 @@ ERR__attachment_timeout_render = "Could not send email! Attachment timed out whi
 ERR__attachment_error = "Could not send email! Attachment rendering received error: '%s'"
 # mail_service.log names no recipient: a refused one by the count, an SMTP server's reply without anything shaped like an e-mail address
 ERR__recipient_invalid = "A recipient's e-mail address for dispatcher '%s' has no @"
+# What POST /send-email answers a caller that waits for the delivery (await_delivery): the message went to the mail server, it did not, or it is
+# still queued after SECONDS__await_delivery, when it may yet be sent
+STATE__delivered = "delivered"
+STATE__failed = "failed"
+STATE__queued = "queued"
+KEY__delivery_state = "state"
+KEY__delivery_reason = "reason"
+# A message's connection and login (30 s each at most, fetch_conn), its attachments' renders and the mail server's answer fit, as a rule
+SECONDS__await_delivery = 120
+REASON__whitelist = "the dispatcher's whitelist (JAAQL_USE_EMAIL_WHITELIST) refused every recipient"
+REASON__login_refused = "the mail server refused the dispatcher's login (%s)"
 LINE__whitelist_refused = ("%d of the e-mail's %d recipients refused by the whitelist (JAAQL_USE_EMAIL_WHITELIST) of dispatcher '%s': it is "
                            "not sent to them")
 REGEX__email_address = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
@@ -856,6 +867,41 @@ class EmailAttachment:
 TYPE__email_attachments = Union[EmailAttachment, List[EmailAttachment]]
 
 
+class Delivery:
+    """
+    What became of one message whose sender waits for it (POST /send-email with await_delivery): its state, and for a failure why, as
+    mail_service.log shows it (smtp_failure, never a recipient's address)
+    """
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.state = STATE__queued
+        self.reason = None
+
+    def settle(self, state: str, reason: str = None):
+        if not self.done.is_set():
+            self.state, self.reason = state, reason
+            self.done.set()
+
+    def answer(self) -> dict:
+        return {KEY__delivery_state: self.state, KEY__delivery_reason: self.reason}
+
+
+def failure_of(ex: Exception) -> str:
+    # A failure as an awaiting sender is told it: an SMTP answer by its code and text, anything else (a certificate the service does not accept,
+    # a mail server that cannot be reached, an attachment that failed) by its kind and text, never anything shaped like an e-mail address
+    if isinstance(ex, SMTPException):
+        return smtp_failure(ex)
+    text = str(ex).strip().splitlines()[0] if str(ex).strip() else ""
+    return type(ex).__name__ + (": " + REGEX__email_address.sub(EMAIL__shown, text) if text else "")
+
+
+def settle(email, state: str, reason: str = None):
+    delivery = getattr(email, "delivery", None)
+    if delivery is not None:
+        delivery.settle(state, reason)
+
+
 class Email:
     def __init__(self, application: str, template: str, dispatcher: str, to: Union[str, List[str]],
                  subject: str, body: str, attachments: TYPE__email_attachments = None, recipient_names: Union[str, List[str]] = None,
@@ -883,6 +929,8 @@ class Email:
             self.attachments = [attachments]
         self.is_html = is_html
         self.attachment_access_token = attachment_access_token
+        # Set by the service for a sender that waits for the outcome; never sent between processes
+        self.delivery = None
 
     def repr_json(self):
         return dict(application=self.application, template=self.template, dispatcher=self.dispatcher,
@@ -1095,7 +1143,7 @@ class EmailManagerService:
                 print(LINE__whitelist_refused % (refused, len(email.to), dispatcher_key), file=sys.stderr)
 
         if len(send_to) == 0:
-            return
+            return False
 
         email.to = send_to
         email.recipient_names = send_recipients
@@ -1112,6 +1160,7 @@ class EmailManagerService:
             print(self.sender_address(dispatcher_info))
             print(send_to)
             print("==============================================")
+        return True
 
     def hash_dispatcher_info(self, dispatcher_info):
         return hashlib.md5(json.dumps(dispatcher_info, default=str).encode()).hexdigest()
@@ -1134,6 +1183,10 @@ class EmailManagerService:
                     try:
                         # The dispatcher has been removed from the database AND all emails in the queue have been removed
                         email = queue.get(timeout=10)
+                        if getattr(email, "delivery", None) is not None and email.delivery.done.is_set():
+                            # Its sender has been told it failed (send_and_await, the dispatcher's login refused)
+                            email = None
+                            continue
                         new_dispatcher_info = self.get_dispatcher_info_from_key(dispatcher_key)
                         if new_dispatcher_info is not None and \
                                 self.hash_dispatcher_info(new_dispatcher_info) != self.hash_dispatcher_info(dispatcher_info):
@@ -1147,21 +1200,46 @@ class EmailManagerService:
                                                    dispatcher_info[KG__email_dispatcher__port], dispatcher_info[KG__email_dispatcher__username],
                                                    dispatcher_info[KG__email_dispatcher__password])
 
-                        self.send_email_with_connection(conn, email, dispatcher_key, dispatcher_info)
+                        if self.send_email_with_connection(conn, email, dispatcher_key, dispatcher_info):
+                            settle(email, STATE__delivered)
+                        else:
+                            settle(email, STATE__failed, REASON__whitelist)
+                        email = None
                     except Empty:
                         pass  # Nothing wrong here. There were simply no emails received in the 10 seconds of queue wait time
                     except SMTPAuthenticationError as ex:
                         raise ex  # Caught in outer loop, we want to break free
                     except SMTPException as ex:
                         print("Issue sending email for dispatcher '%s': %s" % (dispatcher_key, smtp_failure(ex)), file=sys.stderr)
+                        settle(email, STATE__failed, smtp_failure(ex))
+                        email = None
 
-            except SMTPAuthenticationError:
-                queue.put(email)
-                print("Incorrect credentials for email dispatcher with key '%s'" % dispatcher_key, file=sys.stderr)
+            except SMTPAuthenticationError as ex:
+                # Blacklisted first, so that a sender told below that its message failed finds the next one fails at once (send_and_await)
                 self.dispatcher_blacklist[dispatcher_key] = self.hash_dispatcher_info(dispatcher_info)
-            except Exception:
+                if getattr(email, "delivery", None) is None:
+                    queue.put(email)
+                else:
+                    # Its sender is told it failed, so it is not sent later, once the dispatcher's credentials are put right: a sender that
+                    # tries again would send it twice
+                    settle(email, STATE__failed, REASON__login_refused % smtp_failure(ex))
+                # The same for every other message waiting whose sender waits: none is sent until the dispatcher's settings change
+                waiting = []
+                while True:
+                    try:
+                        waiting.append(queue.get_nowait())
+                    except Empty:
+                        break
+                for other in waiting:
+                    if getattr(other, "delivery", None) is None:
+                        queue.put(other)
+                    else:
+                        settle(other, STATE__failed, REASON__login_refused % smtp_failure(ex))
+                print("Incorrect credentials for email dispatcher with key '%s'" % dispatcher_key, file=sys.stderr)
+            except Exception as ex:
                 print("Unhandled email dispatcher exception", file=sys.stderr)
                 traceback.print_exc()
+                settle(email, STATE__failed, failure_of(ex))
 
         self.parameterised_lock.release_lock(dispatcher_key)
 
@@ -1178,6 +1256,21 @@ class EmailManagerService:
         if dispatcher_key not in self.dispatchers:
             raise Exception("Unable to find dispatcher with key '" + dispatcher_key + "'")
         self.get_dispatcher_queue_from_key(dispatcher_key).put(email)
+
+    def send_and_await(self, email: Email, seconds: float = SECONDS__await_delivery) -> dict:
+        """
+        Queues the message and waits until the dispatcher has sent it to the mail server or failed to, for at most seconds: its state then,
+        queued when it is still waiting (it may yet be sent). A blacklisted dispatcher (its login refused, until its settings change) sends
+        nothing, so the message fails at once
+        """
+        email.delivery = Delivery()
+        dispatcher_key = self.form_dispatcher_key(email.application, email.dispatcher)
+        self.send_email(email)
+        info = self.get_dispatcher_info_from_key(dispatcher_key)
+        if info is not None and self.dispatcher_blacklist.get(dispatcher_key) == self.hash_dispatcher_info(info):
+            email.delivery.settle(STATE__failed, REASON__login_refused % "it refused it before, and the dispatcher's settings have not changed")
+        email.delivery.done.wait(seconds)
+        return email.delivery.answer()
 
 
 def holds_the_service_key(given: str | None, service_key: str) -> bool:
@@ -1196,7 +1289,10 @@ def create_app(ems: EmailManagerService, service_key: str):
         if not holds_the_service_key(request.headers.get(HEADER__security_bypass), service_key):
             return jsonify(ERR__email_service_key), HTTPStatus.UNAUTHORIZED
 
-        ems.send_email(Email.deserialize(request.json))
+        email = Email.deserialize(request.json)
+        if request.json.get(KEY__await_delivery):
+            return jsonify(ems.send_and_await(email))
+        ems.send_email(email)
 
         return jsonify("OK")
 
