@@ -5,8 +5,8 @@
 #
 # from the box's environment: SERVER_ADDRESS, IS_HTTPS, IS_HTTPS_WILDCARD, SELF_CERTIFICATES, HSTS_PRELOAD, NO_CACHING, SENTINEL_URL,
 # ALLOW_UNSAFE_INLINE_SCRIPTS, ALLOW_UNLIMITED_REQUESTS, INSTALL_PATH and JAAQL_DEV_UNSAFE_POSTGRES. It writes two servers on
-# port 80, the site's (server_name SERVER_ADDRESS) and one for 127.0.0.1 and localhost, which in Certbot's layout (the site's server keeps
-# only its TLS listens) is nginx's default server for plain HTTP, whatever Host a request sends. set_web_config later replaces each
+# port 80, the site's (server_name SERVER_ADDRESS) and one for 127.0.0.1, localhost and [::1], and on an HTTPS box a third, nginx's default
+# server for plain HTTP, which sends every Host the others do not name to the site's https address. set_web_config later replaces each
 # server's section from its charset line on with the application's nginx.config (jaaql/mvc/model.py, _merge_web_config); what comes before
 # the charset line stays as written here.
 #
@@ -196,12 +196,12 @@ if [ "$IS_HTTPS_WILDCARD" = "TRUE" ] || [ "$SELF_CERTIFICATES" = "TRUE" ]; then
 fi
 echo "}" >> $SITE_FILE
 echo "" >> $SITE_FILE
-# For plain HTTP to 127.0.0.1 and localhost, the address the box's own tools use, and in Certbot's layout every plain HTTP request whose
-# Host no other server names: as rate limited as the site's server for every caller but the box itself
+# For plain HTTP to 127.0.0.1, localhost and [::1], the addresses the box's own tools use, and on a box that is not HTTPS every plain HTTP
+# request whose Host no other server names: as rate limited as the site's server for every caller but the box itself
 echo "server {" >> $SITE_FILE
 echo "    listen 80;" >> $SITE_FILE
 echo "    listen [::]:80;" >> $SITE_FILE
-echo "    server_name 127.0.0.1 localhost;" >> $SITE_FILE
+echo "    server_name 127.0.0.1 localhost [::1];" >> $SITE_FILE
 write_password_login_rule
 echo "$SECURITY_HEADERS" >> $SITE_FILE
 echo "    root $INSTALL_PATH/www;" >> $SITE_FILE
@@ -218,6 +218,20 @@ if [ "$IS_HTTPS_WILDCARD" = "TRUE" ]; then
   echo "    listen [::]:80;" >> $SITE_FILE
   echo "    server_name $SERVER_ADDRESS *.$SERVER_ADDRESS;" >> $SITE_FILE
   echo "    return 301 https://\$host\$request_uri;" >> $SITE_FILE
+  echo "}" >> $SITE_FILE
+fi
+
+# On an HTTPS box, plain HTTP with a Host no other server names (the box's IP address, any other name, none) is sent to the site's https
+# address instead of being served: in Certbot's layout the localhost server was otherwise nginx's default server for port 80 and served
+# the application over plain HTTP to whatever Host a request sent. 127.0.0.1, localhost and [::1] stay the localhost server's, for the box's
+# own tools, and the site's own names its server's or Certbot's redirect server's, whose HTTP-01 renewals reach Certbot's location there
+if [ "$IS_HTTPS" = "TRUE" ]; then
+  echo "" >> $SITE_FILE
+  echo "server {" >> $SITE_FILE
+  echo "    listen 80 default_server;" >> $SITE_FILE
+  echo "    listen [::]:80 default_server;" >> $SITE_FILE
+  echo "    server_name _;" >> $SITE_FILE
+  echo "    return 301 https://$SERVER_ADDRESS\$request_uri;" >> $SITE_FILE
   echo "}" >> $SITE_FILE
 fi
 

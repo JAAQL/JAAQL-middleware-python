@@ -420,8 +420,8 @@ class TestTheEntrypointWritesTheSite(unittest.TestCase):
                 self.assertIn("limit_req_zone $jaaql_request_limit_key zone=jaaqllimit:10m rate=3r/s;\n"
                               "limit_req_zone $jaaql_request_limit_key zone=httplimit:10m rate=5r/s;\n", text)
                 self.assertIn('map $jaaql_peer_is_local $jaaql_request_limit_key {\n    1        "";\n    default  $binary_remote_addr;\n}', text)
-                site, localhost = servers(text)
-                self.assertIn("    server_name 127.0.0.1 localhost;\n", localhost)
+                site, localhost = servers(text)[:2]
+                self.assertIn("    server_name 127.0.0.1 localhost [::1];\n", localhost)
                 for server in (site, localhost):
                     self.assertEqual(["limit_req zone=httplimit burst=24 delay=16;", "limit_req zone=jaaqllimit burst=10 delay=7;",
                                       "limit_req zone=jaaqllimit burst=40 delay=30;"],
@@ -474,6 +474,21 @@ class TestTheEntrypointWritesTheSite(unittest.TestCase):
                     # The first of the site's rules, before the charset line, which set_web_config keeps
                     self.assertLess(site.index(redirect), site.index("    if ($http_x_jaaql_peer) { return 400; }"))
                     self.assertEqual(1, servers(merged(text))[0].count(redirect))
+
+    def test_an_https_box_sends_every_host_no_server_names_to_its_https_address(self):
+        # VwV8nR1B: in Certbot's layout the localhost server was nginx's default server for port 80 and served the application over plain
+        # HTTP to any Host. An HTTPS box now has a default server of its own that only redirects; a box without HTTPS keeps the site's
+        default = ("server {\n    listen 80 default_server;\n    listen [::]:80 default_server;\n    server_name _;\n"
+                   "    return 301 https://%s$request_uri;\n}\n" % SITE)
+        for environ, expected in [({}, 0), ({"IS_HTTPS": "TRUE"}, 1), ({"IS_HTTPS": "TRUE", "IS_HTTPS_WILDCARD": "TRUE"}, 1),
+                                  ({"IS_HTTPS": "TRUE", "SELF_CERTIFICATES": "TRUE"}, 1),
+                                  ({"JAAQL_DEV_UNSAFE_POSTGRES": "TRUE", "SERVER_ADDRESS": "_", "NO_CACHING": "TRUE"}, 0)]:
+            with self.subTest(environ=environ):
+                text = site_config(**environ)
+                self.assertEqual(expected, text.count(default))
+                self.assertEqual(2 * expected, text.count("default_server"))
+                # set_web_config leaves it as it is
+                self.assertEqual(expected, merged(text).count(default))
 
     def test_is_frozen_writes_nothing_to_the_log_that_was_meant_for_the_file(self):
         # TGhxL8B9: IS_FROZEN=TRUE echoed "return 503;" twice to the container's output instead of into jaaql.conf. The entrypoint now
@@ -576,6 +591,8 @@ class TestNginxDecidesTheBox(unittest.TestCase):
             self.port = s.getsockname()[1]
         text = text.replace("    listen 80;\n", "    listen %d;\n" % self.port)
         text = text.replace("    listen [::]:80;\n", "    listen [::]:%d;\n" % self.port if self.ipv6 else "")
+        text = text.replace("    listen 80 default_server;\n", "    listen %d default_server;\n" % self.port)
+        text = text.replace("    listen [::]:80 default_server;\n", "    listen [::]:%d default_server;\n" % self.port if self.ipv6 else "")
         with open(os.path.join(self.directory, "jaaql.conf"), "w") as f:
             f.write(text)
         user = "user root;\n" if hasattr(os, "geteuid") and os.geteuid() == 0 else ""
@@ -682,14 +699,23 @@ class TestNginxDecidesTheBox(unittest.TestCase):
     def box_sources(self):
         return self.BOX_SOURCES + (["::1"] if self.ipv6 else [])
 
-    def check_the_verdicts(self, text, bridge=False):
+    # The Hosts an HTTPS box's servers name; every other one an HTTPS box sends to its https address
+    NAMED_HOSTS = [SITE, "localhost", "127.0.0.1", "[::1]", "LOCALHOST", "localhost.", "localhost:80"]
+
+    def check_the_verdicts(self, text, bridge=False, https=False):
         self.serve(text)
         for source in self.box_sources():
             for host in self.HOST_VARIANTS:
                 with self.subTest(source=source, host=host):
-                    self.assert_peer("box", source, host=host)
+                    if https and host not in self.NAMED_HOSTS:
+                        self.assertEqual((301, None), self.send(source, host=host))
+                    else:
+                        self.assert_peer("box", source, host=host)
         for host in self.HOST_VARIANTS:
             with self.subTest(source="outside", host=host):
+                if https and host not in self.NAMED_HOSTS:
+                    self.assertEqual((301, None), self.send("127.0.0.2", host=host))
+                    continue
                 seen = self.assert_peer("outside", "127.0.0.2", host=host)
                 self.assertEqual(["127.0.0.2"], seen["real_ip"])
         for headers in self.FORWARDING:
@@ -729,18 +755,33 @@ class TestNginxDecidesTheBox(unittest.TestCase):
             self.assert_never_limited("::1", 60)
         self.assert_limited("127.0.0.2", 40, [SITE, "localhost", "127.0.0.1", "203.0.113.20"])
 
-    def test_certbot_s_layout_makes_the_localhost_server_the_default(self):
-        # Certbot's installer leaves the site's server only its TLS listens: every plain HTTP request whose Host no server names lands in
-        # the localhost server, which is as limited as the site's
+    def test_certbot_s_layout_serves_no_host_it_does_not_name_over_plain_http(self):
+        # VwV8nR1B: Certbot's installer leaves the site's server only its TLS listens. Up to 5.3.40 every plain HTTP request whose Host no
+        # server named then landed in the localhost server and reached the application and JAAQL; now an HTTPS box's default server sends it
+        # to the site's https address, from outside as from the box, and serves nothing. Host: localhost (and 127.0.0.1, [::1]) is still the
+        # localhost server's, the box's own tools'
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             elsewhere = s.getsockname()[1]
-        site, localhost = servers(self.site())
-        text = self.site().replace(site, site.replace("    listen 80;\n    listen [::]:80;\n", "    listen 127.0.0.1:%d;\n" % elsewhere))
-        self.serve(text)
-        self.assert_peer("outside", "127.0.0.2", host="203.0.113.20")
-        self.assert_limited("127.0.0.2", 40, ["203.0.113.20", None])
-        self.assert_never_limited("127.0.0.1", 120, ["203.0.113.20"])
+        for label, written in [("before set_web_config", self.site(IS_HTTPS="TRUE")),
+                               ("after set_web_config", merged(self.site(IS_HTTPS="TRUE"), install_path=self.directory))]:
+            with self.subTest(label):
+                site = servers(written)[0]
+                self.serve(written.replace(site, site.replace("    listen 80;\n    listen [::]:80;\n", "    listen 127.0.0.1:%d;\n" % elsewhere)))
+                for source in ["127.0.0.2", "127.0.0.1"]:
+                    for host in ["203.0.113.20", "anything.example", "172.17.0.1", SITE, "www." + SITE]:
+                        for path in ["/", "/api/internal/is-alive", "/api/oauth/cookie"]:
+                            status, head = self.head(source, path=path, host=host)
+                            self.assertEqual(301, status, (source, host, path))
+                            self.assertIn("\r\nLocation: https://%s%s\r\n" % (SITE, path), head)
+                            self.assertNotIn("X-Stand-In", head)
+                    self.assertEqual((301, None), self.send(source, host=None))
+                for source in self.box_sources():
+                    for host in ["localhost", "127.0.0.1", "[::1]", "LOCALHOST", "localhost:80"]:
+                        with self.subTest(label, source=source, host=host):
+                            self.assert_peer("box", source, host=host)
+                self.assert_peer("outside", "127.0.0.2", host="localhost")
+                self.assert_never_limited("127.0.0.1", 120, ["localhost"])
 
     def test_an_https_box_sends_www_to_its_main_address(self):
         for label, text in [("before set_web_config", self.site(IS_HTTPS="TRUE")),
@@ -769,7 +810,7 @@ class TestNginxDecidesTheBox(unittest.TestCase):
                 if http == "https":
                     # Certbot's listens are not under test here: the site's server keeps plain HTTP
                     self.assertIn("    listen 80;\n", text)
-                self.check_the_verdicts(text)
+                self.check_the_verdicts(text, https=http == "https")
                 self.assert_never_limited("127.0.0.1", 200)
                 # The application's bursts: 40 on /api/, 120 on its files
                 self.assert_limited("127.0.0.2", 160, [SITE, "localhost"])
