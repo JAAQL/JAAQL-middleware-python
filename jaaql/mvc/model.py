@@ -2405,12 +2405,13 @@ WHERE
 
         threading.Thread(target=retry, daemon=True).start()
 
-    def apply_public_frames(self):
+    def apply_public_frames(self, check: list = None):
         # In every database of the application whose queries.json is loaded, the anonymous account's role gets the rights its public frames
         # use, and those of the templates it may e-mail and the security events they start (jaaql/mvc/public_frames.py); in the databases of
         # every other application it keeps nothing. Without a loaded queries.json that is nothing anywhere, and with one that does not say
         # it is nothing but the e-mail. Each database on its own: one that cannot be reached, or whose grants fail, is logged and left with
-        # nothing of the role's own, and the others are done all the same
+        # nothing of the role's own, and the others are done all the same. check: a list that takes, instead, what the grants would log in
+        # the application's own databases, nothing granted or taken (GET /public-frames)
         caches = self.query_caches if isinstance(self.query_caches, dict) else {}
         application = caches.get(KEY__application)
         public_frames = PublicFrames(caches)
@@ -2439,6 +2440,12 @@ WHERE
             jaaql_interface.put_conn(conn)
         if anonymous_role is None:
             return
+        if check is not None:
+            for database in sorted(own):
+                extra = emailed.get(database, [])
+                self._check_public_frames_in(database, lambda cursor: grant_public_frames(
+                    cursor, anonymous_role, public_frames, extra_queries=extra, procedures=events, log=check.append))
+            return
         if application is None:
             print("Public frames: no queries.json is loaded, so the anonymous account may read and run nothing in any application's database")
         elif not public_frames.written:
@@ -2451,6 +2458,30 @@ WHERE
                     still_current=lambda: self.query_caches is caches), anonymous_role, len(public_frames.queries) + len(extra))
             else:
                 self._apply_public_frames_in(database, lambda cursor: revoke_only(cursor, anonymous_role), anonymous_role, 0)
+
+    def _check_public_frames_in(self, database: str, apply):
+        # apply in a transaction that is rolled back, whatever it does
+        interface = self._super_interface(database)
+        conn = interface.get_conn()
+        try:
+            with _raw_cursor(conn) as cursor:
+                apply(cursor)
+        finally:
+            interface.rollback(conn)
+            interface.put_conn(conn)
+
+    def public_frames_check(self, ip_address: str) -> dict:
+        """
+        For BATON's build, which asks after it has written queries.json into the box: what the grants of the public frames would log in the
+        application's databases (a public query that calls a function whose body JAAQL cannot read, a query that cannot be read), each line
+        as the boot log has it. The box only, as /flush-cache
+        """
+        if not is_the_box(ip_address):
+            raise UserUnauthorized()
+        self.public_frames()
+        lines = []
+        self.apply_public_frames(check=lines)
+        return lines
 
     def _apply_public_frames_in(self, database: str, apply, anonymous_role: str, queries: int):
         try:
@@ -2479,9 +2510,10 @@ WHERE
                 return
             if queries:
                 print("Public frames: in database %s the anonymous account may read %d relations and execute %d functions of the "
-                      "application's public frames (%d of %d %s or grants left out)" % (database, granted["relations"], granted["functions"],
-                                                                                    granted["failed"], queries,
-                                                                                    "query" if queries == 1 else "queries"))
+                      "application's public frames (%d of %d %s or grants left out%s)" % (
+                          database, granted["relations"], granted["functions"], granted["failed"], queries,
+                          "query" if queries == 1 else "queries",
+                          "; %d functions whose body JAAQL cannot read, named above" % granted["unreadable"] if granted.get("unreadable") else ""))
             elif granted["revoked"] or granted["relations"] or granted["functions"]:
                 print("Public frames: in database %s the anonymous account may read %d relations and execute %d functions (%d rights taken "
                       "back)" % (database, granted["relations"], granted["functions"], granted["revoked"]))

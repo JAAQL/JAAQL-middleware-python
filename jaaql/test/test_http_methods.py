@@ -46,7 +46,7 @@ ACTING = {
 }
 WEBHOOKS = {"/webhook/<application>/<name>", "/secure/<application>/<name>"}
 READ_ONLY = {"/internal/is_installed", "/internal/is-alive", "/internal/deep-health", "/internal/frozen", "/build-time", "/.well-known/jwks",
-             "/documents", "/rendered_documents", "/signed-in-account"}
+             "/documents", "/rendered_documents", "/signed-in-account", "/public-frames"}
 UNDECLARED = ["POST", "PUT", "DELETE", "PATCH"]
 TWO_DOCUMENTATIONS = "/test/two-documentations"
 

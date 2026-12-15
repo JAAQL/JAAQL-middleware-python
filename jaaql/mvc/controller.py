@@ -195,6 +195,10 @@ class JAAQLController(BaseJAAQLController):
         def cron(ip_address: str):
             self.model.execute_cron_jobs(ip_address)
 
+        # The box only: what the anonymous account's grants would warn of, for BATON's build after it has written queries.json
+        @self.publish_route('/public-frames', DOCUMENTATION__public_frames_check)
+        def public_frames_check(ip_address: str):
+            return self.model.public_frames_check(ip_address)
 
         @self.publish_route('/build-time', DOCUMENTATION__last_successful_build_timestamp)
         def build_time(http_inputs: dict, ip_address: str):

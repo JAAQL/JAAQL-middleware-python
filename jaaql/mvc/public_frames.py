@@ -162,7 +162,11 @@ class PublicFrames:
                                          and isinstance(event.get(KEY__public_security_event_type), str))
         queries = query_caches.get(KEY__queries)
         queries = queries if isinstance(queries, dict) else {}
-        self.queries = [query for key in sorted(self.files) for query in (queries.get(key) or []) if isinstance(query, str)]
+        # Each public query, and beside it its reference as /execute names it ("<file>:<index>"), which the log names it by
+        public = [(key + ":" + str(index), query) for key in sorted(self.files) for index, query in enumerate(queries.get(key) or [])
+                  if isinstance(query, str)]
+        self.references = [reference for reference, _ in public]
+        self.queries = [query for _, query in public]
         self.texts = frozenset(same_sql(query) for query in self.queries)
 
     def check_reference(self, reference: str):
@@ -222,33 +226,83 @@ QUERY__parameter_types = "SELECT parameter_types::text[] FROM pg_prepared_statem
 # Those an earlier run left on this pooled connection (before this version every query's had the one name jaaql_public_frame_query)
 QUERY__left_prepared = "SELECT name FROM pg_prepared_statements WHERE name LIKE 'jaaql\\_public\\_frame\\_query%'"
 
-# What the temporary views depend on, read from pg_depend through their rewrite rules: the relations they name themselves, and the functions
-# they call, also inside the views they read (a function a view calls is executed with the reader's rights, the relations it reads with the
-# view owner's). depth 0 is what a query names itself, so the anonymous account needs USAGE on its schema; what a view reads it does not
-QUERY__dependencies = """
+# What the temporary views depend on, read from pg_depend: the relations they name themselves and the functions they call (how 'named', depth
+# 0, for which the anonymous account also needs USAGE on their schema); what the views they read call ('view': a function a view calls is
+# executed with the reader's rights, the relations it reads with the view owner's, so only the functions); and what a SECURITY INVOKER function
+# they reach uses ('function': its relations are read and its functions run with the reader's rights). PostgreSQL records what a function
+# uses only for a body written with BEGIN ATOMIC (LANGUAGE sql, prosqlbody). A LANGUAGE sql body kept as text (AS $$...$$) JAAQL has
+# PostgreSQL read as the body of a temporary function written with BEGIN ATOMIC (_read_sql_bodies), whose uses count as the function's; any
+# other body (PL/pgSQL or any other language, dynamic SQL) nothing reads, and QUERY__unreadable_functions names it. origin: the temporary
+# view, jaaql_public_frame_<index of the query>
+QUERY__reached = """
 WITH RECURSIVE named AS (
 	SELECT c.oid FROM pg_class c WHERE c.relnamespace = pg_my_temp_schema() AND c.relname LIKE 'jaaql\\_public\\_frame\\_%'
-), reached(classid, objid, through_view, depth) AS (
-	SELECT d.refclassid, d.refobjid, false, 0
+), uses(classid, objid, refclassid, refobjid, how) AS (
+	SELECT 'pg_class'::regclass::oid, v.oid, d.refclassid, d.refobjid, 'view'
+	FROM pg_class v JOIN pg_rewrite r ON r.ev_class = v.oid
+	JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid AND d.refobjid <> v.oid
+	WHERE v.relkind IN ('v', 'm')
+	UNION ALL
+	SELECT 'pg_proc'::regclass::oid, f.oid, d.refclassid, d.refobjid, 'function'
+	FROM pg_proc f JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = f.oid AND d.refobjid <> f.oid
+		AND d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass)
+	WHERE NOT f.prosecdef
+	UNION ALL
+	SELECT 'pg_proc'::regclass::oid, f.oid, d.refclassid, d.refobjid, 'function'
+	FROM pg_proc f JOIN pg_proc t ON t.pronamespace = pg_my_temp_schema() AND t.proname = 'jaaql_public_frame_body_' || f.oid::text
+	JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = t.oid AND d.refobjid <> t.oid AND d.refobjid <> f.oid
+		AND d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass)
+	WHERE NOT f.prosecdef
+), reached(classid, objid, how, depth, origin) AS (
+	SELECT d.refclassid, d.refobjid, 'named'::text, 0, r.ev_class
 	FROM pg_rewrite r JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
 	WHERE r.ev_class IN (SELECT oid FROM named) AND d.refobjid NOT IN (SELECT oid FROM named)
 	UNION
-	SELECT d.refclassid, d.refobjid, true, reached.depth + 1
-	FROM reached
-	JOIN pg_class v ON reached.classid = 'pg_class'::regclass AND v.oid = reached.objid AND v.relkind IN ('v', 'm')
-	JOIN pg_rewrite r ON r.ev_class = v.oid
-	JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid AND d.refobjid <> v.oid
+	SELECT u.refclassid, u.refobjid, u.how, reached.depth + 1, reached.origin
+	FROM reached JOIN uses u ON u.classid = reached.classid AND u.objid = reached.objid
 	WHERE reached.depth < 32
 )
-SELECT DISTINCT 'relation', c.oid::regclass::text, n.nspname, true
+"""
+QUERY__dependencies = QUERY__reached + """
+SELECT DISTINCT 'relation', c.oid::regclass::text, n.nspname, bool_or(reached.how = 'named') OVER (PARTITION BY c.oid)
 FROM reached JOIN pg_class c ON reached.classid = 'pg_class'::regclass AND c.oid = reached.objid JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE NOT reached.through_view AND c.relkind IN ('r', 'v', 'm', 'f', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+WHERE reached.how IN ('named', 'function') AND c.relkind IN ('r', 'v', 'm', 'f', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
 	AND n.oid <> pg_my_temp_schema()
 UNION
-SELECT DISTINCT 'function', p.oid::regprocedure::text, n.nspname, bool_or(NOT reached.through_view) OVER (PARTITION BY p.oid)
+SELECT DISTINCT 'function', p.oid::regprocedure::text, n.nspname, bool_or(reached.how = 'named') OVER (PARTITION BY p.oid)
 FROM reached JOIN pg_proc p ON reached.classid = 'pg_proc'::regclass AND p.oid = reached.objid JOIN pg_namespace n ON n.oid = p.pronamespace
-WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.oid <> pg_my_temp_schema()
 """
+# The SECURITY INVOKER LANGUAGE sql functions a query reaches whose body is kept as text and has not been read yet (_read_sql_bodies): the
+# function, its arguments and result as CREATE FUNCTION takes them, its body, and whether it sets its own search_path, which the body is then
+# read with when it runs
+QUERY__text_bodies = QUERY__reached + """
+SELECT DISTINCT p.oid, pg_get_function_arguments(p.oid), pg_get_function_result(p.oid), p.prosrc,
+	EXISTS (SELECT 1 FROM unnest(p.proconfig) c WHERE c LIKE 'search\\_path=%')
+FROM reached JOIN pg_proc p ON reached.classid = 'pg_proc'::regclass AND p.oid = reached.objid JOIN pg_namespace n ON n.oid = p.pronamespace
+JOIN pg_language l ON l.oid = p.prolang
+WHERE NOT p.prosecdef AND p.prosqlbody IS NULL AND l.lanname = 'sql' AND p.prokind = 'f'
+	AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.oid <> pg_my_temp_schema()
+	AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = 'pg_proc'::regclass AND e.objid = p.oid AND e.deptype = 'e')
+	AND NOT EXISTS (SELECT 1 FROM pg_proc t WHERE t.pronamespace = pg_my_temp_schema() AND t.proname = 'jaaql_public_frame_body_' || p.oid::text)
+"""
+# The SECURITY INVOKER functions a query reaches whose body PostgreSQL keeps as text, so that what they read is not known: neither PostgreSQL's
+# own (pg_catalog, information_schema), an extension's, nor one written in C or built in (internal), which reads no table of the application.
+# The query's temporary view, the function and its language
+QUERY__unreadable_functions = QUERY__reached + """
+SELECT DISTINCT o.relname::text, p.oid::regprocedure::text, l.lanname::text
+FROM reached JOIN pg_proc p ON reached.classid = 'pg_proc'::regclass AND p.oid = reached.objid JOIN pg_namespace n ON n.oid = p.pronamespace
+JOIN pg_language l ON l.oid = p.prolang JOIN pg_class o ON o.oid = reached.origin
+WHERE NOT p.prosecdef AND p.prosqlbody IS NULL AND l.lanname NOT IN ('c', 'internal') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+	AND n.oid <> pg_my_temp_schema()
+	AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = 'pg_proc'::regclass AND e.objid = p.oid AND e.deptype = 'e')
+	AND NOT EXISTS (SELECT 1 FROM pg_proc t WHERE t.pronamespace = pg_my_temp_schema() AND t.proname = 'jaaql_public_frame_body_' || p.oid::text)
+ORDER BY 1, 2
+"""
+LINE__unreadable = ("Public frames: public query %s calls %s, whose body (LANGUAGE %s) JAAQL cannot read, so it cannot tell which "
+                    "tables and views it reads and gives the anonymous account none of them: if it reads one, a visitor of that public page is "
+                    "refused with \"permission denied\". Write it with BEGIN ATOMIC (LANGUAGE sql), so that JAAQL gives what it reads, or "
+                    "make it SECURITY DEFINER, so that it reads with its owner's rights")
 
 # The functions /call-proc would run for these names: SELECT * FROM "<name>"(...) resolves an unqualified name through the search path, so
 # only the functions (prokind f: a PROCEDURE cannot be called by SELECT) of that name in the schemas on it, read as registered sees them
@@ -367,13 +421,26 @@ def grant_public_frames(cursor, anonymous_role: str, public_frames: PublicFrames
         cursor.execute("GRANT TEMPORARY ON DATABASE " + database + " TO " + ROLE__registered)
     cursor.execute("SET ROLE " + ROLE__registered)
     failed = 0
+    queries = list(public_frames.queries) + list(extra_queries)
     try:
         cursor.execute("SELECT current_schemas(false)")
         search_path = cursor.fetchone()[0]
-        for index, query in enumerate(list(public_frames.queries) + list(extra_queries)):
+        for index, query in enumerate(queries):
             failed += 0 if _read_into_a_view(cursor, index, query, log) else 1
+        _read_sql_bodies(cursor)
     finally:
         cursor.execute("RESET ROLE")
+
+    # The functions whose body PostgreSQL does not read for what it uses, by the query that reaches them, in an operator's words
+    cursor.execute(QUERY__unreadable_functions)
+    unreadable = []
+    for view, function, language in cursor.fetchall():
+        index = int(view.rsplit("_", 1)[1])
+        query = public_frames.references[index] if index < len(public_frames.references) else \
+            "%s (the data view of an e-mail template the anonymous account may send)" % _first_line_of(queries[index])
+        unreadable.append(LINE__unreadable % (query, function, language))
+    for line in unreadable:
+        log(line)
 
     granted_relations, granted_functions, schemas = 0, 0, set()
     cursor.execute(QUERY__dependencies)
@@ -420,7 +487,40 @@ def grant_public_frames(cursor, anonymous_role: str, public_frames: PublicFrames
     cursor.execute("DISCARD TEMP")
     if not registered_has_temporary:
         cursor.execute("REVOKE TEMPORARY ON DATABASE " + database + " FROM " + ROLE__registered)
-    return {"relations": granted_relations, "functions": granted_functions, "failed": failed, "skipped": False, "revoked": revoked}
+    return {"relations": granted_relations, "functions": granted_functions, "failed": failed, "skipped": False, "revoked": revoked,
+            "unreadable": len(unreadable)}
+
+
+def _read_sql_bodies(cursor):
+    """
+    Each LANGUAGE sql function a query reaches whose body is kept as text, read by PostgreSQL as the body of a temporary function of the same
+    arguments and result written with BEGIN ATOMIC (pg_temp.jaaql_public_frame_body_<its oid>), built as registered: PostgreSQL then records
+    what the body uses, which QUERY__reached counts as the function's own, and the functions found in it are read the same way in turn. A
+    body that cannot be read so (a statement BEGIN ATOMIC does not take, a name that cannot be resolved), or one read with a search_path of its
+    own, is left: QUERY__unreadable_functions names it
+    """
+    tried = set()
+    for _ in range(32):
+        cursor.execute(QUERY__text_bodies)
+        found = [row for row in cursor.fetchall() if row[0] not in tried]
+        if not found:
+            return
+        for oid, arguments, result, body, own_search_path in found:
+            tried.add(oid)
+            body = _without_closing_semicolon(body or "")
+            if own_search_path or not body:
+                continue
+            cursor.execute("SAVEPOINT jaaql_public_frame_body")
+            try:
+                _one_statement(cursor, "CREATE FUNCTION pg_temp.%s(%s) RETURNS %s LANGUAGE sql BEGIN ATOMIC %s; END" %
+                               (_quote_ident("jaaql_public_frame_body_%d" % oid), arguments, result, body))
+                cursor.execute("RELEASE SAVEPOINT jaaql_public_frame_body")
+            except Exception:
+                cursor.execute("ROLLBACK TO SAVEPOINT jaaql_public_frame_body")
+
+
+def _first_line_of(query: str) -> str:
+    return query.strip().splitlines()[0][:120] if query.strip() else query
 
 
 def _read_into_a_view(cursor, index: int, query: str, log) -> bool:

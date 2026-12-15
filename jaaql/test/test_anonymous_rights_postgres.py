@@ -892,6 +892,52 @@ class TestPublicFrameGrants(unittest.TestCase):
                 else:
                     self.assertTrue(str(result).startswith("refused: permission denied"), result)
 
+    def test_a_function_a_public_query_calls_is_followed_into_what_it_reads(self):
+        # Until 5.3.41 a public query that called a SECURITY INVOKER function reading a table the query does not name was refused for a
+        # visitor ("permission denied"): the function got EXECUTE, the table nothing. Now what the function reads is read from PostgreSQL:
+        # recorded for a body written with BEGIN ATOMIC, and for an SQL body kept as text by reading it as such a body; a PL/pgSQL body is
+        # read by nothing, so the log names the query and the function. Never more than registered may
+        functions = ["fn_atomic()", "fn_text_body()", "fn_inner()", "fn_outer()", "fn_pl()", "fn_definer()", "fn_greedy()"]
+        self.admin("""
+            CREATE TABLE fn_archive (name text); INSERT INTO fn_archive VALUES ('old');
+            CREATE TABLE fn_hidden (n int); INSERT INTO fn_hidden VALUES (1), (2);
+            CREATE TABLE fn_deep (v text); INSERT INTO fn_deep VALUES ('deep');
+            CREATE TABLE fn_plpgsql (v text); INSERT INTO fn_plpgsql VALUES ('pl');
+            CREATE FUNCTION fn_atomic() RETURNS SETOF text LANGUAGE sql STABLE BEGIN ATOMIC SELECT name FROM fn_archive; END;
+            CREATE FUNCTION fn_text_body() RETURNS bigint LANGUAGE sql STABLE AS $$ SELECT count(*) FROM fn_hidden; $$;
+            CREATE FUNCTION fn_inner() RETURNS text LANGUAGE sql STABLE AS $$ SELECT v FROM fn_deep $$;
+            CREATE FUNCTION fn_outer() RETURNS text LANGUAGE sql STABLE BEGIN ATOMIC SELECT fn_inner(); END;
+            CREATE FUNCTION fn_pl() RETURNS text LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN (SELECT v FROM fn_plpgsql); END $$;
+            CREATE FUNCTION fn_definer() RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT count(*) FROM secret $$;
+            CREATE FUNCTION fn_greedy() RETURNS bigint LANGUAGE sql STABLE BEGIN ATOMIC SELECT count(*) FROM secret; END;
+            CREATE VIEW fn_view AS SELECT fn_text_body() AS hidden_count;
+            REVOKE EXECUTE ON FUNCTION """ + ", ".join(functions) + """ FROM PUBLIC;
+            GRANT EXECUTE ON FUNCTION """ + ", ".join(functions) + """ TO registered;
+            GRANT SELECT ON fn_archive, fn_hidden, fn_deep, fn_plpgsql, fn_view TO registered;
+        """)
+        try:
+            queries = ["SELECT fn_atomic() AS name", "SELECT fn_text_body() AS hidden", "SELECT hidden_count FROM fn_view", "SELECT fn_outer() AS v",
+                       "SELECT fn_pl() AS v", "SELECT fn_definer() AS secrets", "SELECT fn_greedy() AS secrets"]
+            granted, lines = self.grant(self.frames_with(queries, procedures=()))
+            self.assertEqual([("old",)], self.as_anonymous(queries[0]))
+            self.assertEqual([(2,)], self.as_anonymous(queries[1]))
+            self.assertEqual([(2,)], self.as_anonymous(queries[2]))
+            self.assertEqual([("deep",)], self.as_anonymous(queries[3]))
+            self.assertEqual([(1,)], self.as_anonymous(queries[5]))
+            for refused in [queries[4], queries[6], "SELECT payload FROM secret", "SELECT * FROM product"]:
+                with self.subTest(refused=refused):
+                    self.assertTrue(str(self.as_anonymous(refused)).startswith("refused: permission denied"), refused)
+            self.assertFalse(self.privilege("has_table_privilege", "fn_plpgsql", "SELECT"))
+            # The one body nothing reads, named in an operator's words with its query
+            self.assertEqual(1, granted["unreadable"])
+            self.assertEqual(1, len(lines), lines)
+            self.assertIn("public query index.frame.ts:4 calls fn_pl(), whose body (LANGUAGE plpgsql) JAAQL cannot read", lines[0])
+            self.assertIn("BEGIN ATOMIC", lines[0])
+            with psycopg.connect(self.app_uri) as db:
+                self.assertEqual([], db.execute("SELECT proname FROM pg_proc WHERE proname LIKE 'jaaql\\_public\\_frame\\_body\\_%'").fetchall())
+        finally:
+            self.admin("DROP VIEW fn_view; DROP FUNCTION " + ", ".join(functions) + "; DROP TABLE fn_archive, fn_hidden, fn_deep, fn_plpgsql")
+
     def test_granting_again_changes_nothing(self):
         self.grant()
 

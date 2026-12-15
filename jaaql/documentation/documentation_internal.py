@@ -322,6 +322,24 @@ DOCUMENTATION__flush_cache = SwaggerDocumentation(
     )
 )
 
+DOCUMENTATION__public_frames_check = SwaggerDocumentation(
+    tags="Cache",
+    security=False,
+    methods=SwaggerMethod(
+        name="Check the public frames' grants",
+        description="The box only (as /flush-cache): what giving the anonymous account the rights of the application's public frames would "
+                    "warn of, in each of the application's databases, from the queries.json on disk, without granting or taking anything: "
+                    "a public query that calls a function whose body JAAQL cannot read for what it uses (PL/pgSQL, any other language but "
+                    "SQL, an SQL body that cannot be read), a query or a grant left out. Each line as the boot log has it. BATON's build "
+                    "asks after it has written queries.json and prints them",
+        method=REST__GET,
+        response=SwaggerResponse(
+            description="The warnings, one line each, as the boot log has it",
+            response=SwaggerSimpleList(str, "A warning", example=["Public frames: public query index.frame.ts:0 calls ..."])
+        )
+    )
+)
+
 DOCUMENTATION__cron = SwaggerDocumentation(
     tags="Cron",
     security=False,

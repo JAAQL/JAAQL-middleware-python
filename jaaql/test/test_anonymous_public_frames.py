@@ -332,6 +332,7 @@ class TestSecurityEvent(unittest.TestCase):
         stub.done()
         stub._kc_send_set_password_email.assert_not_called()
         stub._create_jaaql_account_for_keycloak_user.assert_not_called()
+
     def test_the_answer_comes_before_the_identity_server_and_the_site_are_asked_anything(self):
         # Until 5.3.41 an address with an account answered in 0.04 s and a new one in 0.5 s (the user made and the mail sent first), and a new
         # one 502 when the mail failed. Now both are answered before anything is asked, so the answer, its status and its time are the same
@@ -380,6 +381,17 @@ class TestSecurityEvent(unittest.TestCase):
         self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, caught.exception.response_code)
         self.assertEqual([], stub.after_the_answer)
 
+
+class TestTheBuildsCheck(unittest.TestCase):
+
+    def test_the_build_hears_what_the_grants_would_warn_of_and_only_the_box_may_ask(self):
+        # GET /public-frames, which BATON's build asks after it has written queries.json: the lines the grants would log, nothing granted
+        warned = "Public frames: public query index.frame.ts:4 calls fn_pl(), whose body (LANGUAGE plpgsql) JAAQL cannot read ..."
+        stub = SimpleNamespace(public_frames=mock.Mock(), apply_public_frames=lambda check: check.append(warned))
+        from jaaql.mvc.box_peer import PeerAddress
+        self.assertEqual([warned], JAAQLModel.public_frames_check(stub, PeerAddress("127.0.0.1", True)))
+        with self.assertRaises(model.UserUnauthorized):
+            JAAQLModel.public_frames_check(stub, PeerAddress("203.0.113.9", False))
 
 
 class AnonymousStubModel(StubModel):
