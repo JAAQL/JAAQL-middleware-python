@@ -410,11 +410,14 @@ LOG_FILE_EMAILS=$INSTALL_PATH/log/mail_service.log
 LOG_FILE_MIGRATIONS=$INSTALL_PATH/log/migration_service.log
 ACCESS_LOG_FILE=$INSTALL_PATH/log/gunicorn_access.log
 
+# nginx's logs go to PID 1's output, this shell's, which is the container's: nginx runs as a daemon, whose own stdout is
+# /dev/null, and it opens its logs again at every reload (set-web-config's, at each install), so /dev/stdout kept the access
+# log only until the first reload
 if [ "$LOG_TO_OUTPUT" = "TRUE" ] ; then
   LOG_FILE='-'
   LOG_FILE_EMAILS=/dev/stdout
   LOG_FILE_MIGRATIONS=/dev/stdout
-  ln -sf /dev/stdout /var/log/nginx/access.log && ln -sf /dev/stderr /var/log/nginx/error.log
+  ln -sf /proc/1/fd/1 /var/log/nginx/access.log && ln -sf /proc/1/fd/2 /var/log/nginx/error.log
 fi
 
 DO_OVERWRITE=TRUE
