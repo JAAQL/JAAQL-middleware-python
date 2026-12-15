@@ -1,4 +1,4 @@
-jaaql-monitor==1.7.17
+jaaql-monitor==1.7.20
 psycopg[binary]==3.3.6
 cryptography==50.0.2
 flask==3.1.3
