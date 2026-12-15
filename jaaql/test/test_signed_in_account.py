@@ -124,7 +124,7 @@ class SignedInCase(ServerErrorCase):
         (status, headers, data), reports = answered
         self.assertEqual(200, status, data)
         self.assertEqual(body, json.loads(data))
-        self.assertIn(("Cache-Control", "no-store"), headers)
+        self.assertEqual(["no-store"], [value for name, value in headers if name == "Cache-Control"])
         self.assertEqual([], reports)
 
     def assertNothingOfThePersonPrinted(self, failed=False):
@@ -167,8 +167,10 @@ class TestSignedInAccount(SignedInCase):
         self.account_rows[FEDERATED] = row(FEDERATED, email=EMAIL, sub=SUB)
         for token in (None, "not.a.token", self.token(FEDERATED, SUB) + "x", self.token("gone-since", SUB)):
             with self.subTest(token=token and token[:12]):
-                (status, _, data), reports = self.ask(token)
+                (status, headers, data), reports = self.ask(token)
                 self.assertEqual((401, [], UserUnauthorized().error_code), (status, reports, json.loads(data)["error_code"]), data)
+                # ueXCoCki: every answer that says nothing of caching itself is no-store, its refusals too
+                self.assertEqual(["no-store"], [value for name, value in headers if name == "Cache-Control"])
                 self.assertNotIn(EMAIL.encode(), data)
         self.assertEqual([], self.read)
         self.assertNothingOfThePersonPrinted()

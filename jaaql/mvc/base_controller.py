@@ -207,6 +207,7 @@ class BaseJAAQLController:
         self.app.config[FLASK__json_sort_keys] = False
         self.app.config[FLASK__max_content_length] = 1024 * 1024 * 2  # 2 MB
         self._init_error_handlers(self.app)
+        self.app.after_request(BaseJAAQLController._no_store_unless_said)
         self.model = model
         self.do_profiling = do_profiling
         self.documentation_memory = {}
@@ -495,6 +496,15 @@ class BaseJAAQLController:
             BaseJAAQLController.validate_data(method, combined_data, is_prod, fill_missing)
 
         return combined_data
+
+    @staticmethod
+    def _no_store_unless_said(resp):
+        # An answer that says nothing of caching is kept by no browser or cache: JAAQL's answers carry a person's data, and the nginx pattern
+        # of BATON's sites now passes on JAAQL's Cache-Control (up to December 2026 it put its own "max-age=0, no-cache" over it). A route
+        # whose answer may be kept says so itself, and /signed-in-account says no-store itself
+        if "Cache-Control" not in resp.headers:
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     @staticmethod
     def _cors(resp, use_cors: bool = False):

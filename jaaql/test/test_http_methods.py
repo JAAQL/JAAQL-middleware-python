@@ -119,7 +119,7 @@ class TestHeadIsGetWithoutTheBody(MethodCase):
                 self.model.jaaql_lookup_connection = interface
                 got, (_, headers, _), reports = self.assertHeadIsGet(route)
                 self.assertEqual((200, b'"OK"\n'), (got[0], got[2]))
-                self.assertEqual([("Content-Length", "5"), ("Content-Type", "application/json")], headers)
+                self.assertEqual([("Cache-Control", "no-store"), ("Content-Length", "5"), ("Content-Type", "application/json")], headers)
                 self.assertEqual([], reports)
                 self.assertEqual([], self.lines())
 
