@@ -66,8 +66,9 @@ STATE__queued = "queued"
 STATE__maybe_sent = "maybe_sent"
 KEY__delivery_state = "state"
 KEY__delivery_reason = "reason"
-# A message's connection and login (30 s each at most, fetch_conn), its attachments' renders and the mail server's answer fit, as a rule
-SECONDS__await_delivery = 120
+# Below the 60 s nginx waits for an answer to a request to /api/ (its proxy_read_timeout, which the box's nginx leaves at its default), so that
+# a caller that waits hears JAAQL's answer, 504 with error_code 1037 when the message is still queued, never nginx's own 504 page
+SECONDS__await_delivery = 50
 REASON__whitelist = "the dispatcher's whitelist (JAAQL_USE_EMAIL_WHITELIST) refused every recipient"
 REASON__login_refused = "the mail server refused the dispatcher's login (%s)"
 LINE__whitelist_refused = ("%d of the e-mail's %d recipients refused by the whitelist (JAAQL_USE_EMAIL_WHITELIST) of dispatcher '%s': it is "

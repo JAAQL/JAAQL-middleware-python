@@ -11,6 +11,7 @@ username is its user id, which the mail went "To:" until 5.3.41.
 
 Needs only the package's requirements: the mail server is a stub on 127.0.0.1 (test_email_from_address.StubSMTP) or a stand-in for smtplib.SMTP
 """
+import os
 import smtplib
 import ssl
 import threading
@@ -326,6 +327,22 @@ class TestAMessageNobodyWaitsFor(DispatcherCase):
         time.sleep(0.6)
         self.assertEqual(1, len(tries))
         self.assertEqual(0, self.queue.qsize())
+
+
+class TestTheWait(unittest.TestCase):
+
+    def test_the_wait_ends_before_nginx_gives_up_on_the_request(self):
+        # nginx answers a request to /api/ with its own 504 once JAAQL has said nothing for 60 s (proxy_read_timeout, which the box's nginx
+        # leaves at its default). The review of 5.3.41: the wait was 120 s, so a caller still waiting heard nginx's 504 page, not JAAQL's
+        self.assertEqual(50, email_manager_service.SECONDS__await_delivery)
+        self.assertEqual(50, email_manager_service.EmailManagerService.send_and_await.__defaults__[0])
+        self.assertEqual("The e-mail was not delivered within 50 seconds: it is still queued and may yet be sent",
+                         EmailStillQueued(model.SECONDS__await_delivery).message)
+        docker = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "docker")
+        for name in sorted(os.listdir(docker)):
+            if name.endswith((".sh", ".conf")):
+                with open(os.path.join(docker, name), encoding="utf-8") as file:
+                    self.assertNotIn("proxy_read_timeout", file.read(), name)
 
 
 class StubService:
