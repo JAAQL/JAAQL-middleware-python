@@ -37,6 +37,7 @@ from jaaql.email import email_manager_service
 from jaaql.email.email_manager import EmailManager
 from jaaql.email.email_manager_service import Email, create_app, ERR__email_service_key
 from jaaql.exceptions.http_status_exception import HttpStatusException
+from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized
 from jaaql.mvc.model import JAAQLModel
 from jaaql.services import migrations_manager_service
 from jaaql.utilities import utils
@@ -160,8 +161,8 @@ class TestTheServicesListenOnTheLoopbackOnly(unittest.TestCase):
                 entrypoint = f.read()
             self.assertNotIn("shared_var", entrypoint)
             # The two services the entrypoint starts
-            self.assertIn("$PY_PATH /JAAQL-middleware-python/jaaql/email/patch_ems.py > $LOG_FILE_EMAILS 2>&1 &\n", entrypoint)
-            self.assertIn("$PY_PATH /JAAQL-middleware-python/jaaql/services/patch_mms.py > $LOG_FILE_MIGRATIONS 2>&1 &\n", entrypoint)
+            self.assertIn("$PY_PATH /JAAQL-middleware-python/jaaql/email/patch_ems.py >> $LOG_FILE_EMAILS 2>&1 &\n", entrypoint)
+            self.assertIn("$PY_PATH /JAAQL-middleware-python/jaaql/services/patch_mms.py >> $LOG_FILE_MIGRATIONS 2>&1 &\n", entrypoint)
 
 
 @unittest.skipUnless(ENTRYPOINT is not None, "neither docker/entrypoint.sh nor /entrypoint.sh is here")
@@ -274,6 +275,9 @@ class TestTheEmailServiceAsksForTheKey(unittest.TestCase):
         self.assertEqual(1, len(self.service.sent))
 
 
+ENTRYPOINT = next((p for p in (os.path.join(os.path.dirname(__file__), "..", "..", "docker", "entrypoint.sh"), "/entrypoint.sh") if os.path.isfile(p)), None)
+
+
 class TestTheFrozenFlagIsAFile(unittest.TestCase):
 
     def setUp(self):
@@ -286,31 +290,45 @@ class TestTheFrozenFlagIsAFile(unittest.TestCase):
     def flag(self):
         return os.path.join(self.directory, "frozen")
 
+    def record(self):
+        return os.path.join(self.directory, "vault", "frozen")
+
     def model(self, is_container=True, superuser=True):
         def is_super_admin(connection):
             if not superuser:
                 raise HttpStatusException("You do not have super user privileges")
-        stub = SimpleNamespace(is_container=is_container, is_super_admin=is_super_admin, frozen_file=JAAQLModel.frozen_file)
+        stub = SimpleNamespace(is_container=is_container, is_super_admin=is_super_admin, frozen_file=JAAQLModel.frozen_file,
+                               frozen_record=JAAQLModel.frozen_record)
         stub.is_frozen = lambda: JAAQLModel.is_frozen(stub)
         return stub
 
     def test_freeze_and_defrost_make_and_remove_the_file_nginx_reads(self):
         model = self.model()
         self.assertEqual(self.flag(), JAAQLModel.frozen_file())
+        self.assertEqual(self.record(), JAAQLModel.frozen_record())
         self.assertIs(False, model.is_frozen())
         JAAQLModel.freeze(model, None)
         self.assertTrue(os.path.isfile(self.flag()))
         self.assertIs(True, model.is_frozen())
+        # 1PkDE2Kq: kept in the vault, on the box's data, with when it began
+        with open(self.record()) as f:
+            self.assertRegex(f.read(), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n$")
         with self.assertRaises(HttpStatusException) as raised:
             JAAQLModel.freeze(model, None)
         self.assertEqual(("JAAQL is already frozen", 422), (raised.exception.message, raised.exception.response_code))
         self.assertIs(True, model.is_frozen())
         JAAQLModel.defrost(model, None)
         self.assertFalse(os.path.exists(self.flag()))
+        self.assertFalse(os.path.exists(self.record()))
         self.assertIs(False, model.is_frozen())
         with self.assertRaises(HttpStatusException) as raised:
             JAAQLModel.defrost(model, None)
         self.assertEqual("JAAQL is already defrosted", raised.exception.message)
+        # A record a new container has not yet turned into the flag is defrosted too
+        os.makedirs(os.path.dirname(self.record()), exist_ok=True)
+        open(self.record(), "w").close()
+        JAAQLModel.defrost(model, None)
+        self.assertFalse(os.path.exists(self.record()))
 
     def test_a_file_the_entrypoint_made_is_a_frozen_box(self):
         # IS_FROZEN=TRUE, or a box that was frozen when its container restarted
@@ -327,6 +345,7 @@ class TestTheFrozenFlagIsAFile(unittest.TestCase):
                     JAAQLModel.freeze(model, None)
                 self.assertEqual(message, raised.exception.message)
                 self.assertFalse(os.path.exists(self.flag()))
+                self.assertFalse(os.path.exists(self.record()))
         open(self.flag(), "w").close()
         for model, message in [(self.model(superuser=False), "You do not have super user privileges"),
                                (self.model(is_container=False), "Cannot defrost JAAQL running outside a container")]:
@@ -337,6 +356,86 @@ class TestTheFrozenFlagIsAFile(unittest.TestCase):
                 self.assertTrue(os.path.exists(self.flag()))
         # Outside a container nothing is ever frozen
         self.assertIs(False, self.model(is_container=False).is_frozen())
+
+    def test_a_signed_in_person_or_dba_is_refused_plainly(self):
+        # 1PkDE2Kq: pg_user lists only the roles that can log in, so a person's role (or dba) found no row and was answered 422 "Expected
+        # single row response but received '0' rows"; pg_roles has a row for every role
+        answers = {"superuser": [{"rolsuper": True}], "person": [{"rolsuper": False}]}
+        for who, rows in answers.items():
+            with self.subTest(who=who):
+                with mock.patch("jaaql.mvc.model.execute_supplied_statement_singleton", return_value=rows[0]) as query:
+                    if rows[0]["rolsuper"]:
+                        JAAQLModel.is_super_admin(SimpleNamespace(), None)
+                    else:
+                        with self.assertRaises(HttpStatusException) as raised:
+                            JAAQLModel.is_super_admin(SimpleNamespace(), None)
+                        self.assertEqual(("You do not have super user privileges", 422), (raised.exception.message, raised.exception.response_code))
+                self.assertIn("pg_roles", query.call_args[0][1])
+                self.assertNotIn("pg_user", query.call_args[0][1])
+
+    def test_only_the_box_is_told_whether_it_is_frozen(self):
+        # 1PkDE2Kq: an outsider was answered 200 false while the box was open
+        from jaaql.mvc.box_peer import PeerAddress
+        stub = self.model()
+        open(self.flag(), "w").close()
+        self.assertIs(True, JAAQLModel.is_frozen_asked_by(stub, PeerAddress("127.0.0.1", True)))
+        os.remove(self.flag())
+        self.assertIs(False, JAAQLModel.is_frozen_asked_by(stub, PeerAddress("127.0.0.1", True)))
+        for outsider in [PeerAddress("198.51.100.7", False), PeerAddress("127.0.0.1", False), "127.0.0.1"]:
+            with self.assertRaises(UserUnauthorized):
+                JAAQLModel.is_frozen_asked_by(stub, outsider)
+
+
+@unittest.skipUnless(ENTRYPOINT and shutil.which("sh"), "needs docker/entrypoint.sh and sh")
+class TestANewContainerFindsTheFreeze(unittest.TestCase):
+    """
+    1PkDE2Kq: the entrypoint's freeze block, run as a new container runs it, on a vault that a freeze wrote (a box runs its container with
+    --rm, so a crash, a reboot or an upgrade gives a new one) and with IS_FROZEN
+    """
+
+    def setUp(self):
+        with open(ENTRYPOINT, encoding="utf-8") as f:
+            text = f.read()
+        self.block = text[text.index("FROZEN_RECORD=$INSTALL_PATH/vault/frozen\n"):text.index("\nSERVER_PROTOCOL=")]
+        self.directory = tempfile.mkdtemp(prefix="jaaql-new-container-")
+        self.addCleanup(shutil.rmtree, self.directory, True)
+
+    def start(self, **environ):
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "INSTALL_PATH": self.directory, **environ}
+        return subprocess.run(["sh", "-e", "-c", self.block], env=env, check=True, capture_output=True, text=True).stdout
+
+    def test_a_freeze_holds_in_a_new_container_until_a_defrost(self):
+        model = TestTheFrozenFlagIsAFile.model(SimpleNamespace(), True, True)
+        with mock.patch.dict(os.environ, {"INSTALL_PATH": self.directory}):
+            JAAQLModel.freeze(model, None)
+            with open(JAAQLModel.frozen_record()) as f:
+                began = f.read().strip()
+            # The new container: nothing of the old one's but its volumes, the vault among them
+            os.remove(JAAQLModel.frozen_file())
+            printed = self.start()
+            self.assertTrue(os.path.isfile(JAAQLModel.frozen_file()))
+            self.assertIn("JAAQL is FROZEN since %s: every caller but the box itself is answered 503 until POST /api/internal/defrost" % began,
+                          printed)
+            printed = self.start()
+            self.assertIn("JAAQL is FROZEN since %s" % began, printed)
+            JAAQLModel.defrost(model, None)
+            # A defrosted box starts open, also in the same container (docker restart), whose flag a defrost cut short could have left
+            open(JAAQLModel.frozen_file(), "w").close()
+            self.assertEqual("", self.start())
+            self.assertFalse(os.path.exists(JAAQLModel.frozen_file()))
+
+    def test_is_frozen_freezes_every_start_and_says_since_when(self):
+        printed = self.start(IS_FROZEN="true")
+        self.assertTrue(os.path.isfile(os.path.join(self.directory, "frozen")))
+        self.assertRegex(printed, r"^JAAQL is FROZEN since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ: .*, and IS_FROZEN=TRUE freezes it again at every start\n$")
+        os.remove(os.path.join(self.directory, "frozen"))
+        os.remove(os.path.join(self.directory, "vault", "frozen"))
+        self.start(IS_FROZEN="TRUE")
+        self.assertTrue(os.path.isfile(os.path.join(self.directory, "frozen")))
+        # Started again without IS_FROZEN, the box is still frozen until someone defrosts it
+        printed = self.start(IS_FROZEN="FALSE")
+        self.assertIn("JAAQL is FROZEN since", printed)
+        self.assertNotIn("IS_FROZEN", printed)
 
 
 if __name__ == "__main__":

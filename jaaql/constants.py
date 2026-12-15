@@ -101,8 +101,9 @@ DIR__render_template = "rendered_documents"
 FILE__config = "config.ini"
 FILE__canned_queries = "canned_queries.jsql"
 # A frozen box: this file in INSTALL_PATH exists. The container's nginx answers every caller but the box itself 503 while it does
-# (docker/nginx_site.sh), /internal/freeze and /internal/defrost make and remove it, /internal/frozen says whether it is there, and the
-# entrypoint makes it when the box is started with IS_FROZEN=TRUE
+# (docker/nginx_site.sh), /internal/freeze and /internal/defrost make and remove it, /internal/frozen tells the box whether it is there.
+# The freeze is kept on the box's data too, as the file of the same name in the vault, which holds the time it began: the entrypoint makes
+# INSTALL_PATH/frozen again from it at every start of a container, and makes both when the box is started with IS_FROZEN=TRUE
 FILE__frozen = "frozen"
 
 ENCODING__utf = "UTF-8"

@@ -96,19 +96,21 @@ write_api_location() {
 # defrosting need no change to this file and no reload, and the rule sits before each server's charset, where set_web_config leaves it.
 # The box's own tools (/internal/frozen and /internal/defrost among them), its cron and the rendering of documents go on as before.
 # write_password_login_rule writes it after the refusal of X-JAAQL-Peer and before the password log-in's rewrite, which ends nginx's
-# server rules, so that the anonymous log-in is frozen too
+# server rules, so that the anonymous log-in is frozen too. The 503 is write_error_pages' sentence with Retry-After, whose own request
+# (nginx runs a server's rules again for it) the rule lets through
 write_frozen_rule() {
   echo "    set \$jaaql_frozen \"\";" >> $SITE_FILE
-  echo "    if (-f $INSTALL_PATH/frozen) { set \$jaaql_frozen \"frozen \$jaaql_peer\"; }" >> $SITE_FILE
-  echo "    if (\$jaaql_frozen = \"frozen outside\") { return 503; }" >> $SITE_FILE
+  echo "    if (-f $INSTALL_PATH/frozen) { set \$jaaql_frozen \"frozen \$jaaql_peer \$jaaql_error_page\"; }" >> $SITE_FILE
+  echo "    if (\$jaaql_frozen = \"frozen outside 0\") { return 503; }" >> $SITE_FILE
 }
 
 # The answers nginx gives of its own, before JAAQL sees the request: 403 to a password log-in from outside the box, 413 to a body over
 # client_max_body_size and 429 from the rate limits are JAAQL's error body (error_code, message, ...) as JSON to a request for /api/, as
 # JAAQL itself answers a client error, so that BATON hands them to the request's own error handler instead of taking nginx's HTML page for
-# an unexpected answer; every other request keeps nginx's own page. They are written before each server's charset, where set_web_config
-# leaves them, and hold in every location of the application's config that has no error_page of its own. The keys in the order JAAQL
-# writes them
+# an unexpected answer; every other request keeps nginx's own page. A frozen box's 503 says in a sentence that the site is closed, with
+# Retry-After, as text to /api/ (as JAAQL's own 503 while it secures its database) and as a page to the rest. They are written before each
+# server's charset, where set_web_config leaves them, and hold in every location of the application's config that has no error_page of
+# its own. The keys in the order JAAQL writes them
 write_error_page() {
   echo "    location = /__jaaql_error__/$1/api {" >> $SITE_FILE
   echo "        internal;" >> $SITE_FILE
@@ -121,13 +123,28 @@ write_error_page() {
   echo "    }" >> $SITE_FILE
 }
 
+FROZEN__sentence="This site is closed for the moment by its administrators. Please try again later."
+FROZEN__retry_after=300
+
 write_error_pages() {
-  for status in 403 413 429; do
+  for status in 403 413 429 503; do
     echo "    error_page $status /__jaaql_error__/$status/\$jaaql_error_body;" >> $SITE_FILE
   done
   write_error_page 403 1028 "A password log-in is answered only on the box itself"
   write_error_page 413 1032 "The request is larger than the server accepts"
   write_error_page 429 1033 "Too many requests at once. Please try again in a moment"
+  echo "    location = /__jaaql_error__/503/api {" >> $SITE_FILE
+  echo "        internal;" >> $SITE_FILE
+  echo "        default_type text/plain;" >> $SITE_FILE
+  echo "        add_header Retry-After $FROZEN__retry_after always;" >> $SITE_FILE
+  echo "        return 503 '$FROZEN__sentence';" >> $SITE_FILE
+  echo "    }" >> $SITE_FILE
+  echo "    location = /__jaaql_error__/503/page {" >> $SITE_FILE
+  echo "        internal;" >> $SITE_FILE
+  echo "        default_type text/html;" >> $SITE_FILE
+  echo "        add_header Retry-After $FROZEN__retry_after always;" >> $SITE_FILE
+  echo "        return 503 '<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Closed for the moment</title></head><body><p>$FROZEN__sentence</p></body></html>';" >> $SITE_FILE
+  echo "    }" >> $SITE_FILE
 }
 
 # JAAQL's password log-in (/api/oauth/token and /api/oauth/cookie) answers only the box itself. From anywhere else /api/oauth/token is
@@ -192,6 +209,11 @@ map "$jaaql_peer_is_local $uri" $jaaql_password_login {
 map $request_uri $jaaql_error_body {
     ~^/api/  api;
     default  page;
+}
+map $uri $jaaql_error_page {
+    volatile;
+    ~^/__jaaql_error__/  1;
+    default              0;
 }
 EOF
 if [ "$ALLOW_UNLIMITED_REQUESTS" = "TRUE" ]; then

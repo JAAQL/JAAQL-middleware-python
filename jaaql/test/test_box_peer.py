@@ -441,8 +441,8 @@ class TestTheEntrypointWritesTheSite(unittest.TestCase):
         # site's server and the localhost server alike. Up to 5.3.39 /internal/freeze wrote return 503 after the charset line, where
         # set_web_config replaces it, when it found its markers at all (it did not: 500), and IS_FROZEN's 503 was echoed to the log
         rule = ('    set $jaaql_frozen "";\n'
-                '    if (-f /JAAQL-middleware-python/frozen) { set $jaaql_frozen "frozen $jaaql_peer"; }\n'
-                '    if ($jaaql_frozen = "frozen outside") { return 503; }\n')
+                '    if (-f /JAAQL-middleware-python/frozen) { set $jaaql_frozen "frozen $jaaql_peer $jaaql_error_page"; }\n'
+                '    if ($jaaql_frozen = "frozen outside 0") { return 503; }\n')
         for environ in [{}, {"IS_HTTPS": "TRUE"}, {"IS_FROZEN": "TRUE"}, {"ALLOW_UNLIMITED_REQUESTS": "TRUE"},
                         {"JAAQL_DEV_UNSAFE_POSTGRES": "TRUE", "SERVER_ADDRESS": "_", "NO_CACHING": "TRUE"}]:
             with self.subTest(environ=environ):
@@ -453,7 +453,8 @@ class TestTheEntrypointWritesTheSite(unittest.TestCase):
                         self.assertLess(server.index("    if ($http_x_jaaql_peer) { return 400; }\n"), server.index(rule))
                         self.assertLess(server.index(rule), server.index("    if ($jaaql_password_login = refuse) { return 403; }"))
                         self.assertLess(server.index(rule), server.index("    charset UTF-8;"))
-                    self.assertNotIn("return 503", written.replace(rule, ""))
+                    # Else only the sentence's own pages answer 503
+                    self.assertEqual(2 * len(servers(written)[:2]), written.replace(rule, "").count("return 503"))
                     self.assertNotIn("IS_FROZEN", written)
 
     def test_an_https_box_sends_www_to_its_main_address(self):
@@ -518,8 +519,7 @@ class TestTheEntrypointWritesTheSite(unittest.TestCase):
         self.assertNotIn("503", printed)
         if ENTRYPOINT is not None:
             with open(ENTRYPOINT, encoding="utf-8") as f:
-                self.assertIn('if [ "$(echo "$IS_FROZEN" | tr \'[:lower:]\' \'[:upper:]\')" = "TRUE" ] ; then\n'
-                              '  echo "Starting frozen (IS_FROZEN=TRUE)"\n  touch $INSTALL_PATH/frozen\nfi\n', f.read())
+                self.assertIn('if [ -f "$FROZEN_RECORD" ] ; then\n  touch $INSTALL_PATH/frozen\n', f.read())
 
 
 class Echo(http.server.BaseHTTPRequestHandler):
@@ -917,6 +917,15 @@ class TestNginxDecidesTheBox(unittest.TestCase):
                                                    ("/api/oauth/cookie", "POST", self.PASSWORD), ("/api/oauth/token", "POST", self.PASSWORD)]:
                             with self.subTest(label, host=host, path=path):
                                 self.assertEqual((503, None), self.send("127.0.0.2", path=path, host=host, method=method, body=body))
+                    # 1PkDE2Kq: in a sentence, with Retry-After: a page to a visitor, text to /api/
+                    for path, kind in [("/", "text/html"), ("/students", "text/html"), ("/api/internal/is-alive", "text/plain"),
+                                       ("/api/oauth/token", "text/plain")]:
+                        status, head, body = self.exchange("127.0.0.2", path=path)
+                        self.assertEqual(503, status)
+                        self.assertIn("\r\nRetry-After: 300\r\n", head)
+                        self.assertRegex(head, r"\r\nContent-Type: %s(; charset=UTF-8)?\r\n" % kind)
+                        self.assertIn(b"This site is closed for the moment by its administrators. Please try again later.", body)
+                        self.assertNotIn(b"<center>nginx", body)
                     # Never counted against the rate limits either: nginx answers before it counts
                     self.assertEqual({503}, set(self.statuses("127.0.0.2", 60)[0]))
                     self.assertEqual((400, None), self.send("127.0.0.2", headers={"X-JAAQL-Peer": "box"}))

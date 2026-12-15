@@ -31,6 +31,7 @@ from jaaql.db.db_pg_interface import DBPGInterface, QUERY__dba_query_external
 from jaaql.email.email_manager_service import EmailAttachment
 from jaaql.mvc.base_model import BaseJAAQLModel, VAULT_KEY__jwt_crypt_key
 from jaaql.utilities.bootstrap_secrets import get_or_seed_vault_secret
+from jaaql.utilities.vault import DIR__vault
 from jaaql.exceptions.http_status_exception import HttpStatusException, ERR__already_installed, HttpSingletonStatusException, client_fault
 from os.path import join
 from jaaql.interpreter.interpret_jaaql import KEY_query, KEY_parameters, KEY_store
@@ -48,7 +49,7 @@ from jaaql.mvc.response import *
 from jaaql.mvc import box_peer
 from jaaql.mvc.box_peer import is_the_box
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from jaaql.mvc.handmade_queries import *
 from jwt.utils import base64url_decode
 import json
@@ -1067,8 +1068,10 @@ WHERE
                             self.validate_query(found_singletons, query)
 
     def is_super_admin(self, connection: DBInterface):
-        res = execute_supplied_statement_singleton(connection, "select usesuper from pg_user where usename = CURRENT_USER",
-                                                   as_objects=True)["usesuper"]
+        # pg_roles, as pg_user lists only the roles that can log in: a signed-in person's role (and dba) cannot, and was answered "Expected
+        # single row response but received '0' rows" instead of this refusal
+        res = execute_supplied_statement_singleton(connection, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user",
+                                                   as_objects=True)["rolsuper"]
         if not res:
             raise HttpStatusException("You do not have super user privileges")
 
@@ -1079,34 +1082,63 @@ WHERE
 
     # A frozen box answers every caller but the box itself 503 while the file INSTALL_PATH/frozen exists: the container's nginx looks for it
     # at each request (docker/nginx_site.sh), so freezing takes effect at once, needs no reload, and holds whatever set_web_config writes.
-    # Every worker sees the same file, and it stays when the container or gunicorn restarts
+    # The freeze is kept in the vault too (frozen_record, holding when it began), which is on the box's data: the entrypoint makes
+    # INSTALL_PATH/frozen again from it at every start of a container, so a freeze holds until a defrost, whatever happens to the container
+    # (a crash, a reboot, an upgrade: a box runs its container with --rm). Up to 5.3.40 it lived in the container alone, and a new
+    # container came back open
     @staticmethod
     def frozen_file():
         return os.path.join(os.environ.get(ENVIRON__install_path, ""), FILE__frozen)
+
+    @staticmethod
+    def frozen_record():
+        return os.path.join(os.environ.get(ENVIRON__install_path, ""), DIR__vault, FILE__frozen)
 
     def freeze(self, connection: DBInterface):
         self.is_super_admin(connection)
 
         if not self.is_container:
             raise HttpStatusException("Cannot freeze JAAQL running outside a container")
+        if os.path.isfile(self.frozen_file()):
+            raise HttpStatusException("JAAQL is already frozen")
+        record = self.frozen_record()
+        os.makedirs(os.path.dirname(record), exist_ok=True)
+        with open(record + ".new", "w") as f:
+            f.write(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n")
+        os.replace(record + ".new", record)
         try:
             with open(self.frozen_file(), "x"):
                 pass
         except FileExistsError:
             raise HttpStatusException("JAAQL is already frozen")
+        print("JAAQL is frozen: nginx answers every caller but the box itself 503 until /internal/defrost, also in a new container")
 
     def defrost(self, connection: DBInterface):
         self.is_super_admin(connection)
 
         if not self.is_container:
             raise HttpStatusException("Cannot defrost JAAQL running outside a container")
-        try:
-            os.remove(self.frozen_file())
-        except FileNotFoundError:
+        # The record first: should the defrost stop between the two, the next start of a container opens the box
+        removed = False
+        for path in (self.frozen_record(), self.frozen_file()):
+            try:
+                os.remove(path)
+                removed = True
+            except FileNotFoundError:
+                pass
+        if not removed:
             raise HttpStatusException("JAAQL is already defrosted")
+        print("JAAQL is defrosted: nginx serves every caller again")
 
     def is_frozen(self):
         return self.is_container and os.path.isfile(self.frozen_file())
+
+    def is_frozen_asked_by(self, ip_address):
+        # Only the box itself is told (its freeze.sh and defrost.sh ask over the loopback), as only the box may /flush-cache or /cron: an
+        # outsider was answered false while the box was open, and nginx's 503 while it was frozen
+        if not is_the_box(ip_address):
+            raise UserUnauthorized()
+        return self.is_frozen()
 
     def fetch_user_registries_for_tenant(self, inputs: dict):
         # In EasyAuth mode, return a synthetic provider so the login form shows

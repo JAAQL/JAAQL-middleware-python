@@ -445,13 +445,24 @@ if [ "$DO_OVERWRITE" = "TRUE" ] ; then
   SERVER_ADDRESS="$SERVER_ADDRESS" sh $INSTALL_PATH/docker/nginx_site.sh $SITE_FILE
 fi
 
-# A box started with IS_FROZEN=TRUE is frozen from its first request: nginx answers every caller but the box itself 503 while
-# $INSTALL_PATH/frozen exists (docker/nginx_site.sh), until /internal/defrost removes it. The file is in the container, so a frozen box
-# stays frozen when the container or gunicorn restarts, and a new container starts unfrozen unless it is given IS_FROZEN=TRUE; a container
-# given IS_FROZEN=TRUE is frozen again at each of its starts, also after a defrost
-if [ "$(echo "$IS_FROZEN" | tr '[:lower:]' '[:upper:]')" = "TRUE" ] ; then
-  echo "Starting frozen (IS_FROZEN=TRUE)"
+# A frozen box answers every caller but the box itself 503 while $INSTALL_PATH/frozen exists (docker/nginx_site.sh). The freeze is kept in
+# the vault, on the box's data, as vault/frozen, which holds when it began (/internal/freeze writes both, /internal/defrost removes both):
+# at every start $INSTALL_PATH/frozen is made to say what vault/frozen says, so a freeze holds in a new container (a crash, a reboot, an
+# upgrade) until someone defrosts the box. A box started with IS_FROZEN=TRUE is frozen from its first request, also after a defrost
+FROZEN_RECORD=$INSTALL_PATH/vault/frozen
+if [ "$(echo "$IS_FROZEN" | tr '[:lower:]' '[:upper:]')" = "TRUE" ] && [ ! -f "$FROZEN_RECORD" ] ; then
+  mkdir -p "$INSTALL_PATH/vault"
+  date -u +%Y-%m-%dT%H:%M:%SZ > "$FROZEN_RECORD"
+fi
+if [ -f "$FROZEN_RECORD" ] ; then
   touch $INSTALL_PATH/frozen
+  FROZEN_AGAIN=""
+  if [ "$(echo "$IS_FROZEN" | tr '[:lower:]' '[:upper:]')" = "TRUE" ] ; then
+    FROZEN_AGAIN=", and IS_FROZEN=TRUE freezes it again at every start"
+  fi
+  echo "JAAQL is FROZEN since $(head -c 40 "$FROZEN_RECORD" | tr -cd '0-9TZ:-'): every caller but the box itself is answered 503 until POST /api/internal/defrost (devops defrost.sh)$FROZEN_AGAIN"
+else
+  rm -f $INSTALL_PATH/frozen
 fi
 
 SERVER_PROTOCOL="http:\/\/"

@@ -73,8 +73,8 @@ class JAAQLController(BaseJAAQLController):
             self.model.defrost(connection)
 
         @self.publish_route("/internal/frozen", DOCUMENTATION__check_frozen)
-        def refresh_oauth_token():
-            return self.model.is_frozen()
+        def refresh_oauth_token(ip_address: str):
+            return self.model.is_frozen_asked_by(ip_address)
 
         @self.publish_route(ENDPOINT__refresh, DOCUMENTATION__oauth_refresh)
         def refresh_oauth_token(auth_token_for_refresh: str, ip_address: str):
