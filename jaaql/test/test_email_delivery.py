@@ -156,6 +156,107 @@ class TestTheOutcomeOfOneMessage(DispatcherCase):
         self.assertEqual([], server.messages)
 
 
+class TestAMessageNobodyWaitsFor(DispatcherCase):
+    """
+    A message without await_delivery that its dispatcher cannot send, not for a refusal of the mail server or a refused login, is tried again
+    after each of SECONDS__dispatch_retry_waits and given up, in the log, after the last. Up to 5.3.40 it was taken from the queue, the
+    thread printed 'Unhandled email dispatcher exception' and ended, and the message was never sent, also once the mail server was back
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.lines = []
+        printed = mock.patch("builtins.print", side_effect=lambda *args, **kwargs: self.lines.append(" ".join(str(a) for a in args)))
+        printed.start()
+        self.addCleanup(printed.stop)
+        waits = mock.patch.object(email_manager_service, "SECONDS__dispatch_retry_waits", (0.2, 0.2, 0.2))
+        waits.start()
+        self.addCleanup(waits.stop)
+
+    def smtp_down_for(self, server, connections):
+        # smtplib.SMTP to a mail server whose port refuses the first connections, as a mail host that is down does, and then answers
+        tries = []
+        stubbed = server.smtp_class()
+
+        def connect(*args, **kwargs):
+            tries.append(time.monotonic())
+            if len(tries) <= connections:
+                raise ConnectionRefusedError(111, "Connection refused")
+            return stubbed(*args, **kwargs)
+        return connect, tries
+
+    def wait_for(self, condition, seconds=10):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until and not condition():
+            time.sleep(0.05)
+        return condition()
+
+    def test_a_mail_server_that_is_down_for_a_while_gets_the_message_once_it_is_back(self):
+        server = StubSMTP()
+        self.addCleanup(server.close)
+        smtp, tries = self.smtp_down_for(server, 2)
+        self.queue.put(an_email())
+        self.run_dispatcher(smtp)
+        self.assertTrue(self.wait_for(lambda: len(server.messages) == 1), self.lines)
+        self.assertEqual(3, len(tries))
+        self.assertEqual(["Could not send an e-mail through dispatcher '%s' (attempt %d of 4): ConnectionRefusedError: [Errno 111] Connection "
+                          "refused. Trying again in 0.2 s" % (DISPATCHER_KEY, attempt) for attempt in (1, 2)], self.lines)
+        self.assertNotIn("Unhandled email dispatcher exception", " ".join(self.lines))
+
+    def test_a_message_is_given_up_after_the_last_attempt_in_the_log_and_the_dispatcher_goes_on(self):
+        server = StubSMTP()
+        self.addCleanup(server.close)
+        smtp, tries = self.smtp_down_for(server, 4)
+        self.queue.put(an_email())
+        thread = self.run_dispatcher(smtp)
+        self.assertTrue(self.wait_for(lambda: any(line.startswith("Gave up") for line in self.lines)), self.lines)
+        self.assertEqual("Gave up an e-mail through dispatcher '%s' after 4 attempts: ConnectionRefusedError: [Errno 111] Connection refused"
+                         % DISPATCHER_KEY, self.lines[-1])
+        self.assertEqual(4, len(tries))
+        self.assertEqual([], server.messages)
+        # The dispatcher's thread is still there and sends the next message
+        self.assertTrue(thread.is_alive())
+        self.assertEqual({"state": STATE__delivered, "reason": None}, self.service.send_and_await(an_email(), seconds=10))
+        self.assertEqual(1, len(server.messages))
+
+    def test_a_certificate_or_an_attachment_is_tried_again_and_a_dropped_connection_too(self):
+        for failure in [ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"),
+                        Exception("Could not send email! Attachment rendering received error: 'x'"),
+                        smtplib.SMTPServerDisconnected("Connection unexpectedly closed")]:
+            with self.subTest(failure=type(failure).__name__):
+                server = StubSMTP()
+                self.addCleanup(server.close)
+                sends = []
+                stubbed = server.smtp_class()
+
+                class Once(stubbed):
+                    def send_message(self, *args, **kwargs):
+                        sends.append(1)
+                        if len(sends) == 1:
+                            raise failure
+                        return super().send_message(*args, **kwargs)
+                self.lines.clear()
+                self.queue.put(an_email())
+                thread = threading.Thread(target=self.service.dispatcher_thread, args=[DISPATCHER_KEY, self.info], daemon=True)
+                with mock.patch.object(email_manager_service, "SMTP", Once):
+                    thread.start()
+                    self.assertTrue(self.wait_for(lambda: len(server.messages) == 1), self.lines)
+                    self.service.dispatchers = {}
+                    thread.join(15)
+                self.service.dispatchers = {DISPATCHER_KEY: (self.info, self.queue)}
+                self.assertEqual(1, len(self.lines))
+                self.assertIn("(attempt 1 of 4)", self.lines[0])
+
+    def test_a_message_whose_sender_waits_is_not_tried_again(self):
+        smtp, tries = self.smtp_down_for(StubSMTP(), 10)
+        self.run_dispatcher(smtp)
+        answer = self.service.send_and_await(an_email(), seconds=10)
+        self.assertEqual({"state": STATE__failed, "reason": "ConnectionRefusedError: [Errno 111] Connection refused"}, answer)
+        time.sleep(0.6)
+        self.assertEqual(1, len(tries))
+        self.assertEqual(0, self.queue.qsize())
+
+
 class StubService:
     def __init__(self, answer):
         self.answer = answer

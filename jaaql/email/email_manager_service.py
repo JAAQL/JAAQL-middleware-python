@@ -19,7 +19,7 @@ from jaaql.utilities.bootstrap_secrets import get_or_seed_vault_secret
 from monitor.main import HEADER__security_bypass
 from jaaql.utilities.utils_no_project_imports import check_allowable_file_path, time_delta_ms
 from email.utils import formatdate, make_msgid, formataddr
-from smtplib import SMTP, SMTPException, SMTPAuthenticationError, SMTPRecipientsRefused
+from smtplib import SMTP, SMTPException, SMTPAuthenticationError, SMTPRecipientsRefused, SMTPServerDisconnected
 import base64
 from base64 import urlsafe_b64encode as b64e
 from typing import Union, List
@@ -69,6 +69,13 @@ REASON__whitelist = "the dispatcher's whitelist (JAAQL_USE_EMAIL_WHITELIST) refu
 REASON__login_refused = "the mail server refused the dispatcher's login (%s)"
 LINE__whitelist_refused = ("%d of the e-mail's %d recipients refused by the whitelist (JAAQL_USE_EMAIL_WHITELIST) of dispatcher '%s': it is "
                            "not sent to them")
+# A message nobody waits for that a dispatcher could not send for any reason but the mail server's refusal or a refused login (the mail server
+# cannot be reached or drops the connection, its certificate is not accepted, an attachment fails to render) is tried again after each of
+# these waits, and given up, in the log, after the last. Up to 5.3.40 it was lost at the first failure, and its dispatcher's thread ended
+SECONDS__dispatch_retry_waits = (5, 30, 120)
+LINE__dispatch_retry = "Could not send an e-mail through dispatcher '%s' (attempt %d of %d): %s. Trying again in %g s"
+LINE__dispatch_given_up = "Gave up an e-mail through dispatcher '%s' after %d attempts: %s"
+LINE__dispatch_failed = "Could not send an e-mail through dispatcher '%s': %s. Its sender is told so"
 REGEX__email_address = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 EMAIL__shown = "<e-mail address>"
 
@@ -1051,13 +1058,13 @@ class EmailManagerService:
             return None
 
         conn = SMTP(host, port=port, timeout=30)
-        if conn is None:
-            raise Exception("Could not connect to email dispatcher '%s' with address '%s:%d'" % dispatcher_key, host, port)
-
-        context = ssl.create_default_context()
-
-        conn.starttls(context=context)
-        conn.login(username, password)
+        try:
+            conn.starttls(context=ssl.create_default_context())
+            conn.login(username, password)
+        except BaseException:
+            # A connection whose STARTTLS or login failed is closed, not left open at each new attempt
+            self.try_close_conn(conn)
+            raise
 
         return conn
 
@@ -1165,6 +1172,33 @@ class EmailManagerService:
     def hash_dispatcher_info(self, dispatcher_info):
         return hashlib.md5(json.dumps(dispatcher_info, default=str).encode()).hexdigest()
 
+    @staticmethod
+    def again_or_given_up(dispatcher_key: str, email, ex: Exception):
+        """
+        A message the dispatcher could not send, not for the mail server's refusal or a refused login: the message to try again once the wait
+        before its next attempt is over, or None once it is given up. A message whose sender waits is not tried again: its sender is told it
+        failed, and may send it again itself
+        """
+        if email is None:
+            print(LINE__dispatch_failed % (dispatcher_key, failure_of(ex)), file=sys.stderr)
+            traceback.print_exc()
+            return None
+        if getattr(email, "delivery", None) is not None:
+            print(LINE__dispatch_failed % (dispatcher_key, failure_of(ex)), file=sys.stderr)
+            traceback.print_exc()
+            settle(email, STATE__failed, failure_of(ex))
+            return None
+        email.attempts = getattr(email, "attempts", 0) + 1
+        attempts = len(SECONDS__dispatch_retry_waits) + 1
+        if email.attempts >= attempts:
+            print(LINE__dispatch_given_up % (dispatcher_key, email.attempts, failure_of(ex)), file=sys.stderr)
+            traceback.print_exc()
+            return None
+        wait = SECONDS__dispatch_retry_waits[email.attempts - 1]
+        print(LINE__dispatch_retry % (dispatcher_key, email.attempts, attempts, failure_of(ex), wait), file=sys.stderr)
+        time.sleep(wait)
+        return email
+
     def dispatcher_thread(self, dispatcher_key: str, dispatcher_info: dict):
         did_acquire = self.parameterised_lock.acquire_lock(dispatcher_key)
         if not did_acquire:
@@ -1179,10 +1213,13 @@ class EmailManagerService:
 
             try:
                 conn = None
-                while (dispatcher_key in self.dispatchers or queue.qsize() != 0) and dispatcher_key not in self.dispatcher_blacklist:
+                # A message to try again (again_or_given_up), before the next one of the queue
+                again = None
+                while (again is not None or dispatcher_key in self.dispatchers or queue.qsize() != 0) and \
+                        dispatcher_key not in self.dispatcher_blacklist:
                     try:
                         # The dispatcher has been removed from the database AND all emails in the queue have been removed
-                        email = queue.get(timeout=10)
+                        email, again = (again, None) if again is not None else (queue.get(timeout=10), None)
                         if getattr(email, "delivery", None) is not None and email.delivery.done.is_set():
                             # Its sender has been told it failed (send_and_await, the dispatcher's login refused)
                             email = None
@@ -1209,9 +1246,22 @@ class EmailManagerService:
                         pass  # Nothing wrong here. There were simply no emails received in the 10 seconds of queue wait time
                     except SMTPAuthenticationError as ex:
                         raise ex  # Caught in outer loop, we want to break free
+                    except SMTPServerDisconnected as ex:
+                        # The mail server dropped the connection: no refusal of the message
+                        self.try_close_conn(conn)
+                        conn = None
+                        again = self.again_or_given_up(dispatcher_key, email, ex)
+                        email = None
                     except SMTPException as ex:
                         print("Issue sending email for dispatcher '%s': %s" % (dispatcher_key, smtp_failure(ex)), file=sys.stderr)
                         settle(email, STATE__failed, smtp_failure(ex))
+                        email = None
+                    except Exception as ex:
+                        # The mail server cannot be reached, its certificate is not accepted, an attachment fails to render: the dispatcher
+                        # goes on, with a new connection
+                        self.try_close_conn(conn)
+                        conn = None
+                        again = self.again_or_given_up(dispatcher_key, email, ex)
                         email = None
 
             except SMTPAuthenticationError as ex:
