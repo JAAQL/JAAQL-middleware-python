@@ -14,7 +14,8 @@ connection lost after the SQL may have committed): nothing else it raises does. 
 reading it raises, a key missing or a value of another type, is answered 400 by reading_request), an exception marked as the client's
 (client_fault: the refusal of an arbitrary query, an error a cloud procedure relays), a client gone, a request while JAAQL is not installed,
 or one on SERVER_ERROR__unreported_routes (Sentinel's ingest route, so a report never reports itself, and the deploy-time routes). The auth
-verifier reports its own failures (background_failed); the Flask error handlers report what no routed request saw (unrouted_failure);
+verifier reports its own failures (background_failed); a public sign-up's work after its answer by the rule of the request that started it
+(request_failed); the Flask error handlers report what no routed request saw (unrouted_failure);
 /exchange-auth-code, which answers every failure with its redirect, reports what of it is the server's.
 
 A failed request makes at most one report, with exactly the keys Sentinel's ingest route binds, and it says no more than JAAQL's own log
@@ -491,7 +492,8 @@ def remote_procedure_crash(ex, application, name, returncode, stdout, stderr):
 def request_failed(ex, route: str, installed: bool, answered: str = None):
     """
     For routed_function, with the exception a request failed with, before Flask answers it: reports it when it is a server error (5xx or
-    unexpected), else the last server fault noted while the request ran, if any. answered overrides what the report says the client got
+    unexpected), else the last server fault noted while the request ran, if any. answered overrides what the report says the client got.
+    Also for the work a request does after its answer (a public sign-up), in a background scope that holds the request's inputs
     """
     try:
         if not isinstance(ex, Exception):

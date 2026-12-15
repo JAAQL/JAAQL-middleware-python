@@ -159,6 +159,9 @@ _sign_ups_waiting = [0]
 _sign_ups_lock = threading.Lock()
 ERR__sign_up_address = "Expected the sign-up's 'email' to be an e-mail address"
 ERR__sign_ups_busy = "Too many sign-ups at once: please try again in a minute"
+# The work of a public sign-up after its answer, as a server-error report names it, and the route that started it
+BACKGROUND__sign_up = "public sign-up"
+ROUTE__security_event = "/security-event"
 FILE__install_super_user_exceptions = "02.install_super_user.exceptions.sql"
 FILE__configure_database = "configure_database_for_use_with_jaaql.sql"
 # Whose a rendered document is (document_request.requested_by), made where it is missing
@@ -3848,15 +3851,21 @@ WHERE
         threading.Thread(target=work, daemon=True).start()
 
     def _sign_up_after_the_answer(self, inputs: dict, account_id: str, security_event: dict):
-        try:
-            self._sign_up_for_the_address(inputs, account_id, security_event)
-        except Exception as ex:
-            # Never the address, nor what Keycloak or the gate procedure said of it
-            print("A public sign-up was not completed: " + _keycloak_failure_description(ex))
-            server_errors.background_failed(ex, "200, before the sign-up was done")
-        finally:
-            with _sign_ups_lock:
-                _sign_ups_waiting[0] -= 1
+        # In a scope that holds the request's inputs, so that a report hides their values as the request's own would, and reported by the
+        # request's rule: the gate procedure refusing the sign-up is the visitor's, as when it ran before the answer (up to 5.3.40), never a
+        # server error
+        with slow_queries.background(BACKGROUND__sign_up):
+            slow_queries.note_caller(account_id, False)
+            slow_queries.note_application(inputs)
+            try:
+                self._sign_up_for_the_address(inputs, account_id, security_event)
+            except Exception as ex:
+                # Never the address, nor what Keycloak or the gate procedure said of it
+                print("A public sign-up was not completed: " + _keycloak_failure_description(ex))
+                server_errors.request_failed(ex, ROUTE__security_event, True, "200, before the sign-up was done")
+            finally:
+                with _sign_ups_lock:
+                    _sign_ups_waiting[0] -= 1
 
     def _sign_up_for_the_address(self, inputs: dict, account_id: str, security_event: dict):
         """

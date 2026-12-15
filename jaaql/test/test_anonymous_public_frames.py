@@ -19,12 +19,13 @@ from http import HTTPStatus
 from types import SimpleNamespace
 from unittest import mock
 
-from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
+from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden, UnhandledQueryError, HandledProcedureError
 from jaaql.mvc import model, base_model, application_functions
 from jaaql.mvc.model import JAAQLModel
 from jaaql.mvc.public_frames import PublicFrames, same_sql, view_sql, prepared_sql
 from jaaql.mvc import controller as controller_module
 from jaaql.test.test_slow_queries import SlowQueryCase, StubModel
+from jaaql.utilities import server_errors
 
 PUBLIC_QUERY = "SELECT name, price\nFROM product -- only what is on sale\nWHERE on_sale AND price < :most"
 PRIVATE_QUERY = "SELECT email, phone FROM person WHERE number = :number"
@@ -360,6 +361,43 @@ class TestSecurityEvent(unittest.TestCase):
         self.assertIn("A public sign-up was not completed: VerificationEmailNotSent", printed.getvalue())
         self.assertNotIn("someone@example.com", printed.getvalue())
         self.assertEqual(0, model._sign_ups_waiting[0])
+
+    def reports_after_the_answer(self, failure, parameters):
+        # What Sentinel is sent for a sign-up of parameters whose work after the answer fails with failure, where the gate procedure runs
+        stub = sign_up_model()
+        stub.gate.side_effect = failure
+        sent = []
+        server_errors.reset_throttle()
+        self.addCleanup(server_errors.reset_throttle)
+        with mock.patch.object(server_errors.sentinel, "is_configured", return_value=True), \
+                mock.patch.object(server_errors.sentinel, "send", side_effect=lambda payload: sent.append(payload) or True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            inputs = {"application": "app", "name": "sign_up", "type": "C", "email": parameters["email"], "parameters": parameters}
+            answered = JAAQLModel.security_event__sign_up(stub, inputs, "anon", SECURITY_EVENT)
+            stub.done()
+        self.assertEqual({"response": None}, answered)
+        stub.gate.assert_called_once()
+        return sent
+
+    def test_a_sign_up_the_site_s_gate_procedure_refuses_is_not_reported_as_a_server_error(self):
+        # Before the answer the gate's refusal was answered 422 and never reported. Done after the answer (5.3.41 until this fix), every
+        # refused sign-up was reported to Sentinel as a server error, quoting what the gate's RAISE said of the visitor's values
+        parameters = {"email": "someone@example.com", "full_name": "Jan Pietersen-Voorbeeld"}
+        for refusal in [UnhandledQueryError("We already know Jan Pietersen-Voorbeeld and cannot sign them up again", None),
+                        HandledProcedureError("JAAQL handled error: person.email VALIDATION (row 0)", 0, "person"),
+                        model.HttpSingletonStatusException("Expected exactly one row, found 0", actual_count=0)]:
+            with self.subTest(refusal=type(refusal).__name__):
+                self.assertEqual([], self.reports_after_the_answer(refusal, parameters))
+
+    def test_a_server_failure_after_the_answer_is_reported_without_the_visitor_s_values(self):
+        parameters = {"email": "someone@example.com", "full_name": "Jan Pietersen-Voorbeeld"}
+        failure = model.HttpStatusException('could not open file "/srv/Jan Pietersen-Voorbeeld.txt"', HTTPStatus.INTERNAL_SERVER_ERROR)
+        reports = self.reports_after_the_answer(failure, parameters)
+        self.assertEqual(1, len(reports))
+        self.assertIn("\nAnswered: 200, before the sign-up was done\n", reports[0]["stacktrace"])
+        self.assertIn('could not open file "/srv/<redacted>.txt"', reports[0]["error_condensed"])
+        for value in ["Pietersen", "someone@example.com"]:
+            self.assertNotIn(value, json.dumps(reports[0]))
 
     def test_an_address_in_another_case_than_the_identity_server_s_is_the_same_user(self):
         # Keycloak keeps the username in lower case and finds it in any case: the exact compare took EXISTING@Example.TEST for a new address
