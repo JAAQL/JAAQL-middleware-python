@@ -638,6 +638,24 @@ class EmailStillQueued(JaaqlInterpretableHandledError):
         )
 
 
+class EmailMayHaveBeenSent(JaaqlInterpretableHandledError):
+    # POST /email with await_delivery: the connection to the mail server was lost once the message's DATA had begun, so the mail server may have
+    # taken it (EmailManagerService.may_have_been_taken). It is not sent again, and its sender should not send it again either. reason: as
+    # mail_service.log shows it, without a recipient's address
+    def __init__(self, reason: str, descriptor=None):
+        super().__init__(
+            error_code=1037,
+            http_response_code=504,
+            table_name=None,
+            message="The e-mail may have been sent: the mail server may have taken it before the connection to it was lost (" +
+                    (reason or "the email service gave no reason") + "). It is not sent again",
+            column_name=None,
+            _set=None,
+            index=None,
+            descriptor=descriptor
+        )
+
+
 ERR__identity_realm_unknown = ("The identity server has no realm '%s', which this application signs in with, so signing in is not possible "
                                "until that realm exists or the application's identity provider names the right one. Trying again will not help.")
 ERR__identity_discovery_missing = ("The identity server has no discovery document at %s, the address this application signs in with, so signing "

@@ -22,8 +22,8 @@ from unittest import mock
 from jaaql.constants import ENDPOINT__send_email
 from jaaql.email import email_manager_service
 from jaaql.email.email_manager import EmailManager
-from jaaql.email.email_manager_service import create_app, STATE__delivered, STATE__failed, STATE__queued
-from jaaql.exceptions.jaaql_interpretable_handled_errors import EmailNotDelivered, EmailStillQueued
+from jaaql.email.email_manager_service import create_app, STATE__delivered, STATE__failed, STATE__queued, STATE__maybe_sent
+from jaaql.exceptions.jaaql_interpretable_handled_errors import EmailNotDelivered, EmailStillQueued, EmailMayHaveBeenSent
 from jaaql.mvc import model
 from jaaql.mvc.model import JAAQLModel
 from jaaql.test.test_email_from_address import StubSMTP, a_service, an_email, dispatcher, DISPATCHER_KEY, SERVICE_LOGIN, MESSAGE_ID
@@ -283,6 +283,41 @@ class TestAMessageNobodyWaitsFor(DispatcherCase):
                 self.assertTrue(self.lines[0].startswith("Could not tell whether the mail server took an e-mail through dispatcher '%s': "
                                                          "SMTPServerDisconnected: Connection unexpectedly closed" % DISPATCHER_KEY), self.lines)
 
+    def test_a_sender_that_waits_for_a_message_the_mail_server_may_have_taken_is_told_it_may_have_been_sent(self):
+        # The review of 5.3.41: the connection lost once the message's DATA had begun was answered as a failure (502, error_code 1036, "not
+        # delivered"), so that a caller that sends again what was not delivered (Sentinel's DrainOutbox) sent it twice
+        for how in ["dropped", "late"]:
+            with self.subTest(how=how):
+                server = StubSMTP()
+                self.addCleanup(server.close)
+                server.server.handle_error = lambda request, client_address: None
+                stubbed = server.smtp_class()
+
+                def taken():
+                    if how == "dropped":
+                        raise ConnectionAbortedError("the connection is lost before the 250")
+                    time.sleep(1)
+                server.on_message = taken
+
+                class Impatient(stubbed):
+                    def __init__(self, *args, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        self.sock.settimeout(0.3)
+                self.lines.clear()
+                thread = threading.Thread(target=self.service.dispatcher_thread, args=[DISPATCHER_KEY, self.info], daemon=True)
+                with mock.patch.object(email_manager_service, "SMTP", Impatient):
+                    thread.start()
+                    answer = self.service.send_and_await(an_email(), seconds=10)
+                    time.sleep(1.5)
+                    self.service.dispatchers = {}
+                    thread.join(15)
+                self.service.dispatchers = {DISPATCHER_KEY: (self.info, self.queue)}
+                self.assertEqual(STATE__maybe_sent, answer["state"], self.lines)
+                self.assertTrue(answer["reason"].startswith("SMTPServerDisconnected: Connection unexpectedly closed"), answer)
+                self.assertEqual(1, len(server.messages), self.lines)
+                self.assertEqual(1, len(self.lines), self.lines)
+                self.assertTrue(self.lines[0].startswith("Could not tell whether the mail server took an e-mail"), self.lines)
+
     def test_a_message_whose_sender_waits_is_not_tried_again(self):
         smtp, tries = self.smtp_down_for(StubSMTP(), 10)
         self.run_dispatcher(smtp)
@@ -364,6 +399,14 @@ class TestTheModel(unittest.TestCase):
         with self.assertRaises(EmailStillQueued) as queued:
             self.send({"parameters": {}, "await_delivery": True}, {"state": STATE__queued, "reason": None})
         self.assertEqual((504, 1037), (queued.exception.response_code, queued.exception.error_code))
+        # The mail server may have taken it: 504 with error_code 1037 as for a message still queued, "may have been sent", never 502 "not
+        # delivered", which a caller would send again
+        with self.assertRaises(EmailMayHaveBeenSent) as maybe:
+            self.send({"parameters": {}, "await_delivery": True},
+                      {"state": STATE__maybe_sent, "reason": "SMTPServerDisconnected: Connection unexpectedly closed: timed out"})
+        self.assertEqual((504, 1037), (maybe.exception.response_code, maybe.exception.error_code))
+        self.assertEqual("The e-mail may have been sent: the mail server may have taken it before the connection to it was lost "
+                         "(SMTPServerDisconnected: Connection unexpectedly closed: timed out). It is not sent again", maybe.exception.message)
         called = self.send({"parameters": {}, "await_delivery": True}, {"state": STATE__delivered, "reason": None})
         self.assertTrue(called.kwargs["await_delivery"])
         # Without it, as before: the answer as soon as the service has the message

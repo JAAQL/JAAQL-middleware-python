@@ -57,11 +57,13 @@ ERR__attachment_timeout_render = "Could not send email! Attachment timed out whi
 ERR__attachment_error = "Could not send email! Attachment rendering received error: '%s'"
 # mail_service.log names no recipient: a refused one by the count, an SMTP server's reply without anything shaped like an e-mail address
 ERR__recipient_invalid = "A recipient's e-mail address for dispatcher '%s' has no @"
-# What POST /send-email answers a caller that waits for the delivery (await_delivery): the message went to the mail server, it did not, or it is
-# still queued after SECONDS__await_delivery, when it may yet be sent
+# What POST /send-email answers a caller that waits for the delivery (await_delivery): the message went to the mail server, it did not, it is
+# still queued after SECONDS__await_delivery, when it may yet be sent, or the mail server may have taken it (the connection was lost once its
+# DATA had begun, may_have_been_taken), when it is not sent again
 STATE__delivered = "delivered"
 STATE__failed = "failed"
 STATE__queued = "queued"
+STATE__maybe_sent = "maybe_sent"
 KEY__delivery_state = "state"
 KEY__delivery_reason = "reason"
 # A message's connection and login (30 s each at most, fetch_conn), its attachments' renders and the mail server's answer fit, as a rule
@@ -1196,19 +1198,21 @@ class EmailManagerService:
         """
         A message the dispatcher could not send, not for the mail server's refusal or a refused login: the message to try again once the wait
         before its next attempt is over, or None once it is given up. A message whose sender waits is not tried again: its sender is told it
-        failed, and may send it again itself. Nor is one the mail server may have taken (may_have_been_taken)
+        failed, and may send it again itself. Nor is one the mail server may have taken (may_have_been_taken): a sender that waits for it is
+        told it may have been sent, not that it failed, so that it does not send it again
         """
         if email is None:
             print(LINE__dispatch_failed % (dispatcher_key, failure_of(ex)), file=sys.stderr)
             traceback.print_exc()
             return None
+        if EmailManagerService.may_have_been_taken(ex):
+            print(LINE__dispatch_maybe_taken % (dispatcher_key, failure_of(ex)), file=sys.stderr)
+            settle(email, STATE__maybe_sent, failure_of(ex))
+            return None
         if getattr(email, "delivery", None) is not None:
             print(LINE__dispatch_failed % (dispatcher_key, failure_of(ex)), file=sys.stderr)
             traceback.print_exc()
             settle(email, STATE__failed, failure_of(ex))
-            return None
-        if EmailManagerService.may_have_been_taken(ex):
-            print(LINE__dispatch_maybe_taken % (dispatcher_key, failure_of(ex)), file=sys.stderr)
             return None
         email.attempts = getattr(email, "attempts", 0) + 1
         attempts = len(SECONDS__dispatch_retry_waits) + 1

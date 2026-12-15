@@ -31,7 +31,7 @@ from jwt import PyJWKClient
 from jaaql.documentation.documentation_internal import KEY__code, KEY__redirect_uri, KEY__state
 from jaaql.exceptions.jaaql_interpretable_handled_errors import *
 from jaaql.db.db_pg_interface import DBPGInterface, QUERY__dba_query_external
-from jaaql.email.email_manager_service import EmailAttachment, STATE__delivered, STATE__failed, SECONDS__await_delivery, \
+from jaaql.email.email_manager_service import EmailAttachment, STATE__delivered, STATE__failed, STATE__maybe_sent, SECONDS__await_delivery, \
     KEY__delivery_state, KEY__delivery_reason
 from jaaql.mvc.base_model import BaseJAAQLModel, VAULT_KEY__jwt_crypt_key
 from jaaql.utilities.bootstrap_secrets import get_or_seed_vault_secret
@@ -3446,6 +3446,8 @@ WHERE
         # Sentinel that mails its alerts would report its own failing mail to itself
         if await_delivery and delivery.get(KEY__delivery_state) == STATE__failed:
             raise client_fault(EmailNotDelivered(delivery.get(KEY__delivery_reason)))
+        if await_delivery and delivery.get(KEY__delivery_state) == STATE__maybe_sent:
+            raise client_fault(EmailMayHaveBeenSent(delivery.get(KEY__delivery_reason)))
         if await_delivery and delivery.get(KEY__delivery_state) != STATE__delivered:
             raise client_fault(EmailStillQueued(SECONDS__await_delivery))
 
