@@ -37,7 +37,8 @@ from jaaql.interpreter.interpret_jaaql import KEY_query, KEY_parameters, KEY_sto
 from jaaql.constants import *
 from jaaql.utilities.cron import check_if_should_fire_cron
 from jaaql.utilities.utils import get_jaaql_root, get_base_url
-from jaaql.db.db_utils import create_interface, jaaql__encrypt, create_interface_for_db, jaaql__decrypt, requested_database
+from jaaql.db.db_utils import create_interface, jaaql__encrypt, create_interface_for_db, jaaql__decrypt, requested_database, \
+    execute_supplied_statements_together
 from jaaql.db.db_utils_no_circ import submit, get_required_db, objectify, _describe_rejected_value
 from jaaql.utilities import crypt_utils, slow_queries, server_errors, verify_email_resends, process_slots, identity_provider
 from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JAAQL_AUTH, COOKIE_OIDC, COOKIE_OIDC_RETURN, \
@@ -3637,23 +3638,22 @@ WHERE
         # A row of remote_procedure is a shell command JAAQL runs: only the deploy, jaaql or a superuser sets them, and JAAQL writes them
         self.require_configuration_rights(connection, "set the remote procedures")
         connection = self.jaaql_lookup_connection
-        # A procedure named twice is the request's conflict with itself, answered 409 before anything is deleted: each statement below
-        # commits on its own, so its second INSERT, refused by the primary key, left the application with the procedures listed before it
+        # A procedure named twice is the request's conflict with itself, answered 409 before anything is deleted
         names = [proc.get(KG__remote_procedure__name) for proc in inputs["procs"]]
         repeated = next((name for idx, name in enumerate(names) if name in names[:idx]), None)
         if repeated is not None:
             raise RequestConflict(ERR__procedure_repeated % repeated, "remote_procedure", KG__remote_procedure__name)
 
-        execute_supplied_statement(
-            connection,
-            "DELETE FROM remote_procedure WHERE application = :application",
-            { KEY__application: inputs[KEY__application] })
-
-        for proc in inputs["procs"]:
-            execute_supplied_statement(
-                connection,
-                "INSERT INTO remote_procedure (application, name, command, access, cron) VALUES(:application, :name, :command, :access, :cron)",
-                { **proc, KG__remote_procedure__application: inputs[KEY__application] })
+        # The DELETE and every INSERT in one transaction: an INSERT refused for any reason (a value its domain does not take, an application
+        # that does not exist) leaves the application's procedures exactly as they were. Up to 5.3.40 each statement committed on its own,
+        # so the procedures were deleted and only those listed before the refused one put back
+        execute_supplied_statements_together(connection, [
+            ("DELETE FROM remote_procedure WHERE application = :application", {KEY__application: inputs[KEY__application]})
+        ] + [
+            ("INSERT INTO remote_procedure (application, name, command, access, cron) VALUES(:application, :name, :command, :access, :cron)",
+             {**proc, KG__remote_procedure__application: inputs[KEY__application]})
+            for proc in inputs["procs"]
+        ])
 
 
     def env_with_super_bypass_key(self):

@@ -45,6 +45,7 @@ from monitor.main import HEADER__security_bypass, HEADER__security
 
 ROLE = "my-role"
 TEST_DATABASE = "jaaql_test_conflicts"
+PROCEDURES_DATABASE = "jaaql_test_procedures"
 TEST_ROLE_PREFIX = "jaaql_test_conflict_"
 
 
@@ -701,6 +702,88 @@ class TestRequestConflictsAgainstPostgres(AccountCase):
         self.assertIn("(JAAQL's own accounts, holding an account whose role is gone)", reports[0]["stacktrace"])
         self.assertNotIn(gone, self.roles())
         self.assertEqual([(gone, gone + "@example.com")], self.admin("SELECT id, username FROM account WHERE id = %s", (gone,)))
+
+
+@unittest.skipUnless(os.environ.get(ENVIRON__test_postgres_uri), "set " + ENVIRON__test_postgres_uri + " to run against a scratch Postgres")
+class TestProceduresAgainstPostgres(AccountCase):
+    """
+    POST /procedures against JAAQL's own application and remote_procedure tables, their domains and their reference, as installed, in a
+    scratch database (jaaql_test_procedures): an application's procedures are replaced whole or not at all
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        uri = os.environ[ENVIRON__test_postgres_uri]
+        cls.admin_uri = uri
+        cls.address, cls.port, _, cls.pool_user, cls.password = DBInterface.fracture_uri(uri)
+        cls.test_uri = uri.rsplit("/", 1)[0] + "/" + PROCEDURES_DATABASE
+        with psycopg.connect(uri, autocommit=True) as admin:
+            admin.execute("DROP DATABASE IF EXISTS " + PROCEDURES_DATABASE + " WITH (FORCE)")
+            admin.execute("CREATE DATABASE " + PROCEDURES_DATABASE)
+        with psycopg.connect(cls.test_uri, autocommit=True) as conn:
+            for domain in ["internet_name", "url", "location", "object_name", "validity_period", "short_validity_period",
+                           "procedure_access_level"]:
+                conn.execute(statement_of("01.install_domains.generated.sql", r"CREATE DOMAIN " + domain + r" AS .*?;"))
+            for table in ["application", "remote_procedure"]:
+                conn.execute(statement_of("04.install_jaaql_data_structures.generated.sql", r"create table " + table + r" \(.*?\);"))
+            conn.execute(statement_of("ZZZZ.reset_references.sql", r"alter table remote_procedure add constraint remote_procedure__application.*?;"))
+            conn.execute("INSERT INTO application (name, base_url) VALUES ('lesbij', 'https://lesbij.example')")
+
+    @classmethod
+    def tearDownClass(cls):
+        pool = DBPGInterface.HOST_POOLS.get(cls.pool_user, {}).pop(PROCEDURES_DATABASE, None)
+        DBPGInterface.HOST_POOLS_QUEUES.get(cls.pool_user, {}).pop(PROCEDURES_DATABASE, None)
+        if pool is not None:
+            pool.close()
+        with psycopg.connect(cls.admin_uri, autocommit=True) as admin:
+            admin.execute("DROP DATABASE IF EXISTS " + PROCEDURES_DATABASE + " WITH (FORCE)")
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        self.admin("DELETE FROM remote_procedure")
+        self.admin("INSERT INTO remote_procedure (application, name, command, access, cron) VALUES "
+                   "('lesbij', 'nightly', 'x', 'S', '0 3 * * *'), ('lesbij', 'hook', 'y', 'W', NULL), ('lesbij', 'report', 'z', 'P', NULL)")
+        self.before = self.procedures()
+        interface = create_interface(CONFIG, self.address, self.port, PROCEDURES_DATABASE, self.pool_user, self.password)
+        self.quiet.enter_context(mock.patch.object(self.model, "set_procedures", JAAQLModel.set_procedures.__get__(self.model), create=True))
+        self.quiet.enter_context(mock.patch.object(self.model, "jaaql_lookup_connection", interface))
+        # The route asks the caller's connection whether it may (StubModel lets it) and writes as JAAQL's own connection
+        self.quiet.enter_context(self.connecting(RaisingInterface()))
+
+    def admin(self, sql, params=None):
+        with psycopg.connect(self.test_uri, autocommit=True) as conn:
+            cursor = conn.execute(sql, params)
+            return cursor.fetchall() if cursor.description is not None else None
+
+    def procedures(self):
+        return self.admin("SELECT application, name, command, access, cron FROM remote_procedure ORDER BY name")
+
+    def post(self, application, procs):
+        return self.client.post("/procedures", json={"application": application, "procs": procs}, headers={HEADER__security_bypass: SUPER_KEY})
+
+    def test_a_refused_insert_leaves_every_procedure_as_it_was(self):
+        # The third INSERT refused: by the name's domain (object_name, 23514), by the access level's length (22001), by the application's
+        # reference (23503, an application that does not exist, which has procedures of its own to lose in no case)
+        good = [{"name": "nightly", "command": "x2", "access": "S", "cron": "0 4 * * *"}, {"name": "hook", "command": "y2", "access": "W"}]
+        for name, application, third, sqlstate in [
+                ("a name its domain refuses", "lesbij", {"name": "not a name", "command": "q", "access": "P"}, "23514"),
+                ("an access level too long", "lesbij", {"name": "third", "command": "q", "access": "PP"}, "22001")]:
+            with self.subTest(name):
+                (status, _, data), reports = self.answers(lambda: self.post(application, good + [third]))
+                self.assertEqual((422, sqlstate), (status, json.loads(data)["descriptor"]["sqlstate"]), data)
+                self.assertEqual(self.before, self.procedures())
+        (status, _, data), _ = self.answers(lambda: self.post("no-such-application", good))
+        self.assertEqual((422, "23503"), (status, json.loads(data)["descriptor"]["sqlstate"]), data)
+        self.assertEqual(self.before, self.procedures())
+
+    def test_a_request_that_succeeds_replaces_them_all(self):
+        res = self.post("lesbij", [{"name": "nightly", "command": "x2", "access": "S", "cron": "0 4 * * *"},
+                                   {"name": "fresh", "command": "w", "access": "P"}])
+        self.assertEqual(200, res.status_code, res.data)
+        self.assertEqual([("lesbij", "fresh", "w", "P", None), ("lesbij", "nightly", "x2", "S", "0 4 * * *")], self.procedures())
+        self.assertEqual([], self.lines())
 
 
 if __name__ == "__main__":

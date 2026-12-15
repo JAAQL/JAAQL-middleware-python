@@ -135,6 +135,39 @@ def execute_supplied_statement(db_interface, query: str, parameters: dict = None
     return data
 
 
+def execute_supplied_statements_together(db_interface, statements: list):
+    """
+    Each (query, parameters) of statements in turn on one connection, committed once all have run: one refused for any reason rolls back
+    every one before it and is raised as execute_supplied_statement raises it. A connection lost on the way committed nothing, so the whole
+    list is run again on a fresh connection, as execute_supplied_statement runs its one statement again
+    """
+    attempts = 0
+    while True:
+        attempts += 1
+        conn = db_interface.get_conn()
+        try:
+            for query, parameters in statements:
+                InterpretJAAQL(db_interface).transform({"query": query, "parameters": parameters, "decrypt": []}, conn=conn,
+                                                       and_return_connection_mid_transaction=True)
+        except BaseException:
+            lost = db_interface.is_connection_closed(conn)
+            try:
+                db_interface.rollback(conn)
+            except Exception:
+                pass
+            db_interface.put_conn(conn)
+            if lost and attempts < CONN_LOST__max_attempts:
+                continue
+            raise
+        try:
+            # The COMMIT, a refused one answered as JAAQL answers it, and the connection back to the pool
+            db_interface.put_conn_handle_error(conn, None)
+            return
+        except ConnectionLostError:
+            if attempts >= CONN_LOST__max_attempts:
+                raise
+
+
 def force_singleton(data, as_objects: bool = False, singleton_code: int = None, singleton_message: str = None):
     was_no_singleton = False
     original_count = 1
