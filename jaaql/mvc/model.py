@@ -194,6 +194,9 @@ ENVIRON__jaaql_secrets = (ENVIRON__vault_key, "POSTGRES_PASSWORD", ENVIRON__JAAQ
                           "KEYCLOAK_REALM_ADMIN_SECRET", "CLIENT_SECRET", "AUTORUN_DISPATCHER_PASSWORD", "JAAQL_ACCEPTANCE_PASSWORD")
 HEADER__retry_after = "Retry-After"
 CONTENT__text = "text/plain"
+ENVIRON__procedure_debugging = "JAAQL_PROCEDURE_DEBUGGING"
+LINE__unread_output = ("%s %s/%s exited with code %s, and its output could not be read as its answer: %d characters on stdout and %d "
+                       "on stderr, not shown, as they can hold anyone's data (JAAQL_PROCEDURE_DEBUGGING=true shows them)")
 TAG__audit_trail_function = "$jaaql_audit_trail_function$"
 TAG__audit_trail_script = "$jaaql_audit_trail_script$"
 
@@ -519,6 +522,18 @@ def _keycloak_failure_description(ex) -> str:
 def procedure_environment() -> dict:
     """The environment of a process JAAQL starts for an application: gunicorn's, without JAAQL's own secrets"""
     return {name: value for name, value in os.environ.items() if name not in ENVIRON__jaaql_secrets}
+
+
+def print_unread_output(kind: str, application, name, result):
+    # A cloud or webhook procedure whose output JAAQL could not read as its answer, in gunicorn.log: the procedure, its exit code and the size
+    # of what it printed, never the output itself, which can hold the rows it read and the request it was given (nor does its report to
+    # Sentinel, server_errors.remote_procedure_crash). With JAAQL_PROCEDURE_DEBUGGING=true, which the local development container sets, the
+    # output follows
+    print(LINE__unread_output % (kind, application, name, result.returncode, len(result.stdout or ""), len(result.stderr or "")),
+          file=sys.stderr)
+    if os.environ.get(ENVIRON__procedure_debugging, "false").lower() == "true":
+        print("----- STDOUT -----\n" + (result.stdout or ""), file=sys.stderr)
+        print("----- STDERR -----\n" + (result.stderr or ""), file=sys.stderr)
 
 
 def _raw_cursor(conn):
@@ -3530,7 +3545,7 @@ WHERE
 
         try:
             res = json.loads(result.stdout)
-            if os.environ.get("JAAQL_PROCEDURE_DEBUGGING", "false").lower() == "true":
+            if os.environ.get(ENVIRON__procedure_debugging, "false").lower() == "true":
                 print(result.stderr)
             if result.returncode == 0:
                 return res
@@ -3541,8 +3556,8 @@ WHERE
         except JaaqlInterpretableHandledError as e:
             raise e
         except Exception:
-            print(result.stdout)
-            print(result.stderr)
+            print_unread_output("Remote procedure", http_inputs[KG__remote_procedure__application], http_inputs[KG__remote_procedure__name],
+                                result)
             if result.returncode != 0:
                 raise server_errors.remote_procedure_crash(UnhandledRemoteProcedureError(), http_inputs[KG__remote_procedure__application],
                                                            http_inputs[KG__remote_procedure__name], result.returncode, result.stdout, result.stderr)
@@ -3631,9 +3646,7 @@ WHERE
         except JaaqlInterpretableHandledError:
             raise
         except Exception:
-            # Helpful debug
-            print("----- STDOUT -----\n", result.stdout, file=sys.stderr)
-            print("----- STDERR -----\n", result.stderr, file=sys.stderr)
+            print_unread_output("Webhook procedure", application, name, result)
             if result.returncode != 0:
                 raise server_errors.remote_procedure_crash(UnhandledRemoteProcedureError(), application, name, result.returncode, result.stdout,
                                                            result.stderr)

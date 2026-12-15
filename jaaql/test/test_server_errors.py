@@ -543,11 +543,17 @@ class TestWhatIsReported(ServerErrorCase):
 
     def test_a_cloud_procedure_that_crashes_is_reported_without_its_output(self):
         command = '"%s" -c "import sys; print(\'SECRET-STDOUT\'); sys.stderr.write(\'SECRET-STDERR\'); sys.exit(3)"' % sys.executable
-        with mock.patch.object(model, "remote_procedure__select", return_value={"command": command, "access": model.RPC_ACCESS__private}):
+        printed = io.StringIO()
+        with mock.patch.object(model, "remote_procedure__select", return_value={"command": command, "access": model.RPC_ACCESS__private}), \
+                mock.patch.dict(os.environ, {"JAAQL_PROCEDURE_DEBUGGING": "false"}), contextlib.redirect_stderr(printed):
             (status, _, data), reports = self.answers(lambda: self.client.post(
                 "/remote_procedure", json={"application": APPLICATION, "name": "nightly", "args": {"note": "kept"}},
                 headers={HEADER__security_bypass: SUPER_KEY, HEADER__security: "a.token", "User-Agent": "BATON"}))
         self.assertEqual(500, status)
+        # gunicorn.log names the procedure, its exit code and the size of what it printed, never the output
+        self.assertNotIn("SECRET-", printed.getvalue() + self.printed.getvalue())
+        self.assertIn("Remote procedure " + APPLICATION + "/nightly exited with code 3, and its output could not be read as its answer: 14 "
+                      "characters on stdout and 13 on stderr, not shown", printed.getvalue())
         self.assertEqual(1023, json.loads(data)["error_code"])
         self.assertEqual(1, len(reports))
         body = reports[0]
@@ -560,13 +566,20 @@ class TestWhatIsReported(ServerErrorCase):
 
     def test_a_cloud_procedure_printing_what_is_no_json_is_reported(self):
         command = '"%s" -c "print(\'SECRET-not-json\')"' % sys.executable
-        with mock.patch.object(model, "remote_procedure__select", return_value={"command": command, "access": model.RPC_ACCESS__private}):
-            (status, _, _), reports = self.answers(lambda: self.client.post(
-                "/remote_procedure", json={"application": APPLICATION, "name": "nightly", "args": {}},
-                headers={HEADER__security_bypass: SUPER_KEY, HEADER__security: "a.token"}))
-        self.assertEqual(500, status)
-        self.assertEqual("remote-procedure:" + APPLICATION + "/nightly", reports[0]["source_file"])
-        self.assertNotIn("SECRET-", json.dumps(reports[0]))
+        for debugging in ("false", "true"):
+            printed = io.StringIO()
+            with mock.patch.object(model, "remote_procedure__select", return_value={"command": command, "access": model.RPC_ACCESS__private}), \
+                    mock.patch.dict(os.environ, {"JAAQL_PROCEDURE_DEBUGGING": debugging}), contextlib.redirect_stderr(printed):
+                (status, _, _), reports = self.answers(lambda: self.client.post(
+                    "/remote_procedure", json={"application": APPLICATION, "name": "nightly", "args": {}},
+                    headers={HEADER__security_bypass: SUPER_KEY, HEADER__security: "a.token"}))
+            self.assertEqual(500, status)
+            self.assertEqual("remote-procedure:" + APPLICATION + "/nightly", reports[0]["source_file"])
+            self.assertNotIn("SECRET-", json.dumps(reports[0]))
+            self.assertIn("exited with code 0, and its output could not be read as its answer: 16 characters on stdout and 0 on stderr",
+                          printed.getvalue())
+            # The local development container (JAAQL_PROCEDURE_DEBUGGING=true) shows the output too
+            self.assertEqual(debugging == "true", "SECRET-not-json" in printed.getvalue())
 
 
 class TestServerFaultsAnsweredAsClientErrors(ServerErrorCase):
