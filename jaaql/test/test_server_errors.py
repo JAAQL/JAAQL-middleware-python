@@ -648,11 +648,34 @@ class TestServerFaultsAnsweredAsClientErrors(ServerErrorCase):
         self.assertIn("| database: err500_refused |", reports[0]["stacktrace"])
 
     def test_a_missing_database_is_not_reported(self):
+        # A pool waits in vain for a database that does not exist; the server says why when asked directly
         missing = PoolTimeout("couldn't get a connection after 2.50 sec")
-        with mock.patch.object(db_pg_interface, "JaaqlConnectionPool", side_effect=raiser(lambda: missing)):
+        told = psycopg.OperationalError('connection failed: FATAL:  database "err500_missing" does not exist')
+        with mock.patch.object(db_pg_interface, "JaaqlConnectionPool", side_effect=raiser(lambda: missing)), \
+                mock.patch.object(db_pg_interface, "connection_refusal", return_value=told) as asked:
             (status, _, _), reports = self.answers(lambda: self.post("/submit", {"query": "SELECT 1", "database": "err500_missing"},
                                                                      application=None))
         self.assertEqual((460, []), (status, reports))
+        self.assertTrue(asked.called)
+
+    def test_a_database_that_refuses_connections_is_reported(self):
+        # It exists, so it is not answered as one that does not: the pool's wait is the server's fault, named by the server's own refusal
+        waited = PoolTimeout("couldn't get a connection after 2.50 sec")
+        for told, condensed in [
+                (psycopg.OperationalError('connection failed: FATAL:  database "err500_locked" is not currently accepting connections'),
+                 'OperationalError: connection failed: FATAL:  database "err500_locked" is not currently accepting connections'),
+                (None, "PoolTimeout: couldn't get a connection after 2.50 sec")]:
+            with self.subTest(told=str(told)):
+                with mock.patch.object(db_pg_interface, "JaaqlConnectionPool", side_effect=raiser(lambda: waited)), \
+                        mock.patch.object(db_pg_interface, "connection_refusal", return_value=told):
+                    (status, _, data), reports = self.answers(lambda: self.post("/submit", {"query": "SELECT 1", "database": "err500_locked"},
+                                                                                application=None))
+                self.assertEqual(422, status)
+                self.assertNotIn(b"does not exist", data)
+                self.assertEqual(1, len(reports))
+                self.assertEqual(condensed, reports[0]["error_condensed"])
+                self.assertIn("(making the connection pool)", reports[0]["stacktrace"])
+                self.assertIn("| database: err500_locked |", reports[0]["stacktrace"])
 
     def test_a_refused_commit_of_jaaqls_own_query(self):
         for make, reported in [(lambda: pg.SerializationFailure("could not serialize access"), True),

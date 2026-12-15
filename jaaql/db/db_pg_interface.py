@@ -6,7 +6,7 @@ import psycopg
 from psycopg import OperationalError
 from psycopg.conninfo import make_conninfo
 from psycopg.pq import TransactionStatus
-from psycopg_pool import ConnectionPool, PoolClosed
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
 from psycopg_pool.base import AttemptWithBackoff
 import queue
 from psycopg.errors import ProgrammingError, InvalidParameterValue, UndefinedFunction, InternalError
@@ -158,6 +158,23 @@ class _ReconnectLines(logging.Filter):
 
 
 logging.getLogger("psycopg.pool").addFilter(_ReconnectLines())
+
+
+# The server's own refusal of a database it does not have, which a connection is told as it is made (PostgreSQL's 3D000)
+REGEX__database_missing = re.compile(r'database ".*" does not exist')
+
+
+def connection_refusal(conn_str: str):
+    """
+    Why a database cannot be connected to, when a pool gave up waiting for a connection to it (PoolTimeout, which says only how long it
+    waited): one connection made directly, whose error is the server's own (the database does not exist, does not allow connections, has
+    no connection left, the password no longer works). None when that connection is made
+    """
+    try:
+        psycopg.connect(conn_str, connect_timeout=max(int(TIMEOUT), 2), autocommit=True).close()
+    except OperationalError as ex:
+        return ex
+    return None
 
 
 def new_pool(conn_str: str) -> ConnectionPool:
@@ -397,7 +414,11 @@ class DBPGInterface(DBInterface):
             except OperationalError as ex:
                 if the_pool is not None:
                     the_pool.close()
-                if "does not exist" in str(ex).split("\"")[-1] or "couldn't get a connection after" in str(ex):
+                # A pool that waited in vain says only that: why is asked of the server. Until 5.3.41 that was taken for a database that does
+                # not exist, also when it exists and refuses connections, which was then never noted as the server's fault
+                if isinstance(ex, PoolTimeout):
+                    ex = connection_refusal(self.conn_str) or ex
+                if REGEX__database_missing.search(str(ex)):
                     raise HttpStatusException("Database \"" + self.db_name + "\" does not exist",
                                               CustomHTTPStatus.DATABASE_NO_EXIST)
                 else:
