@@ -152,7 +152,7 @@ class TestServerErrorReports(ServerErrorCase):
     def test_a_pool_that_cannot_be_made_says_the_status_and_error_code_it_was_answered(self):
         # Card H2yhm0mk: the server fault behind a 422 says what the client really got, its error code with it
         refused = psycopg.OperationalError('connection failed: FATAL:  password authentication failed for user "postgres"')
-        with mock.patch.object(db_pg_interface, "ConnectionPool", side_effect=raiser(lambda: refused)):
+        with mock.patch.object(db_pg_interface, "JaaqlConnectionPool", side_effect=raiser(lambda: refused)):
             (status, _, data), reports = self.answers(lambda: self.post("/submit", {"query": "SELECT 1", "database": "reportv_refused"},
                                                                         application=None))
         self.assertEqual((422, 1033), (status, json.loads(data)["error_code"]))

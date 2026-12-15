@@ -14,8 +14,10 @@ postgresql://<superuser>:<password>@<host>:<port>/<database> and creates, then d
 jaaql_test_lifecycle_user and jaaql_test_lifecycle_other
 """
 import json
+import logging
 import os
 import queue
+import socket
 import threading
 import time
 import types
@@ -278,6 +280,61 @@ class TestCommitErrors(unittest.TestCase):
                          (type(statement_error), statement_error.error_code, statement_error.set, statement_error.descriptor["sqlstate"]))
         commit_error = self.translate(DeepJQ000("deep"), "_jaaql_procedure")
         self.assertEqual((UnhandledProcedureError, 1005, "JQ000"), (type(commit_error), commit_error.error_code, commit_error.descriptor["sqlstate"]))
+
+
+class TestReconnecting(unittest.TestCase):
+    """
+    A pool that lost its connections tries to make new ones at most POOL__reconnect_delay_most apart, where psycopg_pool waits twice as long
+    each time (1, 2, 4, 8, 16 s): after an outage of half a minute a worker went on answering 500 for up to 16 s once the database was back.
+    Its line for each failed attempt is printed once a minute per pool
+    """
+
+    def test_attempts_to_reconnect_are_never_further_apart_than_the_most(self):
+        attempt = db_pg_interface._ReconnectAttempt(timeout=300)
+        delays = []
+        for at in range(12):
+            attempt.update_delay(float(at))
+            delays.append(attempt.delay)
+        self.assertLessEqual(max(delays), db_pg_interface.POOL__reconnect_delay_most)
+        self.assertGreater(min(delays), 0)
+
+    def test_a_pool_whose_database_refuses_tries_again_at_that_pace(self):
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            port = unused.getsockname()[1]
+        tried = []
+
+        def refused(pool, *args, **kwargs):
+            tried.append(time.monotonic())
+            raise psycopg.OperationalError("connection refused")
+        with mock.patch.object(db_pg_interface, "POOL__reconnect_delay_most", 0.2), \
+                mock.patch.object(db_pg_interface.JaaqlConnectionPool, "_connect", refused):
+            pool = db_pg_interface.JaaqlConnectionPool("host=127.0.0.1 port=%d dbname=x user=x" % port, min_size=1, max_size=1, open=True)
+            try:
+                time.sleep(1.5)
+            finally:
+                pool.close()
+        # psycopg_pool's own backoff tries at 0 s and 1 s in that time
+        self.assertGreaterEqual(len(tried), 5, tried)
+        self.assertLess(max(b - a for a, b in zip(tried, tried[1:])), 0.5)
+
+    def test_every_pool_jaaql_makes_is_one(self):
+        with mock.patch.object(db_pg_interface.JaaqlConnectionPool, "_add_connection"):
+            pool = db_pg_interface.new_pool("host=127.0.0.1 port=1 dbname=x user=x")
+        pool.close()
+        self.assertIsInstance(pool, db_pg_interface.JaaqlConnectionPool)
+
+    def test_a_failed_attempt_is_said_once_a_minute_per_pool(self):
+        said = db_pg_interface._ReconnectLines()
+
+        def line(msg, *args):
+            return said.filter(logging.LogRecord("psycopg.pool", logging.WARNING, __file__, 0, msg, args, None))
+        failed = db_pg_interface.LOG__pool_connect_failed
+        self.assertEqual([True, False, False, True, True],
+                         [line(failed, "pool-1", "refused"), line(failed, "pool-1", "refused"), line(failed, "pool-1", "other"),
+                          line(failed, "pool-2", "refused"), line("discarding broken connection: %s", "c")])
+        with mock.patch.object(db_pg_interface.time, "monotonic", return_value=time.monotonic() + 61):
+            self.assertTrue(line(failed, "pool-1", "refused"))
 
 
 class TestStatementsThatMayEndTheTransaction(unittest.TestCase):

@@ -89,7 +89,7 @@ class TestConnectionString(unittest.TestCase):
         FakePool.made = []
         user = "jaaql_test_conninfo_user"
         try:
-            with mock.patch.object(db_pg_interface, "ConnectionPool", FakePool), mock.patch.object(db_pg_interface.threading, "Thread"):
+            with mock.patch.object(db_pg_interface, "JaaqlConnectionPool", FakePool), mock.patch.object(db_pg_interface.threading, "Thread"):
                 DBPGInterface(CONFIG, host, port, db_name, user, password=password)
         finally:
             DBPGInterface.HOST_POOLS.pop(user, None)

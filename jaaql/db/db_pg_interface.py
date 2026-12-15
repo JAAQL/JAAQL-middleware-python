@@ -1,3 +1,4 @@
+import logging
 import re
 import uuid
 
@@ -6,6 +7,7 @@ from psycopg import OperationalError
 from psycopg.conninfo import make_conninfo
 from psycopg.pq import TransactionStatus
 from psycopg_pool import ConnectionPool, PoolClosed
+from psycopg_pool.base import AttemptWithBackoff
 import queue
 from psycopg.errors import ProgrammingError, InvalidParameterValue, UndefinedFunction, InternalError
 import threading
@@ -30,6 +32,13 @@ PGCONN__min_conns = 1
 PGCONN__max_conns = 10
 
 TIMEOUT = 2.5
+
+# psycopg_pool waits twice as long before each new attempt to replace a lost connection (1, 2, 4, 8, 16 s, ...), so a worker whose
+# connections an outage of half a minute had taken went on answering 500 for up to 16 s once the database was back, while getconn gave up
+# after TIMEOUT. JAAQL's pools wait at most this long between attempts, and say a failed attempt at most once a minute per pool
+POOL__reconnect_delay_most = 1.0
+SECONDS__between_reconnect_lines = 60
+LOG__pool_connect_failed = "error connecting in %r: %s"
 
 # Upper bound on how long a request waits for the parallel auth verifier's verdict before failing
 # closed. Kept below the nginx proxy read timeout so the worker unwinds and returns its connection
@@ -113,6 +122,47 @@ class JaaqlPGConnection(psycopg.Connection):
             finally:
                 self._jaaql_flushing = False
         return super().cursor(*args, **kwargs)
+
+
+class _ReconnectAttempt(AttemptWithBackoff):
+    def update_delay(self, now: float) -> None:
+        super().update_delay(now)
+        self.delay = min(self.delay, POOL__reconnect_delay_most)
+
+
+class JaaqlConnectionPool(ConnectionPool):
+    """A ConnectionPool whose attempts to replace a lost connection are never more than POOL__reconnect_delay_most apart"""
+
+    def _add_connection(self, attempt, growing: bool = False) -> None:
+        super()._add_connection(attempt if attempt is not None else _ReconnectAttempt(timeout=self.reconnect_timeout), growing=growing)
+
+
+class _ReconnectLines(logging.Filter):
+    """psycopg_pool's line for each failed attempt to connect, now about once a second while the database is down: once a minute per pool"""
+
+    def __init__(self):
+        super().__init__()
+        self.said = {}
+        self.lock = threading.Lock()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.msg != LOG__pool_connect_failed or not record.args:
+            return True
+        now = time.monotonic()
+        with self.lock:
+            last = self.said.get(record.args[0])
+            if last is not None and now - last < SECONDS__between_reconnect_lines:
+                return False
+            self.said[record.args[0]] = now
+        return True
+
+
+logging.getLogger("psycopg.pool").addFilter(_ReconnectLines())
+
+
+def new_pool(conn_str: str) -> ConnectionPool:
+    return JaaqlConnectionPool(conn_str, min_size=PGCONN__min_conns, max_size=PGCONN__max_conns, max_lifetime=60 * 30,
+                               connection_class=JaaqlPGConnection)
 
 
 def await_verdict(wait_hook: queue.Queue):
@@ -337,8 +387,7 @@ class DBPGInterface(DBInterface):
                 self.conn_str = conn_str
 
                 if self.db_name not in user_pool:
-                    the_pool = ConnectionPool(conn_str, min_size=PGCONN__min_conns, max_size=PGCONN__max_conns, max_lifetime=60 * 30,
-                                              connection_class=JaaqlPGConnection)
+                    the_pool = new_pool(conn_str)
                     # Proves the database can be reached, then gives the connection back (it was kept checked out for good)
                     the_pool.putconn(the_pool.getconn(timeout=TIMEOUT))
                     user_pool[self.db_name] = the_pool
@@ -392,9 +441,7 @@ class DBPGInterface(DBInterface):
 
     def get_pool(self):
         if self.db_name not in DBPGInterface.HOST_POOLS[self.username]:
-            DBPGInterface.HOST_POOLS[self.username][self.db_name] = ConnectionPool(self.conn_str, min_size=PGCONN__min_conns,
-                                                                                   max_size=PGCONN__max_conns, max_lifetime=60 * 30,
-                                                                                   connection_class=JaaqlPGConnection)
+            DBPGInterface.HOST_POOLS[self.username][self.db_name] = new_pool(self.conn_str)
         return DBPGInterface.HOST_POOLS[self.username][self.db_name]
 
     def get_conn(self, retry_closed_pool: bool = True):
@@ -403,9 +450,7 @@ class DBPGInterface(DBInterface):
         except PoolClosed as ex:
             # Jaaql has likely been reinstalled, this pool has been forcibly closed
             if retry_closed_pool:
-                DBPGInterface.HOST_POOLS[self.username][self.db_name] = ConnectionPool(self.conn_str, min_size=PGCONN__min_conns,
-                                                                                       max_size=PGCONN__max_conns, max_lifetime=60 * 30,
-                                                                                       connection_class=JaaqlPGConnection)
+                DBPGInterface.HOST_POOLS[self.username][self.db_name] = new_pool(self.conn_str)
                 conn = self.get_conn(retry_closed_pool=False)
                 if not conn:
                     raise ex

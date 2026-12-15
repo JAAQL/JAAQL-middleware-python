@@ -611,7 +611,7 @@ class TestServerFaultsAnsweredAsClientErrors(ServerErrorCase):
 
     def test_a_pool_that_cannot_be_made_is_reported(self):
         refused = psycopg.OperationalError('connection failed: FATAL:  password authentication failed for user "postgres"')
-        with mock.patch.object(db_pg_interface, "ConnectionPool", side_effect=raiser(lambda: refused)):
+        with mock.patch.object(db_pg_interface, "JaaqlConnectionPool", side_effect=raiser(lambda: refused)):
             (status, _, data), reports = self.answers(lambda: self.post("/submit", {"query": "SELECT 1", "database": "err500_refused"},
                                                                         application=None))
         self.assertEqual(422, status)
@@ -623,7 +623,7 @@ class TestServerFaultsAnsweredAsClientErrors(ServerErrorCase):
 
     def test_a_missing_database_is_not_reported(self):
         missing = PoolTimeout("couldn't get a connection after 2.50 sec")
-        with mock.patch.object(db_pg_interface, "ConnectionPool", side_effect=raiser(lambda: missing)):
+        with mock.patch.object(db_pg_interface, "JaaqlConnectionPool", side_effect=raiser(lambda: missing)):
             (status, _, _), reports = self.answers(lambda: self.post("/submit", {"query": "SELECT 1", "database": "err500_missing"},
                                                                      application=None))
         self.assertEqual((460, []), (status, reports))
