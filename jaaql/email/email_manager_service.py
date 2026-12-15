@@ -19,7 +19,7 @@ from jaaql.utilities.bootstrap_secrets import get_or_seed_vault_secret
 from monitor.main import HEADER__security_bypass
 from jaaql.utilities.utils_no_project_imports import check_allowable_file_path, time_delta_ms
 from email.utils import formatdate, make_msgid, formataddr
-from smtplib import SMTP, SMTPException, SMTPAuthenticationError
+from smtplib import SMTP, SMTPException, SMTPAuthenticationError, SMTPRecipientsRefused
 import base64
 from base64 import urlsafe_b64encode as b64e
 from typing import Union, List
@@ -54,6 +54,12 @@ ERR__email_service_key = "The email service takes a message only with the box's 
 ERR__attachment_timeout = "Could not send email! Attachment took too long to render!"
 ERR__attachment_timeout_render = "Could not send email! Attachment timed out whilst rendering!"
 ERR__attachment_error = "Could not send email! Attachment rendering received error: '%s'"
+# mail_service.log names no recipient: a refused one by the count, an SMTP server's reply without anything shaped like an e-mail address
+ERR__recipient_invalid = "A recipient's e-mail address for dispatcher '%s' has no @"
+LINE__whitelist_refused = ("%d of the e-mail's %d recipients refused by the whitelist (JAAQL_USE_EMAIL_WHITELIST) of dispatcher '%s': it is "
+                           "not sent to them")
+REGEX__email_address = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+EMAIL__shown = "<e-mail address>"
 
 PROTOCOL__imap = "imap"
 PROTOCOL__smtp = "smtp"
@@ -107,6 +113,23 @@ QUERY__mark_rendered_document_completed_with_error = "UPDATE document_request SE
 
 
 CHROME_DEBUGGING = False
+
+
+def smtp_failure(ex: SMTPException) -> str:
+    """
+    An SMTP failure as mail_service.log shows it: its kind, the server's reply code and its text, without the recipients' addresses, which
+    SMTPRecipientsRefused names one by one and a server's reply can quote
+    """
+    if isinstance(ex, SMTPRecipientsRefused):
+        codes = sorted({str(answer[0]) for answer in ex.recipients.values() if isinstance(answer, tuple) and answer})
+        count = len(ex.recipients)
+        return "SMTPRecipientsRefused: the server refused %d recipient%s (SMTP %s)" % (count, "" if count == 1 else "s",
+                                                                                       ", ".join(codes) or "no code")
+    code, reply = getattr(ex, "smtp_code", None), getattr(ex, "smtp_error", None)
+    if isinstance(reply, bytes):
+        reply = reply.decode("utf-8", "replace")
+    text = str(reply) if reply is not None else str(ex)
+    return type(ex).__name__ + (" (SMTP %s)" % code if code is not None else "") + ": " + REGEX__email_address.sub(EMAIL__shown, text)
 
 
 class DrivenChrome:
@@ -1037,9 +1060,10 @@ class EmailManagerService:
         if whitelist is not None and whitelist != "" and os.environ.get("JAAQL_USE_EMAIL_WHITELIST") == "TRUE":
             send_to = []
             send_recipients = []
+            refused = 0
             for to, recipient in zip(email.to, email.recipient_names):
                 if "@" not in to:
-                    raise Exception("Email address '%s' was invalid" % to)
+                    raise Exception(ERR__recipient_invalid % dispatcher_key)
                 start_len = len(send_to)
 
                 for check in whitelist.split(","):
@@ -1061,7 +1085,9 @@ class EmailManagerService:
                             break
 
                 if len(send_to) == start_len:
-                    print("Address '%s' rejected by whitelist for account '%s'" % (to, dispatcher_key), file=sys.stderr)
+                    refused += 1
+            if refused:
+                print(LINE__whitelist_refused % (refused, len(email.to), dispatcher_key), file=sys.stderr)
 
         if len(send_to) == 0:
             return
@@ -1122,7 +1148,7 @@ class EmailManagerService:
                     except SMTPAuthenticationError as ex:
                         raise ex  # Caught in outer loop, we want to break free
                     except SMTPException as ex:
-                        print("Issue sending email " + str(ex), file=sys.stderr)
+                        print("Issue sending email for dispatcher '%s': %s" % (dispatcher_key, smtp_failure(ex)), file=sys.stderr)
 
             except SMTPAuthenticationError:
                 queue.put(email)

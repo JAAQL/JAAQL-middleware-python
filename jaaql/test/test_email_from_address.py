@@ -240,7 +240,39 @@ class TestEnvelope(unittest.TestCase):
         self.assertEqual(FROM_ADDRESS, from_addr)
         self.assertEqual(["ann@example.com", "bob+test@elsewhere.org"], to_addrs)
         self.assertEqual("ann@example.com, bob+test@elsewhere.org", message[email_manager_service.EMAIL__to])
-        self.assertIn("'carl@elsewhere.org' rejected by whitelist", err.getvalue())
+        # mail_service.log says a recipient was refused, how many and by which dispatcher, never the address
+        self.assertIn("1 of the e-mail's 3 recipients refused by the whitelist (JAAQL_USE_EMAIL_WHITELIST) of dispatcher '%s'" % DISPATCHER_KEY,
+                      err.getvalue())
+        self.assertNotIn("carl", err.getvalue())
+
+    def test_an_smtp_failure_is_logged_without_the_recipients(self):
+        refused = smtplib.SMTPRecipientsRefused({"carl@elsewhere.org": (550, b"5.1.1 <carl@elsewhere.org>: Recipient address rejected"),
+                                                 "dora@elsewhere.org": (550, b"5.1.1 <dora@elsewhere.org>: no such user")})
+        self.assertEqual("SMTPRecipientsRefused: the server refused 2 recipients (SMTP 550)", email_manager_service.smtp_failure(refused))
+        data = smtplib.SMTPDataError(554, b"5.7.1 <carl@elsewhere.org>: Relay access denied")
+        self.assertEqual("SMTPDataError (SMTP 554): 5.7.1 <<e-mail address>>: Relay access denied", email_manager_service.smtp_failure(data))
+        gone = smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+        self.assertEqual("SMTPServerDisconnected: Connection unexpectedly closed", email_manager_service.smtp_failure(gone))
+        # Logged by the dispatcher's thread as it sends
+        service = a_service()
+        waiting = Queue()
+        waiting.put(an_email(to=["carl@elsewhere.org"], recipient_names=["Carl"]))
+        service.dispatchers = {DISPATCHER_KEY: (dispatcher(SERVICE_LOGIN), waiting)}
+        sent = []
+
+        def send(*_):
+            sent.append(1)
+            service.dispatchers.pop(DISPATCHER_KEY)
+            raise refused
+        with mock.patch.object(service, "is_connected", return_value=True), \
+                mock.patch.object(service, "send_email_with_connection", side_effect=send), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            service.dispatcher_thread(DISPATCHER_KEY, dispatcher(SERVICE_LOGIN))
+        self.assertEqual([1], sent)
+        self.assertIn("Issue sending email for dispatcher '%s': SMTPRecipientsRefused: the server refused 2 recipients (SMTP 550)"
+                      % DISPATCHER_KEY, err.getvalue())
+        self.assertNotIn("carl", err.getvalue())
+        self.assertNotIn("dora", err.getvalue())
 
     def test_outside_gunicorn_the_email_is_printed_with_its_sender(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
