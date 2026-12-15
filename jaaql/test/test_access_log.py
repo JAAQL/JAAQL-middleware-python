@@ -5,7 +5,8 @@ field, and every other line exactly as before. The addresses: Keycloak's sign-in
 whose action-token?key= is a JWT holding the person's Keycloak id and, for a verify-e-mail link, their e-mail address), its end-session
 request (.../protocol/openid-connect/logout, with the person's ID token as id_token_hint), JAAQL's /oidc/logout (a caller's id_token_hint),
 Keycloak's admin API (.../admin/realms/..., whose user lookup takes the e-mail address as ?username=), JAAQL's /documents and
-/rendered_documents (document_id), and any address whose query string has oauth_token= or BS_document_id=: the page JAAQL's own browser
+/rendered_documents (document_id), JAAQL's /exchange-auth-code (response, the identity server's signed sign-in response) and
+/oidc/post-logout (state, a JWT), and any address whose query string has oauth_token= or BS_document_id=: the page JAAQL's own browser
 renders a document from, which every request of that page names in its Referer, and whose address held the requester's session token up to
 JAAQL 5.3.39. Method, path, protocol, status, size, timing and every other field stay.
 
@@ -45,6 +46,8 @@ HINT = "eyJhbGciOiJSUzI1NiJ9.eyJlbWFpbCI6InZmdi5oaW50QGV4YW1wbGUudGVzdCJ9.aGludA
 ADDRESS = "vfv.lookup%40example.test"
 DOCUMENT_ID = "b47dc954-d608-4e1b-8a8c-d8b754ee554b"
 SESSION_TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJhY2NvdW50X2lkIjoic3BlX3Rlc3QifQ.c2Vzc2lvbg"
+SIGN_IN_RESPONSE = "eyJhbGciOiJSUzI1NiJ9.eyJzaWQiOiJ2ZnYtc2lnbi1pbi1zaWQifQ.cmVzcG9uc2U"
+LOGOUT_STATE = "eyJhbGciOiJIUzI1NiJ9.eyJzdGF0ZSI6InZmdi1sb2dvdXQifQ.c3RhdGU"
 # (request line, request line as logged): a private address loses its query string, whatever it holds; any other keeps it
 REQUESTS = [
     ("GET /realms/R/login-actions/action-token?key=%s&client_id=account&tab_id=t1 HTTP/1.1" % KEY,
@@ -74,8 +77,9 @@ REQUESTS = [
     ("GET /documents.html?page=2 HTTP/1.1", "GET /documents.html?page=2 HTTP/1.1"),
     ("GET /my_documents?x=1 HTTP/1.1", "GET /my_documents?x=1 HTTP/1.1"),
     ("GET /index.html?not_oauth_token=1&xBS_document_id=2 HTTP/1.1", "GET /index.html?not_oauth_token=1&xBS_document_id=2 HTTP/1.1"),
-    ("GET /api/exchange-auth-code?response=eyJ.a.b HTTP/1.1", "GET /api/exchange-auth-code?response=eyJ.a.b HTTP/1.1"),
-    ("GET /api/oidc/post-logout?state=s1 HTTP/1.1", "GET /api/oidc/post-logout?state=s1 HTTP/1.1"),
+    ("GET /api/exchange-auth-code?response=%s HTTP/1.1" % SIGN_IN_RESPONSE, "GET /api/exchange-auth-code HTTP/1.1"),
+    ("GET /api/oidc/post-logout?state=%s HTTP/1.1" % LOGOUT_STATE, "GET /api/oidc/post-logout HTTP/1.1"),
+    ("GET /api/oidc-redirect-url?application=a&tenant=default HTTP/1.1", "GET /api/oidc-redirect-url?application=a&tenant=default HTTP/1.1"),
     ("GET /index.html?a=1&b=2 HTTP/1.1", "GET /index.html?a=1&b=2 HTTP/1.1"),
 ]
 # (Referer sent, Referer as logged; None = no Referer header)
@@ -89,10 +93,11 @@ REFERERS = [
      "https://identity.test/realms/R/protocol/openid-connect/logout"),
     ("http://app.test/realms/R/login-actions/required-action#x", "http://app.test/realms/R/login-actions/required-action"),
     ("http://app.test/realms/R/login-actions/required-action", "http://app.test/realms/R/login-actions/required-action"),
+    ("https://lesbij.example/api/oidc/post-logout?state=%s" % LOGOUT_STATE, "https://lesbij.example/api/oidc/post-logout"),
     ("http://app.test/pupils.html?id=7", "http://app.test/pupils.html?id=7"),
     (None, "-"),
 ]
-SECRETS = (KEY, HINT, ADDRESS, "vfv.lookup@example.test", DOCUMENT_ID, SESSION_TOKEN)
+SECRETS = (KEY, HINT, ADDRESS, "vfv.lookup@example.test", DOCUMENT_ID, SESSION_TOKEN, SIGN_IN_RESPONSE, LOGOUT_STATE)
 # The Referers written as they were sent
 REFERERS_AS_EVER = [(sent, logged) for sent, logged in REFERERS if (sent or "-") == logged]
 
@@ -174,8 +179,8 @@ class TestGunicornAccessLog(unittest.TestCase):
     def test_a_referer_naming_a_private_address_is_written_without_its_query_string(self):
         for sent, logged in REFERERS:
             with self.subTest(referer=sent and sent[:60]):
-                line = self.log_line(self.config.AccessLogger, "GET /exchange-auth-code?response=eyJ.a.b HTTP/1.0", referer=sent)
-                self.assertTrue(line.endswith('"GET /exchange-auth-code?response=eyJ.a.b HTTP/1.0" 302 64 "%s" "3ms"' % logged), line)
+                line = self.log_line(self.config.AccessLogger, "GET /oidc-redirect-url?application=a HTTP/1.0", referer=sent)
+                self.assertTrue(line.endswith('"GET /oidc-redirect-url?application=a HTTP/1.0" 302 64 "%s" "3ms"' % logged), line)
 
     def test_every_other_line_is_gunicorn_s_own(self):
         # But for the time, which each line takes when it is written: two lines a moment apart may straddle a second

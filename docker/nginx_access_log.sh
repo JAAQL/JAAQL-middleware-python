@@ -17,10 +17,14 @@
 #                                           identity server's nginx, never an application box's: listed so that both lists are the same)
 #   .../documents, .../rendered_documents   JAAQL's document routes (/api/documents, /api/rendered_documents), whose document_id names a
 #                                           rendered document (invoices, reports of pupils)
+#   .../exchange-auth-code                  JAAQL's sign-in route (/api/exchange-auth-code), whose response= is the identity server's signed
+#                                           sign-in response (a JWT holding its session id)
+#   .../oidc/post-logout                    JAAQL's sign-out return (/api/oidc/post-logout), whose state= is a JWT of the sign-out
 #   any address whose query string has      the page JAAQL's own browser renders a document from: BS_document_id is the document's id, and
 #   oauth_token= or BS_document_id=         up to JAAQL 5.3.39 oauth_token was the requester's working session token. Every request the
-#                                           page makes names that address in its Referer (the page's own origin gets the whole address)
-# The identity server's list has the first four: no document address reaches it.
+#                                           page makes names that address in its Referer (the page's own origin gets the whole address,
+#                                           unless the site sends Referrer-Policy: strict-origin, as BATON's do from microcompiler 1.20.90)
+# The identity server's list has the first four: no document address, and no other route of JAAQL's own, reaches it.
 # Such a line keeps its method, path, protocol, status, size, time and every other field; the Referer field of a request made from such
 # a page keeps the page's address without its query string. Keycloak's pages send Referrer-Policy: no-referrer, so a browser sends no
 # Referer from them today; the Referer map does not rely on that realm setting.
@@ -33,12 +37,12 @@ MAP_FILE="$2"
 cat > "$MAP_FILE" <<'EOF'
 map $request $jaaql_access_log_request {
     default $request;
-    "~^(?<jaaql_private_request>\S+ (?:[^?\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/admin/realms/)[^?\s]*|[^?\s]*/(?:rendered_)?documents|[^?\s]*(?=\?(?:\S*&)?(?:oauth_token|BS_document_id)=)))\?.*?(?<jaaql_private_protocol>(?: HTTP/[0-9.]+)?)$" "$jaaql_private_request$jaaql_private_protocol";
+    "~^(?<jaaql_private_request>\S+ (?:[^?\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/oidc/post-logout|/exchange-auth-code|/admin/realms/)[^?\s]*|[^?\s]*/(?:rendered_)?documents|[^?\s]*(?=\?(?:\S*&)?(?:oauth_token|BS_document_id)=)))\?.*?(?<jaaql_private_protocol>(?: HTTP/[0-9.]+)?)$" "$jaaql_private_request$jaaql_private_protocol";
 }
 map $http_referer $jaaql_access_log_referer {
     default $http_referer;
     "" "-";
-    "~^(?<jaaql_private_referer>(?:[^?#\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/admin/realms/)[^?#\s]*|[^?#\s]*/(?:rendered_)?documents|[^?#\s]*(?=\?(?:[^#\s]*&)?(?:oauth_token|BS_document_id)=)))[?#]" "$jaaql_private_referer";
+    "~^(?<jaaql_private_referer>(?:[^?#\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/oidc/post-logout|/exchange-auth-code|/admin/realms/)[^?#\s]*|[^?#\s]*/(?:rendered_)?documents|[^?#\s]*(?=\?(?:[^#\s]*&)?(?:oauth_token|BS_document_id)=)))[?#]" "$jaaql_private_referer";
 }
 EOF
 sed -i 's/"\$request"/"$jaaql_access_log_request"/; s/"\$http_referer"/"$jaaql_access_log_referer"/' "$NGINX_CONF"

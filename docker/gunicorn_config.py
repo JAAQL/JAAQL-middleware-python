@@ -14,10 +14,12 @@ has_checked_for_install = False
 
 # The addresses whose query string carries a key, a token, a person's e-mail address or a rendered document's id, the list nginx's access log
 # leaves out as well (docker/nginx_access_log.sh): Keycloak's sign-in pages and e-mail action links, its end-session request, JAAQL's
-# /oidc/logout (whose id_token_hint a caller may supply), Keycloak's admin API, JAAQL's /documents and /rendered_documents (document_id), and
+# /oidc/logout (whose id_token_hint a caller may supply), /oidc/post-logout (state, a JWT) and /exchange-auth-code (response, the identity
+# server's signed sign-in response), Keycloak's admin API, JAAQL's /documents and /rendered_documents (document_id), and
 # any address whose query string has oauth_token= or BS_document_id=: the page JAAQL's own browser renders a document from, which every
 # request of that page names in its Referer
-_PRIVATE_PATH = r"(?:[^?#\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/admin/realms/)[^?#\s]*|[^?#\s]*/(?:rendered_)?documents" \
+_PRIVATE_PATH = r"(?:[^?#\s]*(?:/login-actions/|/protocol/openid-connect/logout|/oidc/logout|/oidc/post-logout|/exchange-auth-code" \
+                r"|/admin/realms/)[^?#\s]*|[^?#\s]*/(?:rendered_)?documents" \
                 r"|[^?#\s]*(?=\?(?:[^#\s]*&)?(?:oauth_token|BS_document_id)=))"
 _PRIVATE_REQUEST = re.compile(r"^(\S+ " + _PRIVATE_PATH + r")\?.*?((?: HTTP/[0-9.]+)?)$")
 _PRIVATE_URL = re.compile(r"^(" + _PRIVATE_PATH + r")[?#]")
