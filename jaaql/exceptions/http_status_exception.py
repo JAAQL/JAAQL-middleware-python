@@ -69,6 +69,9 @@ ATTR__database_error = "jaaql_database_error"
 # Set to True on the error a request is answered with when its connection was lost after its SQL may have committed (a COMMIT lost in
 # flight, a connection gone after the request's own COMMIT): the outcome is unknown, whoever wrote the SQL, which is the server's to answer for
 ATTR__outcome_unknown = "jaaql_outcome_unknown"
+# Set to True on the answer of a request that waited for the parallel verifier when the verifier could not check the session (a failure it
+# reported once itself): the request answers 503 and reports nothing of its own
+ATTR__reported_by_the_verifier = "jaaql_reported_by_the_verifier"
 
 
 def outcome_unknown(ex):

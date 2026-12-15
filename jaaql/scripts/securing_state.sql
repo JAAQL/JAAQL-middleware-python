@@ -4,10 +4,9 @@
 -- What securing keeps from one start of the box to the next: secured_by, the JAAQL version that last secured this database, so that the
 -- rights the first start of a new version takes away (an install, an upgrade from before 5.3.38) are told as the one-time clean-up they
 -- are; and closed_since, since when the box is closed, so that a box restarted, rebooted or rebuilt while closed still says once that it
--- is open again. One row, nothing of a person. jaaql owns the table and no other role may read or write it.
+-- is open again. One row, nothing of a person. jaaql owns the table and no other role may read or write it: a right on it any other
+-- role holds is taken away by securing itself (jaaql/scripts/secure_jaaql_rights.sql, (5)).
 DO $jaaql_securing_state$
-DECLARE
-	r record;
 BEGIN
 	IF to_regclass('public.securing_state') IS NULL THEN
 		CREATE TABLE public.securing_state (
@@ -20,14 +19,6 @@ BEGIN
 	IF (SELECT relowner FROM pg_class WHERE oid = 'public.securing_state'::regclass) <> 'jaaql'::regrole THEN
 		ALTER TABLE public.securing_state OWNER TO jaaql;
 	END IF;
-	FOR r IN SELECT DISTINCT a.grantee FROM pg_class c, aclexplode(c.relacl) a
-		WHERE c.oid = 'public.securing_state'::regclass AND a.grantee <> c.relowner LOOP
-		IF r.grantee = 0 THEN
-			REVOKE ALL ON public.securing_state FROM PUBLIC;
-		ELSE
-			EXECUTE 'REVOKE ALL ON public.securing_state FROM ' || r.grantee::regrole::text;
-		END IF;
-	END LOOP;
 	IF NOT EXISTS (SELECT FROM public.securing_state) THEN
 		INSERT INTO public.securing_state (only_row) VALUES (true);
 	END IF;

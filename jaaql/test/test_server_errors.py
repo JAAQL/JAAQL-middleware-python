@@ -1224,8 +1224,11 @@ class TestTheVerifier(ServerErrorCase):
         decoded = {"account_id": ACCOUNT, "username": "someone@example.com", "ip_address": "127.0.0.1", "password": None, "remember_me": False}
         with mock.patch.object(model.crypt_utils, "jwt_decode", return_value=decoded):
             verdicts = self.verify(lambda token, ip_address: self.model.verify_auth_token(token, ip_address))
+        # The token check's query could not be run: the session cannot be checked (ended_sessions.SessionsUnavailable), 503 and never
+        # PostgreSQL's text, reported once by the verifier
         self.assertEqual(False, verdicts[0][0])
-        self.assertEqual(500, verdicts[0][2])
+        self.assertEqual(503, verdicts[0][2])
+        self.assertEqual(ended_sessions.ERR__sessions_unavailable, verdicts[0][1])
         body = self.report()
         self.assertServerContract(body)
         self.assertEqual(PUBLIC_URL + " (auth-verification)", body["location"])
@@ -1235,18 +1238,21 @@ class TestTheVerifier(ServerErrorCase):
         line = line_of(ended_sessions.session_account, "execute_supplied_statement_singleton")
         self.assertEqual(["jaaql/mvc/ended_sessions.py", line], [body["source_file"], body["file_line_number"]])
         trace = body["stacktrace"]
-        self.assertIn("\nAnswered: 422 (error_code 1033) to the requests waiting for this verification\n", trace)
+        self.assertIn("\nAnswered: 503 to the requests waiting for this verification\n", trace)
         self.assertIn("\nBackground: auth-verification on " + PUBLIC_URL + "\n", trace)
         self.assertNotIn("someone@example.com", trace)
         self.stub.reset()
 
-        # The requests that were waiting for that verdict answer 422 as before and report nothing of their own
+        # The requests that were waiting for that verdict answer 503, temporarily unavailable (until 5.3.41 422 with PostgreSQL's text), and
+        # report nothing of their own
         self.model.verdict = verdicts[0]
         with self.interface(RaisingInterface()):
             for _ in range(3):
                 (status, _, data), reports = self.answers(lambda: self.submit(bypass=False))
-                self.assertEqual((422, []), (status, reports))
-                self.assertEqual((1033, verdicts[0][1]), (json.loads(data)["error_code"], json.loads(data)["message"]))
+                self.assertEqual((503, []), (status, reports))
+                text = data.decode("utf-8") if isinstance(data, bytes) else str(data)
+                self.assertIn(ended_sessions.ERR__sessions_unavailable, text)
+                self.assertNotIn("administrator command", text)
 
     def test_each_verification_notes_faults_of_its_own(self):
         # The second verification fails with no fault of its own: its report is its failure, never the first one's fault again

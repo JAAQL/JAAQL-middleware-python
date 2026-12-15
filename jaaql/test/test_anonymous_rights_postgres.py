@@ -326,7 +326,7 @@ class TestUpgradeOfJaaqlDatabase(JaaqlDatabaseCase):
             with mock.patch.object(model, "take_away", lambda cursor, rule: take_away(cursor, rule, passes=0)):
                 with self.assertRaises(JaaqlDatabaseUnsecured) as caught:
                     self.secure()
-            self.assertIn("rights in database jaaql are left", str(caught.exception))
+            self.assertIn("rights are still in place in database jaaql", str(caught.exception))
             self.assertTrue(any("the anonymous account is a member of registered (granted by %s)" % self.user in line
                                 for line in caught.exception.lines()), caught.exception.lines())
             self.assertTrue(self.member(db, self.anonymous, "registered"))

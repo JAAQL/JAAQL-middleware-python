@@ -76,7 +76,7 @@ from jaaql.mvc.jaaql_database_rights import SecuringState, jaaql_database_guard,
     ERR__jaaql_database_closed, SENTINEL__closed_source, SENTINEL__opened_source, FILE__secure_jaaql_rights, JaaqlDatabaseUnsecured, \
     SecuringFailed, FunctionInTheWay, AttemptOverlapped, SQLSTATE__lock_not_available, read_rule, prepare_functions, take_away, taken_text, reason_of, to_container_output, \
     report_to_sentinel, moment, duration, SharedFlag, Secured, FILE__securing_state, QUERY__securing_state, QUERY__securing_done, \
-    QUERY__keep_closed_since, LINE__closed_not_kept, ENVIRON__log_to_output, taken_from, taken_summary
+    QUERY__keep_closed_since, LINE__closed_not_kept, ENVIRON__log_to_output, taken_from, taken_summary, LINE__kept_open, loggable, is_lock_wait
 
 PREPARE__concurrency = 6
 
@@ -916,6 +916,9 @@ class JAAQLModel(BaseJAAQLModel):
         # away in it is the one-time clean-up, told in one line. Shared as the state, so every securing of this start tells it so
         self.first_start_on_version = SharedFlag(False)
         self.securing_retries = False
+        # An open box whose securing gave up behind another session's lock: it stays open, and this process tries again (_keep_open_and_retry)
+        self.securing_pending = False
+        self.securing_pending_retries = False
 
     def redeploy(self, connection: DBInterface):
         raise HttpStatusException("Not yet implemented", response_code=HTTPStatus.NOT_IMPLEMENTED)
@@ -2103,12 +2106,16 @@ WHERE
         return attributes
 
     def _end_oidc_application_session(self, response: JAAQLResponse, session_token: str = None):
-        # Ends the session of the session cookie on the server (jaaql/mvc/ended_sessions.py), so that a copy of it is refused from now on, and
-        # deletes the session cookie and the kept ID token, each under the Path it was set with (the session cookie's is /api in the
-        # container): a deletion without one is filed under the folder of the request, /api/oidc, and leaves the cookie
-        self.end_sessions(session_token)
+        # Deletes the session cookie and the kept ID token, each under the Path it was set with (the session cookie's is /api in the
+        # container): a deletion without one is filed under the folder of the request, /api/oidc, and leaves the cookie; and ends the session
+        # of the session cookie on the server (jaaql/mvc/ended_sessions.py), so that a copy of it is refused from now on. Should the server
+        # not be able to note that, the browser is signed out all the same and the sign-out goes on to the identity provider: the log says so
         response.delete_cookie(COOKIE_JAAQL_AUTH, self.is_https, path=get_cookie_attrs(self.vigilant_sessions, False, self.is_container)[COOKIE_ATTR_PATH])
         response.delete_cookie(COOKIE_OIDC_ID_TOKEN, self.is_https, path=self._oidc_logout_path())
+        try:
+            self.end_sessions(session_token)
+        except ended_sessions.SessionsUnavailable as ex:
+            print(loggable(ended_sessions.LINE__sign_out_not_kept % ended_sessions.first_line(ex.__cause__ or ex)), flush=True)
 
     def _oidc_id_token_cookie_attrs(self):
         # The ID token of a login through the identity provider, which tells it at sign-out which session to end, so that it ends it
@@ -2502,7 +2509,8 @@ WHERE
                 except Exception as ex:
                     raise SecuringFailed("reading the rights to take away (" + FILE__secure_jaaql_rights + ")", ex) from ex
             if left:
-                raise JaaqlDatabaseUnsecured(left, failures)
+                # What this attempt took away is rolled back with the rest: counted, so the log says how many rights are still in place
+                raise JaaqlDatabaseUnsecured(left, failures, taken)
             with _raw_cursor(conn) as cursor:
                 cursor.execute(QUERY__securing_done, {"version": VERSION})
             interface.commit(conn)
@@ -2542,8 +2550,14 @@ WHERE
         except AttemptOverlapped:
             return state.get()
         except Exception as ex:
+            if state.get() and is_lock_wait(ex):
+                # An open box was secured and read back before: a wait behind another session does not close it. It says so, keeps its
+                # state, and this worker tries again
+                self._keep_open_and_retry(when, attempt, ex)
+                return True
             self._report_closed(when, attempt, ex, sequence[0] if sequence else state.next_sequence())
             return False
+        self.securing_pending = False
         opened = state.opened(sequence[0] if sequence else state.next_sequence())
         if opened is None:
             # A later attempt's outcome stands
@@ -2576,10 +2590,39 @@ WHERE
 
     def _say(self, lines: list, log_only: list = ()):
         # Into gunicorn.log, and into the container's own output (docker logs, the journal) where the box keeps it; log_only, before them,
-        # into gunicorn.log only
-        print("\n".join(list(log_only) + lines), flush=True)
+        # into gunicorn.log only. Each line as one line, whatever the names in it hold (loggable)
+        lines = [loggable(line) for line in lines]
+        print("\n".join([loggable(line) for line in log_only] + lines), flush=True)
         if self.is_container:
             to_container_output(lines)
+
+    def _keep_open_and_retry(self, when: str, attempt: int, ex: Exception):
+        # A securing of an open box that gave up behind another session's lock: the box stays open, the log says so, and this worker tries
+        # again after each wait of SECURE__retry_seconds, the last repeated, until an attempt (its own or another process's) finishes. One
+        # that finds a right it cannot take away closes the box as any attempt does, and the workers' loop of a closed box takes over
+        message = str(ex).strip().splitlines()[0] if str(ex).strip() else type(ex).__name__
+        self._say([LINE__kept_open % (when, attempt, SECURE__lock_timeout, message, SECURE__retry_seconds[0])])
+        self.securing_pending = True
+        if getattr(self, "securing_pending_retries", False):
+            return
+        self.securing_pending_retries = True
+
+        def retry():
+            waits = 0
+            try:
+                while getattr(self, "securing_pending", False) and self.jaaql_database_secured.get():
+                    wait = SECURE__retry_seconds[min(waits, len(SECURE__retry_seconds) - 1)]
+                    time.sleep(wait)
+                    waits += 1
+                    if not self.jaaql_database_secured.get():
+                        break
+                    self.try_to_secure_jaaql_database("retry by worker %d after a wait" % os.getpid(), gap=wait * 0.9)
+            finally:
+                self.securing_pending_retries = False
+            if not self.jaaql_database_secured.get():
+                self.keep_jaaql_database_secured()
+
+        threading.Thread(target=retry, daemon=True).start()
 
     def keep_closed_since(self, closed_since: float):
         # Since when the box is closed, into database jaaql (jaaql/scripts/securing_state.sql), so that a box restarted, rebooted or rebuilt
@@ -2606,7 +2649,7 @@ WHERE
             finally:
                 interface.put_conn(conn)
         except Exception as ex:
-            print(LINE__closed_not_kept % slow_queries.loggable(ex).strip().split("\n")[0], flush=True)
+            print(loggable(LINE__closed_not_kept % slow_queries.loggable(ex).strip().split("\n")[0]), flush=True)
 
     def _report_closed(self, when: str, attempt: int, ex: Exception, sequence: int):
         reason, summary, findings_lines = reason_of(ex)
@@ -2970,6 +3013,11 @@ WHERE
                     complete.put((True, None, None))
                 except UserUnauthorized as ex:
                     complete.put((False, ex.message, ex.response_code))
+                except ended_sessions.SessionsUnavailable as ex:
+                    # Whether the session was signed out cannot be read: every request waiting for it is answered 503 (temporarily
+                    # unavailable, never PostgreSQL's text), and it is reported once, here, as any failure of the verifier
+                    complete.put((False, ex.message, HTTPStatus.SERVICE_UNAVAILABLE))
+                    server_errors.background_failed(ex, server_errors.ANSWERED__sessions_unavailable)
                 except Exception as ex:
                     complete.put((False, str(ex), 500))
                     # Reported once, here, rather than by every request waiting for the verdict
@@ -3076,9 +3124,15 @@ WHERE
 
     def logout_cookie(self, response: JAAQLResponse, *session_tokens):
         # The session of the token it was sent with (the cookie, or the Authentication-Token header) ends on the server too, not only in this
-        # browser: a copy of it taken before is refused from now on
-        self.end_sessions(*session_tokens)
+        # browser: a copy of it taken before is refused from now on. The cookie is deleted whatever happens on the server: when the session
+        # cannot be noted as ended there, the answer is 503 (temporarily unavailable) and deletes the cookie all the same
         response.delete_cookie(COOKIE_JAAQL_AUTH, self.is_https)
+        try:
+            self.end_sessions(*session_tokens)
+        except ended_sessions.SessionsUnavailable as ex:
+            print(loggable(ended_sessions.LINE__sign_out_not_kept % ended_sessions.first_line(ex.__cause__ or ex)), flush=True)
+            ex.cookies = list(response.cookies.values())
+            raise
 
     def signed_in_account(self, account_id: str, is_the_anonymous_user: bool, response: JAAQLResponse):
         # Who the page shows as signed in: the account's own e-mail address and username, not the token's username, which for a sign-in through
@@ -4569,10 +4623,17 @@ WHERE
             why = "the session can no longer be refreshed"
         elif not ended_sessions.is_the_kept_id_token(decoded, id_token):
             why = "the ID token that came with it is not the one kept for its session"
-        elif ended_sessions.has_ended(self.jaaql_lookup_connection, decoded):
-            why = "its session has ended already"
         else:
-            return id_token
+            try:
+                ended = ended_sessions.has_ended(self.jaaql_lookup_connection, decoded)
+            except ended_sessions.SessionsUnavailable:
+                ended = None
+            if ended is None:
+                why = "whether its session has ended could not be read"
+            elif ended:
+                why = "its session has ended already"
+            else:
+                return id_token
         print("The sign-out posts no ID token to the identity provider, as " + why)
         return None
 

@@ -211,6 +211,7 @@ class BaseJAAQLController:
         self.app.config[FLASK__max_content_length] = 1024 * 1024 * 2  # 2 MB
         self._init_error_handlers(self.app)
         self.app.after_request(BaseJAAQLController._no_store_unless_said)
+        self.app.after_request(self._closed_header_for_the_box)
         self.model = model
         self.do_profiling = do_profiling
         self.documentation_memory = {}
@@ -507,6 +508,24 @@ class BaseJAAQLController:
         # whose answer may be kept says so itself, and /signed-in-account says no-store itself
         if "Cache-Control" not in resp.headers:
             resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    def _closed_header_for_the_box(self, resp):
+        # While database jaaql is not secured (jaaql/mvc/jaaql_database_rights.py), every answer to the box's own tools carries X-JAAQL-Closed:
+        # since when, the attempts and what is wrong, whatever the answer (a 401 or a 404 too, which no route's own code sees). Nobody outside
+        # the box is ever told
+        try:
+            model = self.model
+            if model is None or model.jaaql_database_is_secured() or HEADER__closed in resp.headers:
+                return resp
+            if not has_request_context() or not box_peer.is_the_box(box_peer.caller(request.headers, request.remote_addr)):
+                return resp
+            header = getattr(model, "jaaql_database_closed_header", None)
+            value = header() if header is not None else None
+            if value:
+                resp.headers[HEADER__closed] = value
+        except Exception:
+            pass
         return resp
 
     @staticmethod
@@ -863,7 +882,7 @@ class BaseJAAQLController:
                                 HTTPStatus.NOT_IMPLEMENTED and ret_status != HTTPStatus.BAD_REQUEST and \
                                 ret_status != HTTPStatus.UNPROCESSABLE_ENTITY and \
                                 ret_status != CustomHTTPStatus.DATABASE_NO_EXIST and \
-                                ret_status != HTTPStatus.INTERNAL_SERVER_ERROR:
+                                ret_status != HTTPStatus.INTERNAL_SERVER_ERROR and ret_status != HTTPStatus.SERVICE_UNAVAILABLE:
                             try:
                                 self.get_response(the_method, ret_status)
                             except Exception as sub_ex:
@@ -1050,6 +1069,9 @@ class BaseJAAQLController:
                 res = Response(error.message, mimetype=CONTENT__text)
                 res.headers[HEADER__content_type_options] = "nosniff"
             res.status = error.response_code
+            for cookie in getattr(error, "cookies", None) or ():
+                # A sign-out the server could not note (ended_sessions.SessionsUnavailable) deletes its cookie all the same
+                res.headers.add("Set-Cookie", cookie)
             return BaseJAAQLController._cors(res)
 
     @staticmethod

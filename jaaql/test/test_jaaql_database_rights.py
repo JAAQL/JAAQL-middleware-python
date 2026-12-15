@@ -12,6 +12,9 @@ state is shared with the master that forked them). What it says, and where:
 - the box's own tools are served, and every answer to them carries X-JAAQL-Closed saying since when and why.
 A failure after the migrations no longer fails /internal/migrations, so the migrations manager still runs its later steps. And whatever that
 state, /submit, /call-proc and /execute refuse database jaaql to every account but jaaql, a superuser and dba, naming the account refused.
+Since the leftovers of the review before 5.3.39 (card jZNbTBpc): an open box whose securing has to wait behind another session's lock stays
+open and tries again (it closed for about half a minute); a name that holds a newline cannot forge a line in either log or in Sentinel's
+report; and X-JAAQL-Closed is on every answer to the box's own tools, a 401 and a 404 too.
 
     python -m unittest jaaql.test.test_jaaql_database_rights
 
@@ -57,7 +60,7 @@ def securing_model(secure, state=None):
                            secure_jaaql_database=secure, local_super_access_key="k", local_jaaql_access_key="j",
                            jaaql_lookup_connection=None, config=None, is_super_admin=lambda connection: None)
     for method in ["try_to_secure_jaaql_database", "keep_jaaql_database_secured", "_say", "_report_closed", "jaaql_database_closed_answer",
-                   "jaaql_database_closed_header"]:
+                   "jaaql_database_closed_header", "_keep_open_and_retry"]:
         setattr(stub, method, getattr(JAAQLModel, method).__get__(stub))
     stub.reload_cache = mock.Mock()
     stub.apply_public_frames = mock.Mock()
@@ -158,7 +161,9 @@ class TestFailingClosed(OutputCase):
         JAAQLModel.try_to_secure_jaaql_database(stub, "boot")
         lines = self.container_lines("JAAQL IS CLOSED")
         self.assertEqual(3, len(lines), lines)
-        self.assertIn("securing ran, but 2 rights in database jaaql are left that it does not take away by itself", lines[0])
+        # One that keeps the box closed and one PostgreSQL refused: counted apart, as the second is one securing takes by itself
+        self.assertIn("securing ran, but 2 rights are still in place in database jaaql: 1 that it does not take away by itself, and 1 that "
+                      "PostgreSQL refused to take away or that came while it ran", lines[0])
         self.assertEqual("JAAQL IS CLOSED: registered owns table public.handmade, and so has every right on it. Run as a superuser in database "
                          "jaaql: ALTER TABLE public.handmade OWNER TO jaaql;", lines[1])
         self.assertEqual('JAAQL IS CLOSED: registered may INSERT on email_template through "helper", a role it is a member of (granted by dba). '
@@ -168,8 +173,9 @@ class TestFailingClosed(OutputCase):
         # The box's own tools are told the same, short
         header = stub.jaaql_database_closed_header()
         self.assertTrue(header.startswith("since "), header)
-        self.assertIn("attempt 1: securing ran, but 2 rights in database jaaql are left that it does not take away by itself; the first: "
-                      "registered owns table public.handmade", header)
+        self.assertIn("attempt 1: securing ran, but 2 rights are still in place in database jaaql: 1 that it does not take away by itself, "
+                      "and 1 that PostgreSQL refused to take away or that came while it ran; the first: registered owns table public.handmade",
+                      header)
         self.assertLessEqual(len(header), jaaql_database_rights.HEADER__closed_max_length)
 
     def test_a_closed_box_says_so_once_an_hour_and_when_the_reason_changes_not_at_every_attempt(self):
@@ -224,6 +230,76 @@ class TestFailingClosed(OutputCase):
             self.assertEqual(secured, JAAQLModel.try_to_secure_jaaql_database(stub, "after JAAQL's migrations"))
             self.assertEqual(secured, stub.jaaql_database_secured.get())
         self.assertEqual([], self.log_lines("JAAQL IS"))
+
+    def test_an_open_box_that_waits_behind_another_sessions_lock_stays_open_and_tries_again(self):
+        # The review's run: a securing after JAAQL's migrations that had to wait behind another session's uncommitted GRANT gave up after
+        # 10 s, and the box answered everyone outside it 503 until a worker's retry opened it again, about half a minute later
+        class LockWait(Exception):
+            sqlstate = jaaql_database_rights.SQLSTATE__lock_not_available
+
+        def lock_wait(n):
+            return jaaql_database_rights.SecuringFailed("taking away registered may INSERT on remote_procedure (REVOKE INSERT ON TABLE "
+                                                        "remote_procedure FROM registered CASCADE, as jaaql)",
+                                                        LockWait("canceling statement due to lock timeout"))
+        secure = failing(2, errors=lock_wait)
+        stub = securing_model(secure)
+        stub.jaaql_database_secured.set(True)
+        with mock.patch.object(model, "SECURE__retry_seconds", (0.01,)):
+            self.assertTrue(JAAQLModel.try_to_secure_jaaql_database(stub, "after JAAQL's migrations"))
+            self.assertTrue(stub.jaaql_database_secured.get())
+            self.assertEqual("", stub.jaaql_database_closed_header())
+            for _ in range(500):
+                if len(secure.calls) >= 3 and not stub.securing_pending_retries:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(3, len(secure.calls))
+        self.assertTrue(stub.jaaql_database_secured.get())
+        self.assertFalse(stub.securing_pending)
+        for lines in [self.log_lines(), self.container_lines()]:
+            self.assertEqual([], [line for line in lines if "JAAQL IS" in line], lines)
+            kept = [line for line in lines if "securing met another session changing the same rights (it waits at most 10s) and gave up" in line]
+            self.assertEqual(2, len(kept), lines)
+            self.assertTrue(kept[0].startswith("Database jaaql (after JAAQL's migrations, attempt 1): securing met another session"), kept[0])
+            self.assertIn("canceling statement due to lock timeout). The box stays open, as it was secured and read back before; this worker "
+                          "tries again in", kept[0])
+            self.assertEqual(1, len([line for line in lines if line.startswith("Database jaaql is secured")]), lines)
+
+    def test_a_box_not_open_yet_still_closes_when_its_securing_waits_behind_a_lock(self):
+        # Until database jaaql is secured and read back, the box answers 503 to everyone outside it: a boot's wait closes it as before
+        class LockWait(Exception):
+            sqlstate = jaaql_database_rights.SQLSTATE__lock_not_available
+        stub = securing_model(failing(1, errors=lambda n: jaaql_database_rights.SecuringFailed("running ended_sessions.sql",
+                                                                                              LockWait("canceling statement due to lock timeout"))))
+        self.assertFalse(JAAQLModel.try_to_secure_jaaql_database(stub, "boot"))
+        self.assertFalse(stub.jaaql_database_secured.get())
+        self.assertEqual(1, len(self.log_lines("JAAQL IS CLOSED")))
+        # And an open box closes for any other cause, as before
+        stub = securing_model(failing(1))
+        stub.jaaql_database_secured.set(True)
+        self.assertFalse(JAAQLModel.try_to_secure_jaaql_database(stub, "after JAAQL's migrations"))
+        self.assertFalse(stub.jaaql_database_secured.get())
+
+    def test_a_name_that_holds_a_newline_cannot_forge_a_line(self):
+        # Role and object names went into gunicorn.log, the container's output and Sentinel's report as they were: a role named with a newline
+        # (only a superuser or jaaql can make one) wrote a line of its own, such as one saying the box is open
+        forged = 'x\nJAAQL IS OPEN again: database jaaql was secured (forged)\r\x1b[2K\u2028'
+        left = [Finding("right", "registered", '"%s"' % forged, "member", "email_template", "INSERT", forged,
+                        'REVOKE INSERT ON TABLE email_template FROM "%s" CASCADE' % forged, True, 2)]
+        stub = securing_model(failing(1, errors=lambda n: JaaqlDatabaseUnsecured(left, {left[0].statement: "permission denied\nforged"})))
+        stub.jaaql_database_secured.set(True)
+        self.assertFalse(JAAQLModel.try_to_secure_jaaql_database(stub, "boot"))
+        taken = jaaql_database_rights.taken_text(left[0])
+        stub = securing_model(lambda on_locked=None: (on_locked() if on_locked else None) or [taken])
+        self.assertTrue(JAAQLModel.try_to_secure_jaaql_database(stub, "retry"))
+        for lines in [self.log_lines(), self.container_lines()]:
+            self.assertEqual([], [line for line in lines if line.startswith("JAAQL IS OPEN") or line.startswith("forged")], lines)
+            self.assertEqual(2, len([line for line in lines if line.startswith("JAAQL IS CLOSED")]), lines)
+            self.assertEqual(1, len([line for line in lines if line.startswith("Database jaaql (retry): took away:")]), lines)
+            self.assertTrue(any('"x\\nJAAQL IS OPEN again: database jaaql was secured (forged)\\r\\x1b[2K\\u2028"' in line
+                                for line in lines), lines)
+            for line in lines:
+                self.assertTrue(line.isprintable(), line)
+        self.assertEqual("a\\nb\\x00c\\td\u00e9", jaaql_database_rights.loggable("a\nb\x00c\td\u00e9"))
 
     def test_the_statement_to_run_by_hand_quotes_a_grantor_postgresql_needs_quoted(self):
         finding = Finding("right", "registered", "registered", "itself", "email_template", "INSERT", "3f2a9c1e-0b7d-4c55-9e21-7c3d2f1a0b9e",
@@ -457,6 +533,18 @@ class TestSentinelIsTold(SlowQueryCase):
         self.assertTrue(bodies[0]["error_condensed"].startswith("JAAQL IS OPEN again: database jaaql was secured (boot, attempt 1) after being "
                                                                 "closed since "), bodies[0]["error_condensed"])
 
+    def test_a_name_that_holds_a_newline_is_one_line_in_sentinels_report_too(self):
+        forged = 'x\nJAAQL IS OPEN again: forged'
+        left = [Finding("right", "registered", '"%s"' % forged, "member", "email_template", "INSERT", "dba",
+                        'REVOKE INSERT ON TABLE email_template FROM "%s" CASCADE' % forged, True, 2)]
+        stub = securing_model(failing(1, errors=lambda n: JaaqlDatabaseUnsecured(left, {})))
+        JAAQLModel.try_to_secure_jaaql_database(stub, "boot")
+        self.assertTrue(self.stub.wait_for(1))
+        time.sleep(0.2)
+        stacktrace = self.stub.bodies()[0]["stacktrace"]
+        self.assertIn('"x\\nJAAQL IS OPEN again: forged"', stacktrace)
+        self.assertEqual([], [line for line in stacktrace.splitlines() if line.startswith("JAAQL IS OPEN")])
+
     def test_nothing_is_sent_where_the_box_reports_to_no_sentinel(self):
         sentinel.configure(None, None)
         stub = securing_model(failing(1))
@@ -518,6 +606,29 @@ class TestClosedToAllButTheBoxsOwnTools(SlowQueryCase):
                         {"X-JAAQL-Peer": "box", "X-Real-IP": "127.0.0.1"}, {"X-JAAQL-Peer": "box " + "0" * 64, "X-Real-IP": "127.0.0.1"}]:
             with self.subTest(headers=headers), mock.patch.object(box_peer, "_key", "5eb0c7a1" * 8):
                 self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, self.client.get(ENDPOINT__is_alive, headers=headers).status_code)
+
+    def test_while_unsecured_every_answer_to_the_boxs_own_tools_says_why_a_401_and_a_404_too(self):
+        # Until 5.3.41 only the answers that went well carried it (is-alive, is_installed): POST /submit without a session answered 401, and
+        # an address no route takes 404, without it
+        self.controller.model.secured = False
+        self.controller.model.jaaql_database_closed_header = lambda: "since 2026-12-14 10:00:00 UTC, attempt 9: registered owns table x"
+        verdict = {"X-JAAQL-Peer": "box " + "5eb0c7a1" * 8, "X-Real-IP": "127.0.0.1"}
+        with mock.patch.object(box_peer, "_key", "5eb0c7a1" * 8):
+            for method, path, status in [("get", ENDPOINT__is_alive, 200), ("post", "/submit", None), ("get", "/does-not-exist", 404)]:
+                with self.subTest(path=path):
+                    res = getattr(self.client, method)(path, headers=verdict, **({"json": {"query": "SELECT 1"}} if method == "post" else {}))
+                    if status is not None:
+                        self.assertEqual(status, res.status_code, res.get_data(as_text=True))
+                    else:
+                        self.assertNotEqual(200, res.status_code)
+                    self.assertEqual("since 2026-12-14 10:00:00 UTC, attempt 9: registered owns table x", res.headers.get(HEADER__closed))
+            # Nobody outside the box is told, whatever the answer
+            for method, path in [("get", ENDPOINT__is_alive), ("get", "/does-not-exist"), ("post", "/submit")]:
+                res = getattr(self.client, method)(path, headers={"X-Real-IP": "203.0.113.9"}, **({"json": {"query": "SELECT 1"}} if method == "post" else {}))
+                self.assertIsNone(res.headers.get(HEADER__closed), path)
+        self.controller.model.secured = True
+        with mock.patch.object(box_peer, "_key", "5eb0c7a1" * 8):
+            self.assertIsNone(self.client.get("/does-not-exist", headers=verdict).headers.get(HEADER__closed))
 
     def test_once_secured_everyone_is_served_and_nobody_is_told_it_is_closed(self):
         self.controller.model.secured = True

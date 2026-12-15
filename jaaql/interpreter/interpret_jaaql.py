@@ -815,6 +815,8 @@ ORDER BY d.column_name;
                         new_ex = HttpStatusException(str(ex))
                         if isinstance(ex, HttpStatusException):
                             new_ex.response_code = ex.response_code
+                        if getattr(ex, ATTR__reported_by_the_verifier, False):
+                            setattr(new_ex, ATTR__reported_by_the_verifier, True)
                         ex = new_ex
 
                         ex.message = {

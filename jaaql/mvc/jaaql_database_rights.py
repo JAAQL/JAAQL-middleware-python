@@ -2,11 +2,16 @@
 Who may reach JAAQL's own database, and whether the box serves at all while its rights are not as securing leaves them.
 
 Every boot secures database jaaql (JAAQLModel.secure_on_bootup, secure_jaaql_database): the anonymous account in no role, registered and
-unconfirmed in no role that owns something there, and none of the three able to write JAAQL's tables, read the ones that hold credentials,
-run a security definer function or create temporary objects, whoever granted it and through whichever role. jaaql/scripts/secure_jaaql_rights.sql
-is that rule as one query, a row for every right that must go with the statement that removes it: securing runs each statement as its row's
-grantor and then reads the same query back, so what is taken away and what is read back are one list. A right securing does not take away by
-itself (an object one of the three owns, a superuser) stays in the query, so the box stays closed and the log names it.
+unconfirmed in no role that is jaaql, dba, a superuser or the like, what a group role of theirs owns there handed to jaaql (the membership
+kept: it is per cluster), none of the three able to write JAAQL's tables, read the ones that hold credentials, run a security definer
+function or create temporary objects, whoever granted it and through whichever role, and nobody but jaaql able to touch ended_session or
+securing_state. jaaql/scripts/secure_jaaql_rights.sql is that rule as one query, a row for every right that must go with the statement that
+removes it: securing runs each statement as its row's grantor and then reads the same query back, so what is taken away and what is read
+back are one list. A right securing does not take away by itself (an object one of the three owns, a superuser, a view or a security definer
+function a group role owns there) stays in the query, so the box stays closed and the log names it. Securing is one transaction: while one
+right keeps the box closed, none of the others is taken either, and the log and X-JAAQL-Closed say how many are still in place in all.
+An attempt that has to wait longer than SECURE__lock_timeout behind another session closes a box that was not open yet; a box that was
+open stays open (it was secured and read back before), says so in the log and tries again.
 
 Until securing has succeeded and been read back, the box is closed to everyone but its own tools (the requests from the box itself, as nginx
 decides from the connection, jaaql/mvc/box_peer.py: the deploy, the monitor, the migrations manager, cron), each worker keeps trying, and the
@@ -23,7 +28,9 @@ The state, the attempts and what was last reported are one block of memory the g
 (SecuringState), so what one worker puts right opens all of them, and the box reports once, not once per worker.
 
 None of these lines or reports holds personal data: they name roles (an account's role is its id, a random UUID, as JAAQL's other lines do),
-grantors, objects of database jaaql and PostgreSQL's own messages about them, never a username, an e-mail address or a row's values.
+grantors, objects of database jaaql and PostgreSQL's own messages about them, never a username, an e-mail address or a row's values. A
+name is printed with any character that could end or forge a line (a newline, a carriage return, any other control character) escaped
+(loggable), so each line in gunicorn.log, the container's output and Sentinel's report is one line JAAQL wrote.
 
 And whatever that state, /submit, /call-proc and /execute run nothing in database jaaql for a person or the anonymous account: only the jaaql
 account, whichever role owns the database, a superuser or dba (the deploy) may (jaaql_database_guard). An application whose data is in
@@ -67,9 +74,10 @@ SECURE__lock_timeout = "10s"
 # one less than (nearly) that wait ago, so a closed box tries about once a minute, not once a minute per worker
 SECURE__retry_seconds = (5, 10, 20, 40, 60)
 SECURE__retry_after = "60"
-# How often securing runs the statements of what is left, before it reads the list back for the last time: a membership taken away can take
-# rights away with it, and a statement can fail once behind another
-SECURE__passes = 3
+# How often securing runs the statements of what is left, before it reads the list back for the last time: the memberships, then what a group
+# role owns handed to jaaql, then the rest (a membership taken away can take rights away with it, a handover turns the group role's rights
+# into rights securing takes), and once more, as a statement can fail once behind another
+SECURE__passes = 4
 # For how long a closed box tells outsiders that its rights are being put right, before it tells them that it stays closed
 SECURE__opening_seconds = 300
 # How often a closed box repeats its report in the logs and its reminder to Sentinel (Sentinel files a source at most once in six hours)
@@ -82,6 +90,9 @@ HEADER__closed_max_length = 600
 
 FILE__secure_jaaql_rights = "secure_jaaql_rights.sql"
 SQLSTATE__lock_not_available = "55P03"
+SQLSTATE__concurrent = ("40001", "40P01")
+SQLSTATE__internal_error = "XX000"
+MESSAGE__concurrently_updated = "tuple concurrently updated"
 # The container's own output (docker logs, and the journal on a box: the journald log driver): the entrypoint's, PID 1's
 CONTAINER__output = "/proc/1/fd/1"
 # How long a write there may wait for a pipe that is full before the rest is dropped (gunicorn.log has every line all the same)
@@ -101,6 +112,12 @@ LINE__taken_first = ("Database jaaql (%s): the first start of JAAQL %s here took
 LINE__taken_listed = {True: "each is listed above", False: "each is listed in gunicorn.log"}
 LINE__closed_not_kept = "Could not note in database jaaql since when the box is closed, so a restart before it opens will not say it opened: %s"
 ERR__still_open = "securing ran, but %d %s in database jaaql %s left that it does not take away by itself"
+ERR__still_in_place = "securing ran, but %d %s still in place in database jaaql: %s"
+STILL__manual = "%d that it does not take away by itself"
+STILL__refused = "%d that PostgreSQL refused to take away or that came while it ran"
+STILL__waiting = "%d it takes away by itself once %s gone (one transaction: nothing is taken until everything can be)"
+LINE__kept_open = ("Database jaaql (%s, attempt %d): securing met another session changing the same rights (it waits at most %s) and gave up "
+                   "(%s). The box stays open, as it was secured and read back before; this worker tries again in %d seconds")
 ERR__failed_while = "securing database jaaql failed while %s: %s"
 FIX__run_as = "Run as a superuser in database jaaql: %s"
 FIX__run_as_grantor = "To remove it by hand, run as a superuser in database jaaql: SET ROLE %s; %s; RESET ROLE;"
@@ -164,6 +181,16 @@ QUERY__function_shape = """SELECT p.oid::regprocedure::text AS signature, p.pron
         WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e' LIMIT 1) AS extension
 FROM pg_proc p WHERE p.oid = to_regprocedure('public.' || %(signature)s)"""
 QUERY__free_function_name = "SELECT to_regproc('public.' || quote_ident(%(name)s)) IS NULL"
+# The other functions and procedures of the same name in schema public (an older overload, such as the 2023 configure that took a
+# postgres_addressable_name): an untyped call of JAAQL's own, as the deploy makes of configure_database_for_use_with_jaaql, is ambiguous
+# while one is there ("is not unique"), so each is dropped, or renamed aside when something depends on it, as a function in another shape
+QUERY__other_overloads = """SELECT p.oid::regprocedure::text AS signature, p.prokind, pg_get_function_arguments(p.oid) AS arguments,
+    (SELECT string_agg(pg_describe_object(d.classid, d.objid, d.objsubid), ', ' ORDER BY 1) FROM pg_depend d
+        WHERE d.refclassid = 'pg_proc'::regclass AND d.refobjid = p.oid AND d.deptype IN ('n', 'a')) AS dependents,
+    EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') AS in_extension
+FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.proname = %(name)s
+    AND p.oid IS DISTINCT FROM to_regprocedure('public.' || %(signature)s)
+ORDER BY 1"""
 
 # Whether a role may run queries and procedures in database jaaql: the jaaql account, whichever role owns the database, a superuser, or a
 # member of dba, the role every application's deploy runs as (the dba account is that role itself)
@@ -361,11 +388,16 @@ def describe(finding: Finding) -> str:
     who = finding.who
     if finding.kind == "membership":
         return "%s is a member of %s (granted by %s), and so has that role's rights" % (who, finding.object, finding.grantor)
+    if finding.kind == "handover":
+        text = "%s, a role %s is a member of, owns %s, and so %s has every right on it" % (finding.role, who, object_text(finding.object), who)
+        if not finding.automatic:
+            text += ("; it runs with its owner's rights (a view, a rule, a security definer function), so securing does not hand it to "
+                     "jaaql by itself: check what it does, then hand it to jaaql or drop it")
+        return text
     if finding.kind == "owner":
         if finding.privilege == "SUPERUSER":
             return "%s is a superuser" % who
-        return "%s owns %s, and so has every right on it" % (who, finding.object.lower().split(" ", 1)[0] + " " +
-                                                               finding.object.split(" ", 1)[1])
+        return "%s owns %s, and so has every right on it" % (who, object_text(finding.object))
     on = "%s on %s" % (finding.privilege, finding.object)
     if finding.statement is None:
         return "%s may %s, which no grant this check knows of explains" % (who, on)
@@ -374,8 +406,40 @@ def describe(finding: Finding) -> str:
     return "%s may %s%s (granted by %s)" % (who, on, through, finding.grantor)
 
 
+def object_text(target: str) -> str:
+    # "TABLE x" as "table x", "MATERIALIZED VIEW x" as "materialized view x"
+    words = target.split(" ")
+    kind = 2 if len(words) > 2 and words[0] in ("MATERIALIZED", "FOREIGN") else 1
+    return " ".join(word.lower() for word in words[:kind]) + " " + " ".join(words[kind:])
+
+
+def lost_text(finding: Finding) -> str:
+    # Who lost what a statement took away, plainly
+    if finding.kind == "membership":
+        return "%s is no longer a member of %s, in every database of the box" % (finding.who, finding.object)
+    if finding.kind == "handover":
+        return ("handed to jaaql: %s and its members lose every right on it that came from owning it, here only; %s keeps its members and "
+                "all it has in every other database" % (finding.role, finding.role))
+    if finding.via == "member":
+        return "%s, and every role that is a member of it, lose it in database jaaql only" % finding.role
+    if finding.role == "PUBLIC":
+        return "PUBLIC, and so every role, loses it in database jaaql"
+    return "%s loses it" % finding.who
+
+
 def taken_text(finding: Finding) -> str:
-    return "took away: %s [%s, as %s]" % (describe(finding), finding.statement, quoted(finding.grantor))
+    return "took away: %s: %s [%s, as %s]" % (describe(finding), lost_text(finding), finding.statement, quoted(finding.grantor))
+
+
+def loggable(text) -> str:
+    """
+    A line for gunicorn.log, the container's output or Sentinel's report: every character that is not printable (a newline, a carriage
+    return, a tab, any other control character, a line or paragraph separator) as an escape such as \\n or \\x1b, so that a name holding one
+    can neither end the line nor forge another
+    """
+    escapes = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    return "".join(ch if ch.isprintable() else escapes.get(ch, "\\x%02x" % ord(ch) if ord(ch) < 0x100 else "\\u%04x" % ord(ch))
+                   for ch in str(text))
 
 
 IDENTIFIERS__reserved = {
@@ -419,16 +483,44 @@ def pg_message(ex) -> str:
     return primary
 
 
+def is_concurrent(ex) -> bool:
+    # Another session was changing the same object: PostgreSQL's "tuple concurrently updated" when the GRANT or REVOKE it waited behind has
+    # committed, a serialization failure or a deadlock it broke
+    sqlstate = getattr(ex, "sqlstate", None)
+    return sqlstate in SQLSTATE__concurrent or (sqlstate == SQLSTATE__internal_error and MESSAGE__concurrently_updated in str(ex))
+
+
+def is_lock_wait(ex) -> bool:
+    # Whether an attempt failed because it had to wait behind another session: longer than SECURE__lock_timeout (SQLSTATE 55P03), or that
+    # session changed the same object meanwhile (is_concurrent), itself or as the cause of what securing raised
+    seen = set()
+    while ex is not None and id(ex) not in seen:
+        seen.add(id(ex))
+        if getattr(ex, "sqlstate", None) == SQLSTATE__lock_not_available or is_concurrent(ex):
+            return True
+        ex = getattr(ex, "cause", None) or ex.__cause__
+    return False
+
+
 class JaaqlDatabaseUnsecured(Exception):
     """
     Securing ran and read back rights it did not take away: each finding left, with the error PostgreSQL gave its statement, if any
     """
 
-    def __init__(self, left: list, failures: dict):
+    def __init__(self, left: list, failures: dict, waiting: list = ()):
+        # waiting: what this attempt took away and rolled back with the rest, as one right left keeps the box closed
         self.left = left
         self.failures = failures
-        count = len(left)
-        super().__init__(ERR__still_open % (count, "right" if count == 1 else "rights", "is" if count == 1 else "are"))
+        self.waiting = list(waiting)
+        manual, refused = [f for f in left if not f.automatic], [f for f in left if f.automatic]
+        count, total = len(left), len(left) + len(self.waiting)
+        if not refused and not self.waiting:
+            super().__init__(ERR__still_open % (count, "right" if count == 1 else "rights", "is" if count == 1 else "are"))
+            return
+        parts = ([STILL__manual % len(manual)] if manual else []) + ([STILL__refused % len(refused)] if refused else []) + \
+            ([STILL__waiting % (len(self.waiting), "that one is" if count == 1 else "those are")] if self.waiting else [])
+        super().__init__(ERR__still_in_place % (total, "right is" if total == 1 else "rights are", ", and ".join(parts) if len(parts) < 3 else
+                                                parts[0] + ", " + parts[1] + ", and " + parts[2]))
 
     def lines(self) -> list:
         return [LINE__closed_finding % (describe(finding), fix_of(finding, self.failures.get(finding.statement))) for finding in self.left]
@@ -461,15 +553,45 @@ class FunctionInTheWay(Exception):
     """
 
 
+def set_aside(cursor, routine: str, found: str, name: str, why: str, dependents: str, what: str) -> str:
+    """
+    Drops a function of JAAQL's own name, or renames it aside when anything depends on it (a view, a default, a trigger: the plain DROP would
+    refuse, and CASCADE would drop them), and returns the line for the log
+    """
+    if dependents:
+        aside, number = name + "_replaced_by_jaaql", 1
+        while True:
+            cursor.execute(QUERY__free_function_name, {"name": aside})
+            if cursor.fetchone()[0]:
+                break
+            number += 1
+            aside = "%s_replaced_by_jaaql_%d" % (name, number)
+        cursor.execute("ALTER %s %s RENAME TO %s" % (routine, found, '"' + aside.replace('"', '""') + '"'))
+        return "%s (%s), and %s depends on it: renamed to %s, which that keeps using%s" % (what, why, dependents, aside, ", and created again "
+                                                                                           "as JAAQL's" if what.startswith("JAAQL's own") else "")
+    cursor.execute("DROP %s %s" % (routine, found))
+    return "%s (%s): dropped%s" % (what, why, ", and created again as JAAQL's" if what.startswith("JAAQL's own") else "")
+
+
 def prepare_functions(cursor) -> list:
     """
     Before the scripts create JAAQL's own functions with CREATE OR REPLACE: one found in another shape than the scripts give it (other
     parameter names, other defaults, another result, or a procedure), which CREATE OR REPLACE refuses, is dropped, or renamed aside when
-    anything depends on it (a view, a default, a trigger: the plain DROP would refuse, and CASCADE would drop them), so the script creates it
-    as JAAQL's. What is changed is returned as lines for the log
+    anything depends on it, so the script creates it as JAAQL's; and another function or procedure of the same name with other arguments (an
+    older overload), which makes an untyped call of JAAQL's ambiguous, likewise, unless an extension owns it. What is changed is returned as
+    lines for the log
     """
     lines = []
     for signature, arguments, result in FUNCTIONS__created:
+        name = signature.split("(", 1)[0]
+        cursor.execute(QUERY__other_overloads, {"name": name, "signature": signature})
+        for found, kind, found_arguments, dependents, in_extension in cursor.fetchall():
+            if in_extension:
+                continue
+            routine = {"p": "PROCEDURE", "a": "AGGREGATE"}.get(kind, "FUNCTION")
+            lines.append(set_aside(cursor, routine, found, name, "its parameters are (%s) where JAAQL's are (%s), so a call that names no "
+                                   "type would be ambiguous" % (found_arguments, arguments), dependents,
+                                   "Another %s of JAAQL's own name, %s" % (routine.lower(), found)))
         cursor.execute(QUERY__function_shape, {"signature": signature})
         row = cursor.fetchone()
         if row is None:
@@ -490,22 +612,36 @@ def prepare_functions(cursor) -> list:
             raise FunctionInTheWay("%s is not JAAQL's own (%s) and belongs to extension %s, so it cannot be replaced: run as a superuser in "
                                    "database jaaql: ALTER EXTENSION %s DROP %s %s; DROP %s %s;" % (found, "; ".join(differences), extension,
                                                                                                    extension, routine, found, routine, found))
-        if dependents:
-            aside, number = name + "_replaced_by_jaaql", 1
-            while True:
-                cursor.execute(QUERY__free_function_name, {"name": aside})
-                if cursor.fetchone()[0]:
-                    break
-                number += 1
-                aside = "%s_replaced_by_jaaql_%d" % (name, number)
-            cursor.execute("ALTER %s %s RENAME TO %s" % (routine, found, '"' + aside.replace('"', '""') + '"'))
-            lines.append("JAAQL's own %s could not be replaced in place (%s), and %s depends on it: renamed to %s, which that keeps using, "
-                         "and created again as JAAQL's" % (found, "; ".join(differences), dependents, aside))
-        else:
-            cursor.execute("DROP %s %s" % (routine, found))
-            lines.append("JAAQL's own %s could not be replaced in place (%s): dropped, and created again as JAAQL's" %
-                         (found, "; ".join(differences)))
+        lines.append(set_aside(cursor, routine, found, name, "; ".join(differences), dependents,
+                               "JAAQL's own %s could not be replaced in place" % found))
     return lines
+
+
+def run_step(cursor, finding: Finding, failures: dict) -> bool:
+    """
+    One row's statement as its grantor, in a savepoint of its own: True when it ran; False when PostgreSQL refused it, its message noted in
+    failures. A statement that met another session changing the same object (concurrently) is run once more, as that session has finished
+    with it; one that had to wait longer than the lock timeout, or meets it again, ends the whole attempt (SecuringFailed), which is tried
+    again, rather than each statement waiting out the lock timeout in turn
+    """
+    for turn in range(2):
+        cursor.execute("SAVEPOINT jaaql_secure_step")
+        try:
+            cursor.execute("SELECT set_config('role', %s, true)", (finding.grantor,))
+            cursor.execute(finding.statement)
+            cursor.execute("RESET ROLE")
+            cursor.execute("RELEASE SAVEPOINT jaaql_secure_step")
+            return True
+        except Exception as ex:
+            if getattr(ex, "sqlstate", None) == SQLSTATE__lock_not_available or (is_concurrent(ex) and turn == 1):
+                raise SecuringFailed("taking away %s (%s, as %s)" % (describe(finding), finding.statement, finding.grantor), ex) from ex
+            cursor.execute("ROLLBACK TO SAVEPOINT jaaql_secure_step")
+            cursor.execute("RELEASE SAVEPOINT jaaql_secure_step")
+            if is_concurrent(ex):
+                continue
+            failures[finding.statement] = pg_message(ex)
+            return False
+    return False
 
 
 def take_away(cursor, rule: str, passes: int = SECURE__passes) -> (list, list, dict):
@@ -520,24 +656,13 @@ def take_away(cursor, rule: str, passes: int = SECURE__passes) -> (list, list, d
         if not automatic:
             break
         # The memberships first, on their own: one taken away takes away every right that came through it, so what is read again after it
-        # takes from the other roles only what is still a person's (a membership that failed waits for the next pass, with the rest)
-        todo = [finding for finding in automatic if finding.kind == "membership" and finding.statement not in failures] or automatic
+        # takes from the other roles only what is still a person's; then what a group role owns handed to jaaql, after which its rights
+        # here are rights like any other role's; then the rest (one that failed waits for the next pass, with the rest)
+        todo = [finding for finding in automatic if finding.kind == "membership" and finding.statement not in failures] or \
+            [finding for finding in automatic if finding.kind == "handover" and finding.statement not in failures] or automatic
         progress = False
         for finding in todo:
-            cursor.execute("SAVEPOINT jaaql_secure_step")
-            try:
-                cursor.execute("SELECT set_config('role', %s, true)", (finding.grantor,))
-                cursor.execute(finding.statement)
-                cursor.execute("RESET ROLE")
-                cursor.execute("RELEASE SAVEPOINT jaaql_secure_step")
-            except Exception as ex:
-                if getattr(ex, "sqlstate", None) == SQLSTATE__lock_not_available:
-                    # Waiting behind another session's open transaction: the whole attempt ends here and is tried again, rather than each
-                    # statement waiting out the lock timeout in turn
-                    raise SecuringFailed("taking away %s (%s, as %s)" % (describe(finding), finding.statement, finding.grantor), ex) from ex
-                cursor.execute("ROLLBACK TO SAVEPOINT jaaql_secure_step")
-                cursor.execute("RELEASE SAVEPOINT jaaql_secure_step")
-                failures[finding.statement] = pg_message(ex)
+            if not run_step(cursor, finding, failures):
                 continue
             taken.append(finding)
             failures.pop(finding.statement, None)
@@ -568,7 +693,7 @@ def report_to_sentinel(source: str, condensed: str, lines: list):
         "file_col_number": None,
         "version": ("JAAQL " + VERSION)[:server_errors.VERSION__max_length],
         "source_system": slow_queries.source_system_of(server_errors._box_application()),
-        "stacktrace": slow_queries.report_text("\n".join(lines))[:server_errors.STACKTRACE__max_length],
+        "stacktrace": slow_queries.report_text("\n".join(loggable(line) for line in lines))[:server_errors.STACKTRACE__max_length],
         "user_agent": "JAAQL/" + VERSION,
     })
 

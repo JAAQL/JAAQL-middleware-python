@@ -208,6 +208,12 @@ def await_verdict(wait_hook: queue.Queue):
         if code == 500:
             # The verifier failed, and reports that itself
             raise VerificationFailed(err)
+        if code == HTTPStatus.SERVICE_UNAVAILABLE:
+            # The session could not be checked (jaaql/mvc/ended_sessions.py, SessionsUnavailable): temporarily unavailable, with its own
+            # text; the verifier reported it once
+            unavailable = HttpStatusException(err, HTTPStatus.SERVICE_UNAVAILABLE)
+            setattr(unavailable, ATTR__reported_by_the_verifier, True)
+            raise unavailable
         raise UserUnauthorized()
 
 

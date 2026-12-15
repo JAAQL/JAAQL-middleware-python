@@ -49,7 +49,7 @@ from jaaql.constants import SERVER_ERROR__unreported_routes, SERVER_ERROR__max_r
     SERVER_ERROR__routes_with_inputs, ROLE__jaaql, VERSION, KEY__parameters, KEY__query, ENDPOINT__oidc_get_token
 from jaaql.exceptions.http_status_exception import HttpStatusException, JaaqlInterpretableHandledError, ConnectionLostError, \
     VerificationTimedOut, VerificationFailed, AuthorizationResponseError, ATTR__client_fault, ATTR__database_error, ATTR__outcome_unknown, \
-    client_fault
+    ATTR__reported_by_the_verifier, client_fault
 from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized, UnhandledJaaqlServerError, RequestRefused
 from jaaql.utilities import logged_errors, sentinel, slow_queries
 
@@ -136,6 +136,9 @@ ANSWERED__unexpected = UnhandledJaaqlServerError().error_code
 # query's transform answers as a refusal of its query set
 ANSWERED__verification_failed = "%d (error_code %s) to the requests waiting for this verification" % (HTTPStatus.UNPROCESSABLE_ENTITY,
                                                                                                       RequestRefused("").error_code)
+
+# What the requests waiting for a verification that could not check the session are answered (jaaql/mvc/ended_sessions.py, SessionsUnavailable)
+ANSWERED__sessions_unavailable = "%d to the requests waiting for this verification" % HTTPStatus.SERVICE_UNAVAILABLE
 
 REGEX__url_query = slow_queries.REGEX__url_query
 REGEX__file_line = re.compile(r'File "([^"]+)", line')
@@ -495,7 +498,7 @@ def request_failed(ex, route: str, installed: bool, answered: str = None):
             # A worker shutting down (GreenletExit, SystemExit)
             return
         _mark_seen(ex)
-        if route in SERVER_ERROR__unreported_routes or not installed or is_clients(ex):
+        if route in SERVER_ERROR__unreported_routes or not installed or is_clients(ex) or getattr(ex, ATTR__reported_by_the_verifier, False):
             return
         scope = slow_queries.current_scope()
         faults = list(scope.faults) if scope is not None else []

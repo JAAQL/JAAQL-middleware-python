@@ -18,7 +18,12 @@ identity provider alike.
   signed out, given a new password, or every session of the realm signed out since: then the session ends there. Keycloak that cannot be
   asked ends nothing.
 - The table is JAAQL's own (jaaql/scripts/ended_sessions.sql): owned by the jaaql role, no right for anyone else, made where it is missing,
-  and its rows are deleted once no token of their session can be used any more.
+  and its rows are deleted once no token of their session can be used any more. A right on it given by hand is taken away by securing
+  (test_jaaql_database_securing_postgres), as the role that granted it, also when it was passed on with a grant option.
+- When the table cannot be read (renamed away, its rights taken, a lock held on it), every request with a person's session is answered 503,
+  temporarily unavailable, without PostgreSQL's own text, and no such request waits longer than ended_sessions.LOCK__wait for the lock;
+  a visitor of a public page is served; a sign-out deletes its cookie all the same. As the security review of JAAQL 5.3.39 found it, each of
+  those got 422 with PostgreSQL's message, a sign-out kept its cookie, and a lock held every signed-in request for as long as it lasted.
 
 TestIdentityProviderVerdict needs only the package's requirements: Keycloak is a stand-in HTTP server answering as Keycloak 26.8.7 does.
 TestEndedSessionsAgainstPostgres drives the real routes and model methods against JAAQL's own account, validated_ip_address and
@@ -227,6 +232,42 @@ class TestIdentityProviderVerdict(unittest.TestCase):
         self.assertEqual("Sign Out", ended_sessions.realm_of("http://kc:8080/realms/Sign%20Out/.well-known/openid-configuration"))
         self.assertIsNone(ended_sessions.realm_of("https://login.microsoftonline.com/tenant/v2.0/.well-known/openid-configuration"))
         self.assertIsNone(ended_sessions.realm_of(None))
+
+
+class TestSignOutsWhenTheSessionCannotBeNoted(unittest.TestCase):
+    """
+    A sign-out whose session cannot be written into ended_session (ended_sessions.SessionsUnavailable) deletes its cookies all the same:
+    until 5.3.41 it answered 422 with PostgreSQL's text and kept them
+    """
+
+    def model(self):
+        from jaaql.mvc.response import JAAQLResponse
+
+        def unavailable(*tokens):
+            try:
+                raise RuntimeError('relation "ended_session" does not exist')
+            except RuntimeError as cause:
+                raise ended_sessions.SessionsUnavailable() from cause
+        stub = mock.Mock(is_https=False, vigilant_sessions=False, is_container=True, end_sessions=unavailable)
+        stub._oidc_logout_path = lambda: "/api/oidc/logout"
+        return stub, JAAQLResponse()
+
+    def test_the_sign_out_through_the_identity_provider_goes_on_with_its_cookies_deleted(self):
+        stub, response = self.model()
+        with mock.patch("builtins.print") as printed:
+            JAAQLModel._end_oidc_application_session(stub, response, "a-session-token")
+        self.assertEqual({COOKIE_JAAQL_AUTH, COOKIE_OIDC_ID_TOKEN}, set(response.cookies))
+        for cookie in response.cookies.values():
+            self.assertIn("Expires=Thu, 01 Jan 1970", cookie)
+        self.assertIn("could not write its session into table ended_session", printed.call_args[0][0])
+
+    def test_the_sign_out_by_cookie_answers_503_and_deletes_the_cookie(self):
+        stub, response = self.model()
+        with mock.patch("builtins.print"), self.assertRaises(ended_sessions.SessionsUnavailable) as caught:
+            JAAQLModel.logout_cookie(stub, response, "a-session-token")
+        self.assertEqual(503, caught.exception.response_code)
+        self.assertEqual(ended_sessions.ERR__sessions_unavailable, caught.exception.message)
+        self.assertEqual([response.cookies[COOKIE_JAAQL_AUTH]], caught.exception.cookies)
 
 
 class TestSessionIds(unittest.TestCase):
@@ -576,10 +617,11 @@ class TestEndedSessionsAgainstPostgres(ServerErrorCase):
         self.assertEqual([("jaaql",)], self.admin("SELECT tableowner::text FROM pg_tables WHERE tablename = 'ended_session'"))
         granted = "SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a WHERE c.relname = 'ended_session' AND a.grantee <> c.relowner"
         self.assertEqual([(0,)], self.admin(granted))
-        # A right given by hand is taken away again by the next boot
-        self.admin("GRANT SELECT, INSERT, DELETE ON ended_session TO registered")
-        self.admin("GRANT SELECT ON ended_session TO PUBLIC")
+        # Made by another role, it is handed to jaaql again by the next boot (a right given on it by hand is taken away by securing itself,
+        # with its line: test_jaaql_database_securing_postgres)
+        self.admin("ALTER TABLE ended_session OWNER TO registered")
         type(self).install()
+        self.assertEqual([("jaaql",)], self.admin("SELECT tableowner::text FROM pg_tables WHERE tablename = 'ended_session'"))
         self.assertEqual([(0,)], self.admin(granted))
         for role in ("registered", "jaaql"):
             for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
@@ -591,6 +633,95 @@ class TestEndedSessionsAgainstPostgres(ServerErrorCase):
                 conn.execute("SELECT * FROM ended_session")
         # Database jaaql has no audit trail, and the table no trigger: nothing of it is kept anywhere else
         self.assertEqual([(0,)], self.admin("SELECT count(*) FROM pg_trigger WHERE tgrelid = 'ended_session'::regclass"))
+
+
+    # When ended_session cannot be read
+
+    def unavailable(self, res):
+        self.assertEqual(503, res.status_code, res.get_data(as_text=True))
+        text = res.get_data(as_text=True)
+        self.assertIn(ended_sessions.ERR__sessions_unavailable, text)
+        for postgres in ("ended_session", "relation", "permission denied", "lock", "does not exist"):
+            self.assertNotIn(postgres, text)
+
+    def deleted_cookie(self, res):
+        return [value for value in res.headers.getlist("Set-Cookie") if value.startswith(COOKIE_JAAQL_AUTH + "=;") and "Expires=Thu, 01 Jan 1970" in value]
+
+    def test_a_table_that_cannot_be_read_answers_every_session_temporarily_unavailable_and_a_sign_out_still_deletes_the_cookie(self):
+        token, visitor = self.log_in(), self.log_in(USERNAME__anonymous, PASSWORD__anonymous)
+        for broken, mended in [("ALTER TABLE ended_session RENAME TO ended_session_away", "ALTER TABLE ended_session_away RENAME TO ended_session"),
+                               ("ALTER TABLE ended_session ALTER COLUMN session TYPE text",
+                                "ALTER TABLE ended_session ALTER COLUMN session TYPE uuid USING session::uuid")]:
+            with self.subTest(broken=broken):
+                self.admin(broken)
+                try:
+                    self.unavailable(self.client.get("/signed-in-account", headers={HEADER__security: token}))
+                    self.client.set_cookie(COOKIE_JAAQL_AUTH, token)
+                    self.unavailable(self.client.get("/signed-in-account"))
+                    self.client.delete_cookie(COOKIE_JAAQL_AUTH)
+                    self.unavailable(self.client.post("/oauth/refresh", headers={HEADER__security: token}))
+                    # A visitor of a public page is nobody, and is served
+                    self.assertEqual(200, self.who(visitor))
+                    if "RENAME" in broken:
+                        # A sign-out answers that the server could not note it, and deletes the cookie all the same
+                        self.client.set_cookie(COOKIE_JAAQL_AUTH, token)
+                        res = self.client.post("/logout-cookie", headers={"Sec-Fetch-Site": "same-origin"})
+                        self.client.delete_cookie(COOKIE_JAAQL_AUTH)
+                        self.unavailable(res)
+                        self.assertEqual(1, len(self.deleted_cookie(res)), res.headers.getlist("Set-Cookie"))
+                finally:
+                    self.admin(mended)
+                # Served again at once, as the table can be read
+                self.assertEqual(200, self.who(token))
+        self.sign_out(token)
+        self.assertRefused(token)
+
+    def test_no_signed_in_request_waits_behind_a_lock_on_the_table_for_longer_than_a_set_time(self):
+        token = self.log_in()
+        locked, release = threading.Event(), threading.Event()
+
+        def hold():
+            with psycopg.connect(self.test_uri) as conn:
+                conn.execute("LOCK TABLE ended_session IN ACCESS EXCLUSIVE MODE")
+                locked.set()
+                release.wait(30)
+                conn.rollback()
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.assertTrue(locked.wait(10))
+        try:
+            started = time.monotonic()
+            self.unavailable(self.client.get("/signed-in-account", headers={HEADER__security: token}))
+            waited = time.monotonic() - started
+            self.client.set_cookie(COOKIE_JAAQL_AUTH, token)
+            res = self.client.post("/logout-cookie", headers={"Sec-Fetch-Site": "same-origin"})
+            self.client.delete_cookie(COOKIE_JAAQL_AUTH)
+            self.unavailable(res)
+            self.assertEqual(1, len(self.deleted_cookie(res)))
+        finally:
+            release.set()
+            holder.join(10)
+        # One second's wait for the lock (ended_sessions.LOCK__wait), where the request waited for as long as the lock was held
+        self.assertLess(waited, 4.0)
+        self.assertEqual(200, self.who(token))
+
+    def test_the_verifier_of_the_routes_that_check_in_parallel_answers_temporarily_unavailable_too(self):
+        # /submit, /call-proc and /execute check the token in the worker's verification thread while their query waits for its verdict
+        token = self.log_in()
+        claims = self.claims(token)
+        self.admin("ALTER TABLE ended_session RENAME TO ended_session_away")
+        try:
+            from queue import Queue
+            from jaaql.db.db_pg_interface import await_verdict
+            from jaaql.exceptions.http_status_exception import HttpStatusException
+            requests, complete = Queue(), Queue()
+            threading.Thread(target=JAAQLModel.verification_thread, args=(self.model, requests), daemon=True).start()
+            requests.put((token, claims[KEY__ip_address], complete))
+            with self.assertRaises(HttpStatusException) as caught:
+                await_verdict(complete)
+            self.assertEqual((503, ended_sessions.ERR__sessions_unavailable), (caught.exception.response_code, caught.exception.message))
+        finally:
+            self.admin("ALTER TABLE ended_session_away RENAME TO ended_session")
 
 
 class TestWhichSignOutsEndTheSessionOnTheServer(CrossSiteCase):

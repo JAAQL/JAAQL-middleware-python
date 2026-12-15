@@ -23,6 +23,15 @@ outside it and keeps trying, rather than open with a token check that fails.
 
 The anonymous account (BATON's public frames, a log-in anyone may take) is nobody: its sessions are never written and never looked up.
 
+When ended_session cannot be read or written (the table missing, its rights taken away by hand, a lock held on it, the database out of
+reach), no session of a person is served, as none can be told from a signed-out one: every request with one is answered 503, "temporarily
+unavailable" (SessionsUnavailable), never with PostgreSQL's own text, and each worker notes why in gunicorn.log at most once a minute. A
+visitor of a public page is served as ever. No read or write of the table waits longer than LOCK__wait behind another session's lock, as
+the token check every signed-in request of a worker waits for asks one at a time. A sign-out deletes its cookies first, so it signs the
+browser out whatever happens on the server: POST /logout-cookie answers 503 with the cookie deleted, so a tool that signed out with its
+header learns that its token was not ended on the server; the sign-out through the identity provider goes on to it, and the log says the
+session's copies stay usable until they expire.
+
 A token issued before this existed carries no session id. It is still accepted until its own expiry (token_expiry_ms), and its sign-out
 ends it, under an id made from its account and the moment it was issued, which every exact copy of it shares; but it is no longer
 refreshed, so each person signed in at an upgrade signs in once more, at the latest token_expiry_ms after it.
@@ -39,6 +48,7 @@ of a session of an account made through /accounts whose password (api_key) was c
 token check already refuses its tokens.
 """
 import base64
+import copy
 import hashlib
 import hmac
 import math
@@ -52,6 +62,7 @@ import jwt
 import requests
 
 from jaaql.db.db_utils import execute_supplied_statement, execute_supplied_statement_singleton
+from jaaql.exceptions.http_status_exception import HttpStatusException, HttpSingletonStatusException
 from jaaql.exceptions.jaaql_interpretable_handled_errors import UserUnauthorized
 from jaaql.utilities import crypt_utils, identity_provider
 
@@ -83,6 +94,16 @@ ON CONFLICT (session) DO UPDATE SET kept_until = greatest(ended_session.kept_unt
 QUERY__purge = "DELETE FROM ended_session WHERE kept_until < current_timestamp"
 
 ERR__session_ended = "This session has ended: sign in again"
+ERR__sessions_unavailable = ("JAAQL is temporarily unavailable: it cannot check at the moment whether a session was signed out. Please try "
+                             "again in a minute")
+LINE__sessions_unavailable = ("Table ended_session of database jaaql could not be %s (%s): every request with a person's session is answered "
+                              "503 until it can be")
+LINE__sign_out_not_kept = ("A sign-out deleted its cookie, but could not write its session into table ended_session of database jaaql (%s): "
+                           "a copy of that session's tokens taken before stays usable until it expires, whenever the table can be read again")
+# How long a read or write of ended_session may wait behind another session's lock (an ALTER TABLE, a LOCK TABLE, a securing that changes
+# the table's owner) before it gives up and the request is answered 503
+LOCK__wait = "1s"
+SECONDS__between_unavailable_notes = 60
 USER__transient_prefix = "lightweight-"
 
 KEY__account_id = "account_id"
@@ -95,6 +116,56 @@ _purge_lock = threading.Lock()
 _admin = {"token": None, "until": 0.0}
 _admin_lock = threading.Lock()
 _last_unreachable_note = [0.0]
+_last_unavailable_note = [0.0]
+
+
+class SessionsUnavailable(HttpStatusException):
+    """
+    ended_session could not be read or written: answered 503 with ERR__sessions_unavailable, never PostgreSQL's own text. cookies: the
+    Set-Cookie values the answer carries all the same (a sign-out's deleted cookie)
+    """
+
+    def __init__(self):
+        super().__init__(ERR__sessions_unavailable, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.cookies = []
+
+
+def first_line(ex) -> str:
+    # The first line of what failed, as JAAQL's own lines quote PostgreSQL: never what follows it (a DETAIL can hold a row's values)
+    message = getattr(ex, "message", None)
+    text = (message.get("error") if isinstance(message, dict) else message) if message is not None else str(ex)
+    text = str(text or "").strip()
+    return text.splitlines()[0][:300] if text else type(ex).__name__
+
+
+def _note_unavailable(doing: str, ex):
+    now = time.monotonic()
+    if now - _last_unavailable_note[0] >= SECONDS__between_unavailable_notes:
+        _last_unavailable_note[0] = now
+        from jaaql.mvc.jaaql_database_rights import loggable
+        print(loggable(LINE__sessions_unavailable % (doing, first_line(ex))), flush=True)
+
+
+def bounded(connection):
+    """
+    The connection's interface with every transaction of it waiting at most LOCK__wait for a lock (lock_timeout, set transaction-locally
+    before its first statement as an interface's session_settings are); the same pool
+    """
+    made = getattr(connection, "_ended_sessions_bounded", None)
+    if made is not None:
+        return made
+    try:
+        made = copy.copy(connection)
+        made.session_settings = dict(getattr(connection, "session_settings", None) or {}, lock_timeout=LOCK__wait)
+        connection._ended_sessions_bounded = made
+    except Exception:
+        return connection
+    return made
+
+
+def unavailable(doing: str, ex) -> SessionsUnavailable:
+    _note_unavailable(doing, ex)
+    return SessionsUnavailable()
 
 
 def new_session(identity_provider_user: str = None, identity_provider_issued_at=None, id_token: str = None) -> dict:
@@ -139,9 +210,16 @@ def carried(decoded: dict) -> dict:
 
 
 def session_of(decoded: dict) -> str:
-    # A token without a session id (issued before there were any) is its own session, named by its account and the moment it was issued
-    return decoded.get(KEY__session) or str(uuid.uuid5(NAMESPACE__token_without_session,
-                                                       "%s|%s" % (decoded.get(KEY__account_id), decoded.get(KEY__created))))
+    # A token without a session id (issued before there were any) is its own session, named by its account and the moment it was issued. A
+    # session id JAAQL did not mint (not a uuid) is named likewise, so that it is looked up and written as any other rather than failing the
+    # cast
+    session = decoded.get(KEY__session)
+    if session:
+        try:
+            return str(uuid.UUID(str(session)))
+        except ValueError:
+            return str(uuid.uuid5(NAMESPACE__token_without_session, "session|%s" % session))
+    return str(uuid.uuid5(NAMESPACE__token_without_session, "%s|%s" % (decoded.get(KEY__account_id), decoded.get(KEY__created))))
 
 
 def is_anonymous(decoded: dict) -> bool:
@@ -153,17 +231,25 @@ def session_account(connection, decoded: dict, invalid_token_message: str) -> di
     The api_key of the session's account, in the one query the token check makes: UserUnauthorized when the account no longer exists or the
     session has ended
     """
-    row = execute_supplied_statement_singleton(connection, QUERY__session_account,
-                                               {"id": decoded[KEY__account_id], "session": session_of(decoded)}, as_objects=True,
-                                               singleton_code=HTTPStatus.UNAUTHORIZED, singleton_message=invalid_token_message)
+    try:
+        row = execute_supplied_statement_singleton(bounded(connection), QUERY__session_account,
+                                                   {"id": decoded[KEY__account_id], "session": session_of(decoded)}, as_objects=True,
+                                                   singleton_code=HTTPStatus.UNAUTHORIZED, singleton_message=invalid_token_message)
+    except HttpSingletonStatusException:
+        raise
+    except Exception as ex:
+        raise unavailable("read", ex) from ex
     if row["session_ended"]:
         raise UserUnauthorized(message=ERR__session_ended)
     return row
 
 
 def has_ended(connection, decoded: dict) -> bool:
-    return bool(execute_supplied_statement_singleton(connection, QUERY__session_ended, {"session": session_of(decoded)},
-                                                     as_objects=True)["session_ended"])
+    try:
+        return bool(execute_supplied_statement_singleton(bounded(connection), QUERY__session_ended, {"session": session_of(decoded)},
+                                                         as_objects=True)["session_ended"])
+    except Exception as ex:
+        raise unavailable("read", ex) from ex
 
 
 def kept_for_ms(token_expiry_ms: int, refresh_expiry_ms: int) -> int:
@@ -173,7 +259,11 @@ def kept_for_ms(token_expiry_ms: int, refresh_expiry_ms: int) -> int:
 def end_decoded(connection, decoded: dict, kept_ms: int) -> bool:
     if not decoded or is_anonymous(decoded) or not decoded.get(KEY__account_id):
         return False
-    execute_supplied_statement(connection, QUERY__end_session, {"session": session_of(decoded), "kept_for": "%d milliseconds" % kept_ms})
+    try:
+        execute_supplied_statement(bounded(connection), QUERY__end_session, {"session": session_of(decoded), "kept_for": "%d milliseconds" %
+                                                                                                                   kept_ms})
+    except Exception as ex:
+        raise unavailable("written", ex) from ex
     _last_purge[0] = time.monotonic()
     return True
 
@@ -190,13 +280,17 @@ def end(connection, jwt_key: bytes, purpose: str, tokens, kept_ms: int) -> int:
 
 
 def purge(connection, force: bool = False):
-    # Rows no token can use any more: at most once a minute in each worker, unless forced
+    # Rows no token can use any more: at most once a minute in each worker, unless forced. Housekeeping, which never fails a request
     now = time.monotonic()
     with _purge_lock:
         if not force and now - _last_purge[0] < SECONDS__between_purges:
             return
         _last_purge[0] = now
-    execute_supplied_statement(connection, QUERY__purge)
+    try:
+        execute_supplied_statement(bounded(connection), QUERY__purge)
+    except Exception:
+        # A read of the table, which every signed-in request makes, notes why it fails; a purge that fails waits for the next
+        pass
 
 
 def realm_of(discovery_url: str):

@@ -6,6 +6,11 @@ away). What securing does not take away by itself, an object one of the people's
 and is named with the statement that removes it. And what securing takes away and what it reads back are one list
 (jaaql/scripts/secure_jaaql_rights.sql): run with nothing taken away, the read-back names exactly what securing would have taken.
 
+And the leftovers the review before 5.3.39 filed (card jZNbTBpc): a right on ended_session or securing_state passed on with a grant option
+kept the box closed at every boot, and a plain one went without a line; a group role of registered's that owned something in database jaaql
+lost all its members, in every database of the box; a box closed for one right said "1 right left" while all the others were in place too;
+an older overload of configure_database_for_use_with_jaaql made the deploy's call of it ambiguous.
+
 JaaqlDatabaseCase (test_anonymous_rights_postgres) installs JAAQL's own database as install() does, with the anonymous account, a person and
 dba; each test builds its state on that database as a superuser, as an administrator would by hand, secures, and takes away whatever the
 state made that securing left (roles, objects), so the next starts from a secured database.
@@ -14,8 +19,12 @@ state made that securing left (roles, objects), so the next starts from a secure
 
 Runs only when JAAQL_TEST_POSTGRES_URI is set, as test_anonymous_rights_postgres
 """
+import threading
+import time
 import unittest
 from unittest import mock
+
+import psycopg
 
 from jaaql.db.db_utils import create_interface
 from jaaql.constants import VERSION
@@ -207,13 +216,29 @@ class TestStatesSecuringPutsRight(JaaqlDatabaseCase):
                               "SECURITY DEFINER AS 'BEGIN NULL; END'" % PREFIX,
                               "GRANT EXECUTE ON FUNCTION configure_database_for_use_with_jaaql(%sold_name) TO PUBLIC" % PREFIX)
         self.undo.append("DROP DOMAIN %sold_name CASCADE" % PREFIX)
-        self.secured_saying("may EXECUTE on configure_database_for_use_with_jaaql(%sold_name) through PUBLIC" % PREFIX)
-        self.assertFalse(self.holds("has_function_privilege", "registered", "configure_database_for_use_with_jaaql(%sold_name)" % PREFIX,
-                                    "EXECUTE"))
-        # JAAQL's own is still dba's to run, and does its job. The overload is left (stripped of EXECUTE), so the deploy's call, which names
-        # no type, is ambiguous here as it was before: a call naming the type picks JAAQL's
-        self.assertEqual("function configure_database_for_use_with_jaaql(unknown) is not unique", self.configure("dba", OWNED_DATABASE))
+        # Before, the overload was left (stripped of EXECUTE), and the deploy's call, which names no type, answered "function
+        # configure_database_for_use_with_jaaql(unknown) is not unique": now it is dropped, as a function in another shape is
+        self.secured_saying("Another function of JAAQL's own name, configure_database_for_use_with_jaaql(%sold_name) (its parameters are "
+                            "(database %sold_name) where JAAQL's are (database object_name), so a call that names no type would be "
+                            "ambiguous): dropped" % (PREFIX, PREFIX))
+        with self.connect() as db:
+            self.assertIsNone(db.execute("SELECT to_regprocedure('configure_database_for_use_with_jaaql(%sold_name)')" % PREFIX).fetchone()[0])
+        # JAAQL's own is still dba's to run, and does its job, called as the deploy calls it
+        self.assertEqual("configured", self.configure("dba", OWNED_DATABASE))
         self.assertEqual("configured", self.configure("dba", OWNED_DATABASE, "::object_name"))
+        self.assertFalse(self.holds("has_function_privilege", "registered", "configure_database_for_use_with_jaaql(object_name)", "EXECUTE"))
+
+    def test_an_old_overload_something_depends_on_is_renamed_aside_and_the_deploys_call_works(self):
+        self.run_as_superuser("CREATE DOMAIN %sold_name AS varchar(63)" % PREFIX,
+                              "CREATE FUNCTION configure_database_for_use_with_jaaql(database %sold_name) RETURNS int LANGUAGE sql "
+                              "AS 'SELECT 1'" % PREFIX,
+                              "CREATE VIEW %sview AS SELECT configure_database_for_use_with_jaaql(NULL::%sold_name) AS done" % (PREFIX, PREFIX))
+        self.undo += ["DROP DOMAIN %sold_name CASCADE" % PREFIX]
+        self.secured_saying("on view %sview depends on it: renamed to configure_database_for_use_with_jaaql_replaced_by_jaaql, which that "
+                            "keeps using" % PREFIX)
+        with self.connect() as db:
+            self.assertEqual([(1,)], db.execute("SELECT done FROM %sview" % PREFIX).fetchall())
+        self.assertEqual("configured", self.configure("dba", OWNED_DATABASE))
 
     def test_an_applications_objects_in_schema_public_of_database_jaaql_are_taken_away_and_named(self):
         self.run_as_superuser("CREATE TABLE public.%sapp_table (id int)" % PREFIX, "ALTER TABLE public.%sapp_table OWNER TO dba" % PREFIX,
@@ -298,8 +323,9 @@ class TestStatesSecuringPutsRight(JaaqlDatabaseCase):
         self.assertEqual("configured", self.configure("dba", OWNED_DATABASE))
 
     def test_older_shapes_of_the_four_functions_from_jaaqls_history_start_open(self):
-        # Every shape git log of jaaql/scripts shows them in: those of other arguments stay as overloads (CREATE OR REPLACE never met them),
-        # but without EXECUTE for anyone but their owner and jaaql; those of JAAQL's arguments, earlier bodies, are replaced as before
+        # Every shape git log of jaaql/scripts shows them in: those of other arguments, older overloads CREATE OR REPLACE never met, are
+        # dropped (until 5.3.41 they stayed, without EXECUTE for anyone but their owner and jaaql); those of JAAQL's arguments, earlier
+        # bodies, are replaced as before
         self.run_as_superuser(
             "CREATE DOMAIN %saddressable AS varchar(63)" % PREFIX,
             # 51a40df, 2023-01 (install_1.sql)
@@ -327,15 +353,14 @@ class TestStatesSecuringPutsRight(JaaqlDatabaseCase):
             "boolean; BEGIN SELECT (datdba::regrole)::text = _user::text INTO owner FROM pg_database WHERE datname = database; RETURN "
             "owner; END $$ LANGUAGE plpgsql")
         self.undo.append("DROP DOMAIN %saddressable CASCADE" % PREFIX)
-        self.undo += ["DROP FUNCTION create_account(text, postgres_role, boolean, boolean)",
-                      "DROP FUNCTION create_account(text, postgres_role, boolean, boolean, boolean)"]
-        self.secured_saying("create_account(text,postgres_role,boolean,boolean) through PUBLIC",
-                            "configure_database_for_use_with_jaaql(%saddressable) through PUBLIC" % PREFIX)
-        for function in ["create_account(text, postgres_role, boolean, boolean)", "create_account(text, postgres_role, boolean, boolean, "
-                         "boolean)", "create_account(text, boolean, %saddressable)" % PREFIX,
-                         "configure_database_for_use_with_jaaql(%saddressable)" % PREFIX]:
-            for role in ["registered", self.anonymous, "public"]:
-                self.assertFalse(self.holds("has_function_privilege", role, function, "EXECUTE"), (function, role))
+        self.secured_saying("Another function of JAAQL's own name, create_account(text,postgres_role,boolean,boolean) (",
+                            "Another function of JAAQL's own name, configure_database_for_use_with_jaaql(%saddressable) (" % PREFIX)
+        with self.connect() as db:
+            for function in ["create_account(text, postgres_role, boolean, boolean)", "create_account(text, postgres_role, boolean, boolean, "
+                             "boolean)", "create_account(text, boolean, %saddressable)" % PREFIX,
+                             "configure_database_for_use_with_jaaql(%saddressable)" % PREFIX,
+                             "does_user_own_this_database(name, %saddressable)" % PREFIX]:
+                self.assertIsNone(db.execute("SELECT to_regprocedure(%s)", (function,)).fetchone()[0], function)
         for signature, arguments, result in FUNCTIONS__created:
             shape = self.function_shape(signature)
             self.assertEqual(("f", arguments, result), (shape[2], shape[3], shape[4]), signature)
@@ -343,7 +368,144 @@ class TestStatesSecuringPutsRight(JaaqlDatabaseCase):
         with self.connect() as db:
             db.execute("SELECT mark_account_registered(%s)", (self.anonymous,))
         self.assertFalse(self.holds("pg_has_role", self.anonymous, "registered", "MEMBER"))
-        self.assertEqual("configured", self.configure("dba", OWNED_DATABASE, "::object_name"))
+        self.assertEqual("configured", self.configure("dba", OWNED_DATABASE))
+
+    # (1) ended_session and securing_state, which are JAAQL's alone: their rights are rows of the one list
+
+    def test_a_grant_chain_on_ended_session_starts_open_and_each_right_taken_has_its_line(self):
+        # The reviewer's state: registered given SELECT with the grant option, and passing it on. ended_sessions.sql's plain REVOKE failed
+        # with "dependent privileges exist" at every boot, and the box stayed closed until someone ran REVOKE ... CASCADE by hand
+        self.run_as_superuser("SET ROLE jaaql", "GRANT SELECT ON ended_session TO registered WITH GRANT OPTION", "SET ROLE registered",
+                              "GRANT SELECT ON ended_session TO unconfirmed", "RESET ROLE",
+                              # Plain grants by hand, which went without a line: to PUBLIC, to dba, a column to the anonymous account
+                              "GRANT DELETE ON ended_session TO PUBLIC", "GRANT INSERT ON ended_session TO dba",
+                              "GRANT UPDATE (kept_until) ON ended_session TO {anonymous}", "GRANT SELECT ON securing_state TO dba")
+        lines = self.secured_saying(
+            "took away: registered may SELECT on ended_session (granted by jaaql): registered loses it [REVOKE SELECT ON TABLE ended_session "
+            "FROM registered CASCADE, as jaaql]",
+            "registered may DELETE on ended_session through PUBLIC, which every role holds (granted by jaaql): PUBLIC, and so every role, "
+            "loses it in database jaaql [REVOKE DELETE ON TABLE ended_session FROM PUBLIC CASCADE, as jaaql]",
+            "took away: dba may INSERT on ended_session (granted by jaaql): dba loses it [REVOKE INSERT ON TABLE ended_session FROM dba "
+            "CASCADE, as jaaql]",
+            "the anonymous account may UPDATE on ended_session.kept_until (granted by jaaql)",
+            "took away: dba may SELECT on securing_state (granted by jaaql)")
+        self.assertGreaterEqual(len([line for line in lines if "took away:" in line]), 5, lines)
+        with self.connect() as db:
+            self.assertEqual([], db.execute("SELECT attname FROM pg_attribute WHERE attrelid = 'ended_session'::regclass AND attacl IS NOT "
+                                            "NULL").fetchall())
+            for table in ["ended_session", "securing_state"]:
+                self.assertEqual([], db.execute("SELECT a.grantee::regrole::text, a.privilege_type FROM pg_class c, aclexplode(c.relacl) a WHERE "
+                                                "c.oid = %s::regclass AND a.grantee <> c.relowner", (table,)).fetchall(), table)
+        for role in ["registered", "unconfirmed", "dba", self.anonymous, self.person]:
+            for privilege in ["SELECT", "INSERT", "UPDATE", "DELETE"]:
+                self.assertFalse(self.holds("has_table_privilege", role, "ended_session", privilege), (role, privilege))
+        # Nothing is left for the next boot
+        self.assertEqual([], self.secure())
+
+    # (2) a group role registered is a member of that owns something here keeps its members
+
+    def test_a_group_role_that_owns_something_here_keeps_its_members_and_loses_its_rights_here(self):
+        group = PREFIX + "staff"
+        self.run_as_superuser("CREATE ROLE %s NOLOGIN" % group, "GRANT %s TO registered" % group,
+                              "CREATE TABLE public.%snote (id serial, body text)" % PREFIX, "ALTER TABLE public.%snote OWNER TO %s" % (PREFIX, group),
+                              "CREATE SEQUENCE public.%scounter" % PREFIX, "ALTER SEQUENCE public.%scounter OWNER TO %s" % (PREFIX, group),
+                              "CREATE FUNCTION public.%splain() RETURNS int LANGUAGE sql AS 'SELECT 1'" % PREFIX,
+                              "ALTER FUNCTION public.%splain() OWNER TO %s" % (PREFIX, group),
+                              "GRANT INSERT ON remote_procedure TO %s" % group)
+        self.undo += ["DROP TABLE IF EXISTS public.%snote" % PREFIX, "DROP SEQUENCE IF EXISTS public.%scounter" % PREFIX,
+                      "DROP FUNCTION IF EXISTS public.%splain()" % PREFIX]
+        self.assertTrue(self.holds("has_table_privilege", self.person, PREFIX + "note", "INSERT"))
+        lines = self.secured_saying(
+            "took away: %s, a role registered is a member of, owns table %snote, and so registered has every right on it: handed to jaaql: "
+            "%s and its members lose every right on it that came from owning it, here only; %s keeps its members and all it has in every "
+            "other database [ALTER TABLE %snote OWNER TO jaaql, as %s]" % (group, PREFIX, group, group, PREFIX, self.user),
+            "owns sequence %scounter" % PREFIX, "owns function %splain()" % PREFIX,
+            "took away: registered may INSERT on remote_procedure through %s, a role it is a member of (granted by jaaql): %s, and every role "
+            "that is a member of it, lose it in database jaaql only" % (group, group))
+        self.assertNotIn("REVOKE %s FROM registered" % group, "\n".join(lines))
+        # The membership is kept: it is per cluster, and the group's rights in every application database go with it
+        self.assertTrue(self.holds("pg_has_role", "registered", group, "MEMBER"))
+        self.assertTrue(self.holds("pg_has_role", self.person, group, "MEMBER"))
+        with self.connect() as db:
+            self.assertEqual([("jaaql",), ("jaaql",), ("jaaql",)], db.execute(
+                "SELECT relowner::regrole::text FROM pg_class WHERE relname IN (%s, %s, %s) ORDER BY 1",
+                (PREFIX + "note", PREFIX + "counter", PREFIX + "note_id_seq")).fetchall())
+        for table in [PREFIX + "note", "remote_procedure"]:
+            self.assertFalse(self.holds("has_table_privilege", self.person, table, "INSERT"), table)
+        self.assertEqual([], self.secure())
+
+    def test_a_view_or_a_security_definer_function_a_group_role_owns_here_keeps_the_box_closed(self):
+        # Each runs with its owner's rights: handed to jaaql, it would act as jaaql, so the administrator looks at it first
+        group = PREFIX + "staff"
+        self.run_as_superuser("CREATE ROLE %s NOLOGIN" % group, "GRANT %s TO registered" % group,
+                              "CREATE VIEW public.%sreport AS SELECT 1 AS one" % PREFIX, "ALTER VIEW public.%sreport OWNER TO %s" % (PREFIX, group),
+                              "CREATE FUNCTION public.%sdefiner() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'" % PREFIX,
+                              "ALTER FUNCTION public.%sdefiner() OWNER TO %s" % (PREFIX, group),
+                              "CREATE TABLE public.%splain (id int)" % PREFIX, "ALTER TABLE public.%splain OWNER TO %s" % (PREFIX, group))
+        self.undo += ["DROP VIEW IF EXISTS public.%sreport" % PREFIX, "DROP FUNCTION IF EXISTS public.%sdefiner()" % PREFIX,
+                      "DROP TABLE IF EXISTS public.%splain" % PREFIX]
+        with self.assertRaises(JaaqlDatabaseUnsecured) as caught:
+            self.secure()
+        lines = "\n".join(caught.exception.lines())
+        self.assertIn("JAAQL IS CLOSED: %s, a role registered is a member of, owns view %sreport, and so registered has every right on it; it "
+                      "runs with its owner's rights (a view, a rule, a security definer function), so securing does not hand it to jaaql by "
+                      "itself: check what it does, then hand it to jaaql or drop it. Run as a superuser in database jaaql: ALTER VIEW %sreport "
+                      "OWNER TO jaaql;" % (group, PREFIX, PREFIX), lines)
+        self.assertIn("owns function %sdefiner()" % PREFIX, lines)
+        self.assertIn("securing ran, but 3 rights are still in place in database jaaql: 2 that it does not take away by itself, and 1 it "
+                      "takes away by itself once those are gone", str(caught.exception))
+        # Nothing was committed: the membership and the table are as they were
+        self.assertTrue(self.holds("pg_has_role", "registered", group, "MEMBER"))
+        with self.connect() as db:
+            self.assertEqual(group, db.execute("SELECT relowner::regrole::text FROM pg_class WHERE relname = %s", (PREFIX + "plain",)).fetchone()[0])
+        self.run_as_superuser("DROP VIEW public.%sreport" % PREFIX, "DROP FUNCTION public.%sdefiner()" % PREFIX)
+        self.secured_saying("owns table %splain" % PREFIX)
+
+    # (4) a box closed for one right says how many are still in place in all
+
+    def test_a_box_closed_for_one_right_says_how_many_are_still_in_place_in_all(self):
+        with self.connect() as db:
+            self.put_into_the_old_state(db)
+        self.run_as_superuser("CREATE TABLE public.%sowned (id int)" % PREFIX, "ALTER TABLE public.%sowned OWNER TO registered" % PREFIX)
+        self.undo.append("DROP TABLE IF EXISTS public.%sowned" % PREFIX)
+        waiting = len([finding for finding in self.left() if finding.automatic])
+        self.assertGreater(waiting, 100)
+        with self.assertRaises(JaaqlDatabaseUnsecured) as caught:
+            self.secure()
+        # Until 5.3.41: "securing ran, but 1 right in database jaaql is left", while the anonymous account was still in registered
+        self.assertTrue(str(caught.exception).startswith(
+            "securing ran, but %d rights are still in place in database jaaql: 1 that it does not take away by itself, and %d it takes away "
+            "by itself once that one is gone (one transaction: nothing is taken until everything can be)" % (waiting + 1, waiting)),
+            str(caught.exception))
+        self.assertTrue(self.holds("pg_has_role", self.anonymous, "registered", "MEMBER"))
+        self.run_as_superuser("ALTER TABLE %sowned OWNER TO jaaql" % PREFIX)
+        self.secure()
+        self.assertFalse(self.holds("pg_has_role", self.anonymous, "registered", "MEMBER"))
+
+    # (6) another session changing the same rights
+
+    def test_a_securing_that_meets_another_session_changing_the_same_rights_waits_for_it_and_goes_on(self):
+        # The review's run after JAAQL's migrations: securing's REVOKE waited behind another session's uncommitted GRANT on the same table,
+        # and when that session committed, PostgreSQL refused the REVOKE with "tuple concurrently updated": the box closed. Now the statement
+        # is run once more, and what that session granted is taken in the next pass
+        self.run_as_superuser("GRANT INSERT ON remote_procedure TO registered")
+        granted = threading.Event()
+
+        def other_session():
+            with psycopg.connect(self.jaaql_uri) as conn:
+                conn.execute("GRANT SELECT ON remote_procedure TO unconfirmed")
+                granted.set()
+                time.sleep(2)
+                conn.commit()
+        other = threading.Thread(target=other_session, daemon=True)
+        other.start()
+        self.assertTrue(granted.wait(10))
+        started = time.monotonic()
+        self.secured_saying("REVOKE INSERT ON TABLE remote_procedure FROM registered CASCADE, as jaaql",
+                            "REVOKE SELECT ON TABLE remote_procedure FROM unconfirmed CASCADE, as jaaql")
+        self.assertGreater(time.monotonic() - started, 1.0)
+        other.join(10)
+        self.assertFalse(self.holds("has_table_privilege", "unconfirmed", "remote_procedure", "SELECT"))
 
     # What securing does not take away by itself: the box stays closed, and says what to run
 
