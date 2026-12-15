@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -445,6 +446,44 @@ class TestManyProcessesPrintingAtOnce(unittest.TestCase):
             with self.subTest(unbuffered=unbuffered), tempfile.TemporaryDirectory(prefix="jaaql-lines-") as directory:
                 answer = run_script(self, RACE, "fixed", os.path.join(directory, "gunicorn.log"), "16", "900", unbuffered=unbuffered)
                 self.assertEqual([16 * 900, 0, 0, 1], [int(value) for value in answer.split()])
+
+
+
+class TestTheServices(unittest.TestCase):
+    """
+    The email service and the migrations manager, which the entrypoint starts with their output in mail_service.log and
+    migration_service.log, install it too: a line they print is in their log as it is printed. Python's own stdout, a file there, held it
+    until 8 KiB had built up or the process ended
+    """
+
+    def test_a_line_a_service_prints_is_in_its_log_while_it_runs(self):
+        environment = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}
+        environment["PYTHONPATH"] = ROOT
+        for script in (os.path.join("jaaql", "email", "patch_ems.py"), os.path.join("jaaql", "services", "patch_mms.py")):
+            with self.subTest(script):
+                with open(os.path.join(ROOT, script), encoding="utf-8") as file:
+                    source = file.read()
+                self.assertIn("\nline_output.install()\n", source)
+                # The script up to the service it starts, then a line printed while the process waits
+                child = source.split("\nline_output.install()\n")[0] + "\nline_output.install()\nimport sys\n" \
+                    "print('Waiting up to 60.0s for the document to render...')\nsys.stdin.readline()\n"
+                with tempfile.TemporaryDirectory() as directory:
+                    log = os.path.join(directory, "service.log")
+                    with open(log, "w") as out:
+                        process = subprocess.Popen([sys.executable, "-c", child], stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
+                                                   cwd=ROOT, env=environment)
+                    try:
+                        seen = ""
+                        for _ in range(300):
+                            with open(log, encoding="utf-8") as file:
+                                seen = file.read()
+                            if "render" in seen or process.poll() is not None:
+                                break
+                            time.sleep(0.05)
+                        self.assertIsNone(process.poll(), "the service ended early: " + seen)
+                        self.assertEqual("Waiting up to 60.0s for the document to render...\n", seen)
+                    finally:
+                        process.communicate(b"\n", timeout=30)
 
 
 if __name__ == "__main__":
