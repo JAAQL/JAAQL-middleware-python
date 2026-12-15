@@ -812,7 +812,9 @@ class BaseJAAQLController:
                             supply_dict[ARG__profiler] = Profiler(request_id, self.do_profiling)
 
                         if ARG__headers in view_func_args:
-                            supply_dict[ARG__headers] = dict(request.headers)
+                            # A webhook's headers as its caller sent them, without nginx's verdict, whose key the application never sees
+                            supply_dict[ARG__headers] = {name: value for name, value in request.headers.items()
+                                                         if name.lower() != box_peer.HEADER__peer.lower()}
 
                         if ARG__body in view_func_args:
                             supply_dict[ARG__body] = request.get_data()

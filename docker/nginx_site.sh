@@ -1,5 +1,6 @@
 #!/bin/sh
-# The site's nginx configuration, /etc/nginx/conf.d/jaaql.conf, as the entrypoint writes it when there is none or IS_HTTPS changed:
+# The site's nginx configuration, /etc/nginx/conf.d/jaaql.conf, as the entrypoint writes it when there is none, IS_HTTPS changed or an
+# older JAAQL wrote it:
 #
 #   sh nginx_site.sh <site file>
 #
@@ -26,10 +27,13 @@
 #                                      refuses on a box. On a box that is not a developer's, 172.17.0.1 is a caller like any other
 # Every other caller is outside, whatever Host it sends: the site's server and the localhost server carry the same rate limits, and the
 # box itself is never counted against them (its key is empty), so a deploy is neither slowed nor refused. The verdict reaches JAAQL as
-# X-JAAQL-Peer (box or outside) from every location that proxies to it, set_web_config adds it beside each proxy_pass to jaaql.sock in the
-# application's config, and a request that sends X-JAAQL-Peer itself is refused, so JAAQL's bypass keys, /flush-cache, /cron,
-# /build-time, PREVENT_ARBITRARY_QUERIES and a session's address binding follow the same verdict as the password log-in below
-# (jaaql/mvc/box_peer.py). X-Real-IP stays $remote_addr: the caller's address JAAQL records and binds a session to
+# X-JAAQL-Peer from every location that proxies to it: "box" with a key made at every start of the container, or "outside". Its map,
+# $jaaql_peer, is not in this file but in conf.d/jaaql-peer.conf, which docker/nginx_peer.sh writes again at every start with a new key;
+# set_web_config adds the verdict beside each proxy_pass to jaaql.sock in the application's config (with the proxy_set_header lines the
+# location inherited, which a line of its own would cut off), and a request that sends X-JAAQL-Peer itself is refused, so JAAQL's bypass
+# keys, /flush-cache, /cron, /build-time, PREVENT_ARBITRARY_QUERIES and a session's address binding follow the same verdict as the
+# password log-in below (jaaql/mvc/box_peer.py). A location that passes no verdict makes every caller outside. X-Real-IP stays
+# $remote_addr: the caller's address JAAQL records and binds a session to
 SITE_FILE="$1"
 
 CSP_CONNECT_SRC=""
@@ -191,10 +195,6 @@ map "$realip_remote_addr/$server_addr" $jaaql_peer_is_own_address {
 map "$jaaql_peer_is_box_address$jaaql_peer_is_own_address" $jaaql_peer_is_local {
     00       0;
     default  1;
-}
-map $jaaql_peer_is_local $jaaql_peer {
-    1        box;
-    default  outside;
 }
 map $jaaql_peer_is_local $jaaql_request_limit_key {
     1        "";

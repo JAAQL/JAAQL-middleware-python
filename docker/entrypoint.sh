@@ -428,16 +428,33 @@ fi
 
 DO_OVERWRITE=TRUE
 SITE_FILE=/etc/nginx/conf.d/jaaql.conf
+# nginx's verdict on who is the box itself and the key JAAQL believes it by, both made again at every start (docker/nginx_peer.sh,
+# jaaql/mvc/box_peer.py FILE__peer_key)
+PEER_FILE=/etc/nginx/conf.d/jaaql-peer.conf
+PEER_KEY_FILE=/run/jaaql/peer.key
+# Left by the entrypoint when it wrote jaaql.conf again over one that held the application's nginx config: the migrations manager merges that
+# config again once JAAQL is up (jaaql/services/migrations_manager_service.py)
+SITE_MERGE_AGAIN_FILE=/run/jaaql/merge-web-config-again
+rm -f $SITE_MERGE_AGAIN_FILE
 
+# A jaaql.conf this container kept (docker restart) is used again when IS_HTTPS is unchanged, with Certbot's lines and the application's
+# config in it, unless an older JAAQL wrote it: such a file says itself who is the box ($jaaql_peer, with no key), or (up to 5.3.38) names
+# no verdict at all, and its locations pass JAAQL no verdict it believes, so that the box's own tools would be refused. It is written again,
+# as on a new container, and the application's config merged into it again
 if [ -f "$SITE_FILE" ] ; then
   WAS_HTTPS=FALSE
   if grep -lq "listen 443 ssl" "$SITE_FILE"; then
     WAS_HTTPS=TRUE
   fi
-  if [ "$WAS_HTTPS" = "$IS_HTTPS" ] ; then
-    DO_OVERWRITE=FALSE
-  else
+  if [ "$WAS_HTTPS" != "$IS_HTTPS" ] ; then
     rm -rf $SITE_FILE
+  elif ! grep -q '\$jaaql_peer_is_local' "$SITE_FILE" || grep -Eq '\$jaaql_peer[[:space:]]*\{' "$SITE_FILE" ; then
+    echo "jaaql.conf was written by an older JAAQL, whose locations pass JAAQL no verdict it believes on who is the box itself: written again, and the application's nginx config merged into it again once JAAQL is up"
+    rm -f $SITE_FILE
+    mkdir -p "$(dirname $SITE_MERGE_AGAIN_FILE)"
+    touch $SITE_MERGE_AGAIN_FILE
+  else
+    DO_OVERWRITE=FALSE
   fi
 fi
 
@@ -446,6 +463,7 @@ if [ "$DO_OVERWRITE" = "TRUE" ] ; then
   echo "Writing nginx config file"
   SERVER_ADDRESS="$SERVER_ADDRESS" sh $INSTALL_PATH/docker/nginx_site.sh $SITE_FILE
 fi
+sh $INSTALL_PATH/docker/nginx_peer.sh $PEER_FILE $PEER_KEY_FILE
 
 # A frozen box answers every caller but the box itself 503 while $INSTALL_PATH/frozen exists (docker/nginx_site.sh). The freeze is kept in
 # the vault, on the box's data, as vault/frozen, which holds when it began (/internal/freeze writes both, /internal/defrost removes both):

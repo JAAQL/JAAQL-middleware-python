@@ -15,7 +15,10 @@ from typing import Dict, Any
 
 from cryptography.hazmat.primitives import hashes
 
+import glob
+import ipaddress
 import re
+import socket
 
 import jwt
 from jwcrypto import jwe
@@ -439,36 +442,282 @@ def _place_ipv6_tls_listens(lines: list) -> list:
 
 
 # Each location of the application's nginx config that proxies to JAAQL passes on nginx's verdict on the caller, box or outside
-# (docker/nginx_site.sh, jaaql/mvc/box_peer.py): the line goes after its proxy_pass, and a line of the application's own that sets the
-# header is dropped, so that the verdict is always nginx's and the application's config needs to know nothing of it
-WEB_CONFIG__jaaql_proxy_pass = re.compile(r"proxy_pass\s+[^;]*jaaql\.sock[^;]*;")
-WEB_CONFIG__peer_header = re.compile(r"[ \t]*(?<![^\s;{])proxy_set_header\s+" + re.escape(box_peer.HEADER__peer) + r"\s[^;]*;", re.IGNORECASE)
+# (docker/nginx_site.sh, docker/nginx_peer.sh, jaaql/mvc/box_peer.py): the line goes after its proxy_pass, and a line of the application's
+# own that sets the header is dropped, so that the verdict is always nginx's and the application's config needs to know nothing of it
 WEB_CONFIG__peer_line = "proxy_set_header " + box_peer.HEADER__peer + " $jaaql_peer;"
+WEB_CONFIG__socket = "jaaql.sock"
+# Where nginx finds a relative include (its prefix's conf directory)
+WEB_CONFIG__nginx_directory = "/etc/nginx"
+# The URL of a proxy_pass to a server over TCP: its scheme, host and port
+WEB_CONFIG__proxy_target = re.compile(r"(?i)^(https?)://(\[[^\]]*\]|[^/:?#]*)(?::([^/?#]*))?")
+# On a developer's box (JAAQL_DEV_UNSAFE_POSTGRES=TRUE) the gateway of Docker's default bridge is the box too (docker/nginx_site.sh)
+ADDRESS__docker_bridge_gateway = "172.17.0.1"
 
 
 ERR__web_config_peer_not_passed = ("set_web_config refused the application's nginx config, as it names jaaql.sock outside a proxy_pass statement "
                                    "on one line, where nginx's verdict on who is the box itself (X-JAAQL-Peer) cannot be added: %s. "
                                    "/etc/nginx/conf.d/jaaql.conf was left as it was")
+ERR__web_config_relays_to_the_box = ("set_web_config refused the application's nginx config, as a location relays its callers to this box's "
+                                     "own nginx (%s), which would answer each of them as the box itself: proxy_pass to JAAQL's socket "
+                                     "(http://unix:/{{JAAQL_INSTALL_LOCATION}}/jaaql.sock:/) or to another server. "
+                                     "/etc/nginx/conf.d/jaaql.conf was left as it was")
+ERR__web_config_relays_anywhere = ("set_web_config refused the application's nginx config, as a location relays its callers to a server a "
+                                   "variable names (%s), which can be this box's own nginx, which would answer each of them as the box "
+                                   "itself: name the server. /etc/nginx/conf.d/jaaql.conf was left as it was")
 
 
-def _pass_the_peer(new_data: str) -> str:
-    # A location that reaches JAAQL's socket without the verdict would send a request with no X-JAAQL-Peer, which JAAQL takes for one from
-    # inside the box when it carries no X-Real-IP either: such a config is refused rather than merged
-    passed = []
-    for line in new_data.split("\n"):
-        stripped = WEB_CONFIG__peer_header.sub("", line)
-        if stripped != line and stripped.strip() == "":
+class _NginxStatement:
+    """
+    One statement of an nginx config as nginx reads it: its words without their quotes, the block it is in (the statement that opened it,
+    None at the top), where it starts and where it ends (its ; or {), and for a block's opening the statements directly in it
+    """
+    __slots__ = ("words", "block", "start", "end", "children")
+
+    def __init__(self, words: list, block, start: int, end: int):
+        self.words, self.block, self.start, self.end, self.children = words, block, start, end, []
+
+    def directive(self) -> str:
+        return self.words[0].lower() if self.words else ""
+
+
+def _nginx_statements(text: str) -> list:
+    # Comments, quotes, backslashes and ${variables} as nginx's own reader takes them (ngx_conf_read_token): a # starts a comment only where
+    # a word could start, and an unquoted word ends at whitespace, ; or {
+    statements, stack = [], [None]
+    words, word, start, quote, after_dollar = [], None, None, None, False
+    at, length = 0, len(text)
+    while at < length:
+        ch = text[at]
+        if quote is not None:
+            if ch == "\\" and at + 1 < length:
+                word += text[at + 1]
+                at += 2
+            elif ch == quote:
+                words.append(word)
+                word, quote = None, None
+                at += 1
+            else:
+                word += ch
+                at += 1
             continue
-        proxy_pass = WEB_CONFIG__jaaql_proxy_pass.search(stripped)
-        if proxy_pass is None and "jaaql.sock" in stripped.split("#")[0]:
-            raise HttpStatusException(ERR__web_config_peer_not_passed % stripped.strip(), HTTPStatus.INTERNAL_SERVER_ERROR)
-        if proxy_pass is None:
-            passed.append(stripped)
-        elif stripped.strip() == proxy_pass.group(0):
-            passed.extend([stripped, stripped[:len(stripped) - len(stripped.lstrip())] + WEB_CONFIG__peer_line])
-        else:
-            passed.append(stripped[:proxy_pass.end()] + " " + WEB_CONFIG__peer_line + stripped[proxy_pass.end():])
-    return "\n".join(passed)
+        if word is not None:
+            if ch == "{" and after_dollar:
+                word += ch
+                after_dollar = False
+                at += 1
+                continue
+            after_dollar = ch == "$"
+            if ch in " \t\r\n;{":
+                words.append(word)
+                word = None
+                continue
+            if ch == "\\" and at + 1 < length:
+                word += text[at:at + 2]
+                at += 2
+                continue
+            word += ch
+            at += 1
+            continue
+        if ch == "#":
+            newline = text.find("\n", at)
+            at = length if newline < 0 else newline
+            continue
+        if ch in " \t\r\n":
+            at += 1
+            continue
+        if ch in ";{":
+            statement = _NginxStatement(words, stack[-1], at if start is None else start, at)
+            statements.append(statement)
+            if stack[-1] is not None:
+                stack[-1].children.append(statement)
+            if ch == "{":
+                stack.append(statement)
+            words, start = [], None
+            at += 1
+            continue
+        if ch == "}":
+            if len(stack) > 1:
+                stack.pop()
+            words, start = [], None
+            at += 1
+            continue
+        if start is None:
+            start = at
+        if ch in "\"'":
+            quote, word = ch, ""
+            at += 1
+            continue
+        word, after_dollar = "", False
+    return statements
+
+
+def _top_level(statements: list) -> list:
+    return [statement for statement in statements if statement.block is None]
+
+
+def _included_header_lines(pattern: str) -> list:
+    # The proxy_set_header lines a file that `include` names sets where it is included, as nginx reads them
+    if not os.path.isabs(pattern):
+        pattern = os.path.join(WEB_CONFIG__nginx_directory, pattern)
+    found = []
+    for path in sorted(glob.glob(pattern)) if glob.has_magic(pattern) else [pattern]:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as included:
+                text = included.read()
+        except OSError:
+            continue
+        found.extend(_statement_line(text, statement) for statement in _top_level(_nginx_statements(text))
+                     if statement.directive() == "proxy_set_header" and not _is_the_verdict(statement))
+    return found
+
+
+def _statement_line(text: str, statement: _NginxStatement) -> str:
+    return re.sub(r"[ \t]*\r?\n[ \t]*", " ", text[statement.start:statement.end + 1])
+
+
+def _is_the_verdict(statement: _NginxStatement) -> bool:
+    return statement.directive() == "proxy_set_header" and len(statement.words) > 1 and \
+        statement.words[1].lower() == box_peer.HEADER__peer.lower()
+
+
+def _own_header_lines(text: str, statements: list) -> list:
+    # The proxy_set_header lines statements set themselves, those of a file they include among them; X-JAAQL-Peer's are not kept
+    lines = []
+    for statement in statements:
+        if statement.directive() == "proxy_set_header" and not _is_the_verdict(statement):
+            lines.append(_statement_line(text, statement))
+        elif statement.directive() == "include" and len(statement.words) > 1:
+            lines.extend(_included_header_lines(statement.words[1]))
+    return lines
+
+
+def _inherited_header_lines(text: str, top: list, block) -> list:
+    # What a location in block that sets no proxy_set_header of its own gets: nginx passes a level's lines down only to a level that has none
+    # of its own, so they are those of the nearest enclosing level that has any, up to the application's server level
+    while True:
+        lines = _own_header_lines(text, top if block is None else block.children)
+        if lines or block is None:
+            return lines
+        block = block.block
+
+
+def _listen_ports(statements: list) -> set:
+    ports = {80, 443}
+    for statement in statements:
+        if statement.directive() == "listen" and len(statement.words) > 1 and not statement.words[1].startswith("unix:"):
+            address = statement.words[1]
+            port = address.rsplit(":", 1)[-1] if (":" in address and not address.endswith("]")) else address
+            ports.add(int(port) if port.isdigit() else 80)
+    return ports
+
+
+def _server_names(statements: list) -> set:
+    return {name.lower().rstrip(".") for statement in statements if statement.directive() == "server_name"
+            for name in statement.words[1:] if name not in ("", "_") and not name.startswith("~")}
+
+
+def _is_the_box_s_address(address: str) -> bool:
+    # An address a connection to which comes back from the box itself: the loopback, any address (0.0.0.0, [::]) or one the box holds,
+    # which only a local address can be bound to, and on a developer's box the bridge gateway
+    try:
+        ip = ipaddress.ip_address(address.split("%")[0])
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_unspecified:
+        return True
+    if str(ip) == ADDRESS__docker_bridge_gateway and os.environ.get("JAAQL_DEV_UNSAFE_POSTGRES") == "TRUE":
+        return True
+    try:
+        with socket.socket(socket.AF_INET6 if ip.version == 6 else socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind((str(ip), 0))
+        return True
+    except OSError:
+        return False
+
+
+def _relays_to_the_box(target: str, server_names: set, ports: set) -> bool | None:
+    # Whether a proxy_pass to target reaches this box's own nginx: a port nginx listens on, at an address of the box's or a name one of its
+    # servers answers to; None when a variable names the server, so that it cannot be told
+    scheme, separator, rest = target.partition("://")
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0] if separator else ""
+    if "$" in scheme or "$" in authority or (not separator and "$" in target):
+        return None
+    matched = WEB_CONFIG__proxy_target.match(target)
+    if matched is None or authority.lower().startswith("unix:"):
+        return False
+    scheme, host, port = matched.group(1).lower(), matched.group(2), matched.group(3)
+    port = int(port) if port and port.isdigit() else (443 if scheme == "https" else 80)
+    if port not in ports:
+        return False
+    host = host.strip("[]").lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost") or host in server_names or \
+            any(name.startswith("*.") and host.endswith(name[1:]) or name.startswith(".") and (host == name[1:] or host.endswith(name))
+                for name in server_names):
+        return True
+    if _is_the_box_s_address(host):
+        return True
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+    except (OSError, UnicodeError):
+        # nginx -t names a server it cannot find
+        return False
+    return any(_is_the_box_s_address(address) for address in addresses)
+
+
+def _pass_the_peer(new_data: str, site_lines: list = ()) -> str:
+    """
+    The application's nginx config with nginx's verdict on who is the box itself passed on by each location that proxies to JAAQL, and with
+    no X-JAAQL-Peer line of its own. A location that sets no proxy_set_header of its own inherits those of the level around it, and a line of
+    its own would cut them off: up to 5.3.40 a server's Host, X-Real-IP and X-Forwarded-* lines were then lost in such a location, every
+    caller was 127.0.0.1 to JAAQL and a person's token was refused. They are written into the location beside the verdict. Refused: a config
+    that names jaaql.sock elsewhere than in a proxy_pass on one line, where no verdict can be added (such a location would make every caller
+    outside), and a location that relays to this box's own nginx (http://127.0.0.1/api/, the site's own name), which would make every
+    caller the box. site_lines are jaaql.conf's, for the names and ports nginx answers itself
+    """
+    statements = _nginx_statements(new_data)
+    top = _top_level(statements)
+    site = _nginx_statements("".join(site_lines))
+    server_names, ports = _server_names(site + statements), _listen_ports(site + statements)
+
+    edits = []
+    for statement in statements:
+        source = new_data[statement.start:statement.end + 1]
+        names_the_socket = any(WEB_CONFIG__socket in word for word in statement.words)
+        if statement.directive() == "proxy_pass" and len(statement.words) == 2 and names_the_socket and "\n" not in source:
+            own = _own_header_lines(new_data, statement.block.children if statement.block is not None else top)
+            inherited = [] if own else _inherited_header_lines(new_data, top, statement.block.block if statement.block is not None else None)
+            passed = [WEB_CONFIG__peer_line] + inherited
+            line_start = new_data.rfind("\n", 0, statement.start) + 1
+            line_end = new_data.find("\n", statement.end)
+            line_end = len(new_data) if line_end < 0 else line_end
+            if new_data[line_start:statement.start].strip() == "" and new_data[statement.end + 1:line_end].strip() == "":
+                indent = new_data[line_start:statement.start]
+                edits.append((line_end, line_end, "".join("\n" + indent + line for line in passed)))
+            else:
+                edits.append((statement.end + 1, statement.end + 1, " " + " ".join(passed)))
+        elif names_the_socket:
+            raise HttpStatusException(ERR__web_config_peer_not_passed % _statement_line(new_data, statement).strip(),
+                                      HTTPStatus.INTERNAL_SERVER_ERROR)
+        elif _is_the_verdict(statement):
+            line_start = new_data.rfind("\n", 0, statement.start) + 1
+            line_end = new_data.find("\n", statement.end)
+            line_end = len(new_data) if line_end < 0 else line_end
+            if new_data[line_start:statement.start].strip() == "" and new_data[statement.end + 1:line_end].strip() == "":
+                edits.append((line_start, min(line_end + 1, len(new_data)), ""))
+            else:
+                blank = len(new_data[:statement.start]) - len(new_data[:statement.start].rstrip(" \t"))
+                edits.append((statement.start - blank, statement.end + 1, ""))
+        elif statement.directive() == "proxy_pass" and len(statement.words) > 1:
+            relays = _relays_to_the_box(statement.words[1], server_names, ports)
+            if relays is not False:
+                raise HttpStatusException((ERR__web_config_relays_to_the_box if relays else ERR__web_config_relays_anywhere)
+                                          % _statement_line(new_data, statement).strip(), HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    for start, end, replacement in sorted(edits, key=lambda edit: (edit[0], edit[1]), reverse=True):
+        new_data = new_data[:start] + replacement + new_data[end:]
+    return new_data
 
 
 def _merge_web_config(lines: list, new_data: str) -> list | None:
@@ -477,7 +726,7 @@ def _merge_web_config(lines: list, new_data: str) -> list | None:
     # of `listen 443 ssl` unless JAAQL_HTTP3 is FALSE and one IPv6 TLS listen after it; None when that would lose a TLS listen Certbot put
     # in. The localhost server keeps the application's limit_req as the site's server does: the box itself is never counted against them
     http3 = os.environ.get("JAAQL_HTTP3", "TRUE").upper() != "FALSE"
-    new_data = _pass_the_peer(new_data)
+    new_data = _pass_the_peer(new_data, lines)
 
     # Strip our existing HTTP/3 directives so they can be cleanly re-added in the second pass, keeping whatever else their line holds
     stripped_lines = []

@@ -33,7 +33,7 @@ from unittest import mock
 from jaaql.constants import DB__jaaql, ENDPOINT__is_alive
 from jaaql.db import db_utils_no_circ
 from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
-from jaaql.mvc import model, jaaql_database_rights
+from jaaql.mvc import box_peer, model, jaaql_database_rights
 from jaaql.mvc.jaaql_database_rights import SecuringState, SharedFlag, jaaql_database_guard, ERR__jaaql_database_unsecured, \
     ERR__jaaql_database_closed, ERR__jaaql_database_refused, ERR__database_choice_refused, ERR__application_in_jaaql_database, \
     JaaqlDatabaseUnsecured, Finding, HEADER__closed, NOTICE__seconds, REPORT__seconds, SECURE__opening_seconds, Secured
@@ -496,13 +496,14 @@ class TestClosedToAllButTheBoxsOwnTools(SlowQueryCase):
         self.assertIsNone(res.headers.get(HEADER__closed))
 
     def test_while_unsecured_the_boxs_own_tools_are_served_and_told_why_it_is_closed(self):
-        # Who is the box is nginx's verdict on the connection (X-JAAQL-Peer, jaaql/mvc/box_peer.py): the loopback, the box's own addresses,
-        # a developer's bridge gateway; and a request straight to gunicorn without nginx (here the test client, from 127.0.0.1)
+        # Who is the box is nginx's verdict on the connection (X-JAAQL-Peer with this start's key, jaaql/mvc/box_peer.py): the loopback, the
+        # box's own addresses, a developer's bridge gateway; and a request to the debugging server from its own machine (here the test
+        # client, from 127.0.0.1)
         self.controller.model.secured = False
         self.controller.model.jaaql_database_closed_header = lambda: "since 2026-12-14 10:00:00 UTC, attempt 9: registered owns table x"
-        for headers in [{}, {"X-JAAQL-Peer": "box", "X-Real-IP": "127.0.0.1"}, {"X-JAAQL-Peer": "box", "X-Real-IP": "172.17.0.1"},
-                        {"X-JAAQL-Peer": "box", "X-Real-IP": "203.0.113.20"}]:
-            with self.subTest(headers=headers):
+        verdict = {"X-JAAQL-Peer": "box " + "5eb0c7a1" * 8}
+        for headers in [{}, {**verdict, "X-Real-IP": "127.0.0.1"}, {**verdict, "X-Real-IP": "172.17.0.1"}, {**verdict, "X-Real-IP": "203.0.113.20"}]:
+            with self.subTest(headers=headers), mock.patch.object(box_peer, "_key", "5eb0c7a1" * 8):
                 res = self.client.get(ENDPOINT__is_alive, headers=headers)
                 self.assertEqual(HTTPStatus.OK, res.status_code)
                 self.assertEqual('"OK"', res.get_data(as_text=True).strip())
@@ -513,8 +514,9 @@ class TestClosedToAllButTheBoxsOwnTools(SlowQueryCase):
         # only on a developer's box: neither makes a request the box's own without nginx's verdict
         self.controller.model.secured = False
         for headers in [{"X-Real-IP": "127.0.0.1"}, {"X-Real-IP": "172.17.0.1"}, {"X-JAAQL-Peer": "outside", "X-Real-IP": "127.0.0.1"},
-                        {"X-JAAQL-Peer": "outside", "X-Real-IP": "172.17.0.1"}, {"X-JAAQL-Peer": "outside", "X-Real-IP": "::1"}]:
-            with self.subTest(headers=headers):
+                        {"X-JAAQL-Peer": "outside", "X-Real-IP": "172.17.0.1"}, {"X-JAAQL-Peer": "outside", "X-Real-IP": "::1"},
+                        {"X-JAAQL-Peer": "box", "X-Real-IP": "127.0.0.1"}, {"X-JAAQL-Peer": "box " + "0" * 64, "X-Real-IP": "127.0.0.1"}]:
+            with self.subTest(headers=headers), mock.patch.object(box_peer, "_key", "5eb0c7a1" * 8):
                 self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, self.client.get(ENDPOINT__is_alive, headers=headers).status_code)
 
     def test_once_secured_everyone_is_served_and_nobody_is_told_it_is_closed(self):

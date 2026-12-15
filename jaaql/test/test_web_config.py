@@ -33,8 +33,9 @@ INSTALL_PATH = "/JAAQL-middleware-python"
 # subprocess.run itself, which run_set_web_config patches (model.subprocess is this module's subprocess)
 SUBPROCESS_RUN = subprocess.run
 
-# What docker/nginx_site.sh writes before the servers: who is the box itself, nginx's verdict on the caller that every location proxying to
-# JAAQL passes on ($jaaql_peer, test_box_peer), and the rate limits' zones, which never count the box itself
+# What docker/nginx_site.sh writes before the servers: who is the box itself and the rate limits' zones, which never count the box itself;
+# with the map of nginx's verdict on the caller that every location proxying to JAAQL passes on ($jaaql_peer, test_box_peer), which
+# docker/nginx_peer.sh writes into conf.d/jaaql-peer.conf with a new key at every start of the container
 HTTP_LEVEL = """geo $realip_remote_addr $jaaql_peer_is_box_address {
     default    0;
     127.0.0.1  1;
@@ -49,7 +50,7 @@ map "$jaaql_peer_is_box_address$jaaql_peer_is_own_address" $jaaql_peer_is_local 
     default  1;
 }
 map $jaaql_peer_is_local $jaaql_peer {
-    1        box;
+    1        "box 5eb0c7a15eb0c7a15eb0c7a15eb0c7a15eb0c7a15eb0c7a15eb0c7a15eb0c7a1";
     default  outside;
 }
 map $jaaql_peer_is_local $jaaql_request_limit_key {

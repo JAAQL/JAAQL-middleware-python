@@ -103,6 +103,29 @@ def _post_set_web_config_if_present(base_url: str, bypass_header: dict) -> None:
         raise RuntimeError(f"Could not apply web config, status={res.status_code}, body={res.text}")
 
 
+# Left by the entrypoint when it wrote /etc/nginx/conf.d/jaaql.conf again over one an older JAAQL wrote, which held the application's nginx
+# config (docker/entrypoint.sh, SITE_MERGE_AGAIN_FILE)
+FILE__merge_web_config_again = "/run/jaaql/merge-web-config-again"
+
+
+def _merge_the_web_config_again(base_url: str, bypass_header: dict) -> None:
+    # The application's nginx config merged into the jaaql.conf the entrypoint wrote again, as the last deploy did: a box is then not left
+    # without its own locations until its next deploy. A failure is printed and the box serves JAAQL's own config, as after an upgrade
+    if not exists(FILE__merge_web_config_again):
+        return
+    try:
+        os.remove(FILE__merge_web_config_again)
+        res = requests.post(base_url + "/internal/set-web-config", headers=bypass_header, timeout=60)
+        if res.status_code == 200:
+            print("The application's nginx config is merged again into the jaaql.conf written at this start", file=sys.stderr, flush=True)
+        else:
+            print("Could not merge the application's nginx config again into the jaaql.conf written at this start (%d): %s. The box serves "
+                  "JAAQL's own config until the next deploy" % (res.status_code, res.text[:2000]), file=sys.stderr, flush=True)
+    except Exception as ex:
+        print("Could not merge the application's nginx config again into the jaaql.conf written at this start: %s: %s. The box serves "
+              "JAAQL's own config until the next deploy" % (type(ex).__name__, ex), file=sys.stderr, flush=True)
+
+
 def _run_psql_file(file_path: str, username: str, database: str) -> None:
     # Always connect as postgres — JAAQL roles are typically NOLOGIN and may
     # lack schema privileges.  We run inside the container as root so this is safe.
@@ -640,6 +663,7 @@ def bootup(vault_key, is_gunicorn: bool = False, install_on_bootup: bool = True)
         print("JAAQL's migrations failed (%d), so the migrations manager stops here, without the autorun scripts and the application's "
               "migrations: %s" % (res.status_code, res.text[:2000]), file=sys.stderr, flush=True)
     if res.status_code == 200:
+        _merge_the_web_config_again(base_url, bypass_header)
         _run_autorun_pattern(base_url, bypass_header)
         _run_app_migrations(base_url, bypass_header)
         flask_app = create_app()

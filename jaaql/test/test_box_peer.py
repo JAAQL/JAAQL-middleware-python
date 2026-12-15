@@ -1,13 +1,16 @@
 """
 Who is the box itself is decided once, by the container's nginx, from the address of the connection (docker/nginx_site.sh): 127.0.0.1 or
 ::1, one of the box's own addresses calling itself, or, on a developer's box (JAAQL_DEV_UNSAFE_POSTGRES=TRUE), Docker's bridge gateway
-172.17.0.1. nginx gives JAAQL the verdict in X-JAAQL-Peer from every location that proxies to it, set_web_config adds that line to the
-application's own locations, and a request that sends the header itself is refused. JAAQL follows the verdict alone (jaaql/mvc/box_peer.py)
+172.17.0.1. nginx gives JAAQL the verdict in X-JAAQL-Peer from every location that proxies to it, "box" with a key made at every start of
+the container (docker/nginx_peer.sh) or "outside", set_web_config adds that line to the application's own locations with what they inherited,
+and a request that sends the header itself is refused. JAAQL follows the verdict alone, and only with the key (jaaql/mvc/box_peer.py)
 for the bypass keys, /flush-cache, /cron, /build-time, PREVENT_ARBITRARY_QUERIES and a session's address binding, as nginx does for the
 password log-in. The site's server and the localhost server carry the same rate limits for every caller but the box itself, whatever Host a
 caller sends. These are the rows of the security review before JAAQL 5.3.38 that matter, made tests: Host: localhost and its variants, the
 forwarding headers, an application's nginx.config that turns on the real_ip module, the path variants of the password log-in, the bridge
-gateway on a box that is not a developer's, and the rate limits.
+gateway on a box that is not a developer's, and the rate limits. Since 5.3.41 also the rows of the review before 5.3.39 that it left: a
+location that passes no verdict (an older JAAQL's, a hand-made one) makes every caller outside instead of the box, a location that inherits
+its proxy_set_header lines keeps them beside the verdict, and a location that relays to the box's own nginx is refused.
 
     python -m unittest jaaql.test.test_box_peer
 
@@ -48,21 +51,35 @@ from monitor.main import HEADER__security_bypass
 
 REPOSITORY = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SITE_SCRIPT = os.path.join(REPOSITORY, "docker", "nginx_site.sh")
+PEER_SCRIPT = os.path.join(REPOSITORY, "docker", "nginx_peer.sh")
 # The image moves docker/entrypoint.sh to /entrypoint.sh and leaves the Dockerfile out (Dockerfile.dockerignore)
 ENTRYPOINT = next((p for p in (os.path.join(REPOSITORY, "docker", "entrypoint.sh"), "/entrypoint.sh") if os.path.isfile(p)), None)
 DOCKERFILE = os.path.join(REPOSITORY, "docker", "Dockerfile")
 INSTALL_PATH = "/JAAQL-middleware-python"
 SITE = "box.example.test"
 
+# This start's key of nginx's verdict (docker/nginx_peer.sh), as JAAQL reads it from box_peer.FILE__peer_key
+KEY = "5eb0c7a1" * 8
+VERDICT__box = "box " + KEY
 # What nginx sends JAAQL (docker/nginx_site.sh): the verdict and X-Real-IP, the address it names the caller ($remote_addr)
-BOX = {"X-JAAQL-Peer": "box", "X-Real-IP": "127.0.0.1"}
-BOX_OWN_ADDRESS = {"X-JAAQL-Peer": "box", "X-Real-IP": "203.0.113.20"}
+BOX = {"X-JAAQL-Peer": VERDICT__box, "X-Real-IP": "127.0.0.1"}
+BOX_OWN_ADDRESS = {"X-JAAQL-Peer": VERDICT__box, "X-Real-IP": "203.0.113.20"}
 OUTSIDE = {"X-JAAQL-Peer": "outside", "X-Real-IP": "198.51.100.7"}
 # An application's nginx.config with the real_ip module trusting X-Forwarded-For: X-Real-IP says loopback, the verdict does not
 OUTSIDE_SAYING_LOOPBACK = {"X-JAAQL-Peer": "outside", "X-Real-IP": "127.0.0.1"}
 OUTSIDE_SAYING_BRIDGE = {"X-JAAQL-Peer": "outside", "X-Real-IP": "172.17.0.1"}
-# Through an nginx location JAAQL did not write: an address and no verdict
+# Through an nginx location JAAQL did not write: an address and no verdict, or the verdict a caller sent itself, which names no key
 NO_VERDICT_LOOPBACK = {"X-Real-IP": "127.0.0.1"}
+FORGED = {"X-JAAQL-Peer": "box", "X-Real-IP": "198.51.100.7"}
+FORGED_NO_ADDRESS = {"X-JAAQL-Peer": "box"}
+
+
+def setUpModule():
+    box_peer._key = KEY
+
+
+def tearDownModule():
+    box_peer._key = None
 
 # An application's nginx.config as BATON's nginx pattern writes it for a box (fewer headers), with Sentinel's own ingest location and the
 # Keycloak proxy, which does not go to JAAQL
@@ -129,6 +146,14 @@ def site_config(**environ):
             return f.read()
 
 
+def peer_files(directory):
+    # The verdict's map and its key as docker/nginx_peer.sh writes them at a start of the container: (map text, key)
+    conf, key = os.path.join(directory, "jaaql-peer.conf"), os.path.join(directory, "run", "peer.key")
+    subprocess.run(["sh", PEER_SCRIPT, conf, key], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, check=True, capture_output=True)
+    with open(conf, encoding="utf-8") as f, open(key, encoding="utf-8") as k:
+        return f.read(), k.read().strip()
+
+
 def merged(site, app_config=APP_CONFIG, install_path=INSTALL_PATH):
     # The site file set_web_config writes over site with app_config, as on a box
     with mock.patch.dict(os.environ, {"JAAQL_HTTP3": "FALSE"}):
@@ -161,7 +186,12 @@ class TestCaller(unittest.TestCase):
                                       (OUTSIDE_SAYING_LOOPBACK, "127.0.0.1", False), (OUTSIDE_SAYING_BRIDGE, "172.17.0.1", False),
                                       ({"X-JAAQL-Peer": "outside", "X-Real-IP": "::1"}, "::1", False),
                                       ({"X-JAAQL-Peer": "BOX", "X-Real-IP": "127.0.0.1"}, "127.0.0.1", False),
-                                      ({"X-JAAQL-Peer": "", "X-Real-IP": "127.0.0.1"}, "127.0.0.1", False)]:
+                                      ({"X-JAAQL-Peer": "", "X-Real-IP": "127.0.0.1"}, "127.0.0.1", False),
+                                      (FORGED, "198.51.100.7", False), (FORGED_NO_ADDRESS, "127.0.0.1", False),
+                                      ({"X-JAAQL-Peer": "box " + "0" * 64, "X-Real-IP": "127.0.0.1"}, "127.0.0.1", False),
+                                      ({"X-JAAQL-Peer": VERDICT__box + " ", "X-Real-IP": "127.0.0.1"}, "127.0.0.1", False),
+                                      ({"X-JAAQL-Peer": KEY, "X-Real-IP": "127.0.0.1"}, "127.0.0.1", False),
+                                      ({"X-JAAQL-Peer": "box \u00e9" + KEY[2:], "X-Real-IP": "127.0.0.1"}, "127.0.0.1", False)]:
             with self.subTest(headers=headers):
                 peer = caller(headers, "")
                 self.assertEqual((address, box), (peer, is_the_box(peer)))
@@ -173,13 +203,32 @@ class TestCaller(unittest.TestCase):
                 self.assertFalse(is_the_box(peer))
                 self.assertEqual(real_ip.split(",")[0], peer)
 
-    def test_the_unix_socket_without_nginx_is_the_box(self):
-        # JAAQL's own services and its migration manager call http+unix://.../jaaql.sock: gunicorn has no peer address for them
+    def test_the_unix_socket_without_a_verdict_is_outside(self):
+        # Up to 5.3.40 it was the box: a location that passed neither the verdict nor X-Real-IP made every caller the box. JAAQL's own
+        # processes send the verdict themselves (TestJAAQLsOwnProcesses)
         for remote_addr in ["", None]:
             with self.subTest(remote_addr=remote_addr):
                 peer = caller({}, remote_addr)
-                self.assertTrue(is_the_box(peer))
+                self.assertFalse(is_the_box(peer))
                 self.assertEqual("127.0.0.1", peer)
+                self.assertTrue(is_the_box(caller({"X-JAAQL-Peer": VERDICT__box}, remote_addr)))
+
+    def test_without_a_key_nobody_is_the_box_by_a_verdict(self):
+        # Outside a container, or where the key cannot be read: the debugging server's own machine is still the box without nginx
+        with mock.patch.object(box_peer, "_key", None), mock.patch.object(box_peer, "FILE__peer_key", os.path.join(REPOSITORY, "no-such-key")):
+            for headers in [BOX, {"X-JAAQL-Peer": "box "}, {"X-JAAQL-Peer": "box"}]:
+                self.assertFalse(is_the_box(caller(headers, "")))
+            self.assertTrue(is_the_box(caller({}, "127.0.0.1")))
+
+    def test_the_key_is_read_from_its_file_once(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(box_peer, "_key", None):
+            path = os.path.join(directory, "peer.key")
+            with open(path, "w") as f:
+                f.write("ab" * 32 + "\n")
+            with mock.patch.object(box_peer, "FILE__peer_key", path):
+                self.assertEqual("box " + "ab" * 32, box_peer.box_verdict())
+                os.remove(path)
+                self.assertTrue(is_the_box(caller({"X-JAAQL-Peer": "box " + "ab" * 32}, "")))
 
     def test_the_debugging_server_over_tcp_counts_the_loopback_only(self):
         for remote_addr, box in [("127.0.0.1", True), ("::1", True), ("172.17.0.1", False), ("203.0.113.20", False), ("127.0.0.2", False)]:
@@ -206,6 +255,51 @@ class TestCaller(unittest.TestCase):
             self.assertFalse(is_the_box(made), repr(made))
 
 
+class TestJAAQLsOwnProcesses(unittest.TestCase):
+    """
+    The migrations manager, the monitor it runs, JAAQL's own migrations and Sentinel at "_" call gunicorn's socket without nginx
+    (http+unix://, requests_unixsocket): jaaql/patch.py makes each of their requests there carry the box's verdict with this start's key,
+    and no request to anything else
+    """
+
+    def headers_sent(self, url, adapter_class):
+        import requests
+        request = requests.Request("GET", url, headers={"X-JAAQL-Peer": "outside"}).prepare()
+        adapter_class().add_headers(request)
+        return request.headers.get("X-JAAQL-Peer")
+
+    def test_a_request_to_jaaql_s_socket_carries_the_verdict_and_no_other(self):
+        from requests_unixsocket.adapters import UnixAdapter
+        import urllib.parse
+
+        class Adapter(UnixAdapter):
+            pass
+        box_peer.send_the_box_verdict(Adapter)
+        box_peer.send_the_box_verdict(Adapter)
+        socket_url = "http+unix://" + urllib.parse.quote(INSTALL_PATH + "/jaaql.sock", safe="")
+        with mock.patch.dict(os.environ, {"INSTALL_PATH": INSTALL_PATH}):
+            self.assertEqual(VERDICT__box, self.headers_sent(socket_url + "/internal/execute-migrations", Adapter))
+            self.assertEqual(VERDICT__box, self.headers_sent(socket_url + "/sentinel/reporting/error?x=1", Adapter))
+            # Another socket keeps what the request had
+            other = "http+unix://" + urllib.parse.quote("/run/other.sock", safe="")
+            self.assertEqual("outside", self.headers_sent(other + "/x", Adapter))
+            self.assertEqual("outside", self.headers_sent("http+unix://" + urllib.parse.quote(INSTALL_PATH + "/jaaql.sock.x", safe="") + "/x",
+                                                          Adapter))
+            # Without a key nothing is added
+            with mock.patch.object(box_peer, "_key", None), mock.patch.object(box_peer, "FILE__peer_key", "/nonexistent/peer.key"):
+                self.assertEqual("outside", self.headers_sent(socket_url + "/x", Adapter))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual("outside", self.headers_sent(socket_url + "/x", Adapter))
+        self.assertTrue(box_peer.is_the_box(caller({"X-JAAQL-Peer": VERDICT__box}, "")))
+
+    def test_jaaql_s_monkey_patch_installs_it(self):
+        with open(os.path.join(REPOSITORY, "jaaql", "patch.py"), encoding="utf-8") as f:
+            patch = f.read()
+        self.assertIn("requests_unixsocket.monkeypatch()\n", patch)
+        self.assertIn("send_the_box_verdict(UnixAdapter)", patch)
+        self.assertLess(patch.index("requests_unixsocket.monkeypatch()"), patch.index("send_the_box_verdict(UnixAdapter)"))
+
+
 class TestTheModelFollowsTheVerdict(unittest.TestCase):
     """The checks of JAAQLModel that ask whether the caller is the box itself"""
 
@@ -219,7 +313,9 @@ class TestTheModelFollowsTheVerdict(unittest.TestCase):
                 ("outside", caller(OUTSIDE, ""), False), ("outside, X-Real-IP 127.0.0.1", caller(OUTSIDE_SAYING_LOOPBACK, ""), False),
                 ("outside, X-Real-IP 172.17.0.1", caller(OUTSIDE_SAYING_BRIDGE, ""), False),
                 ("X-Real-IP 127.0.0.1 without a verdict", caller(NO_VERDICT_LOOPBACK, ""), False),
-                ("a plain 127.0.0.1", "127.0.0.1", False), ("the socket", caller({}, ""), True)]
+                ("a caller's own verdict box, passed on by a location without the verdict", caller(FORGED, ""), False),
+                ("a plain 127.0.0.1", "127.0.0.1", False), ("the socket without a verdict", caller({}, ""), False),
+                ("the socket, from JAAQL's own process", caller({"X-JAAQL-Peer": VERDICT__box}, ""), True)]
 
     def test_flush_cache_cron_and_build_time(self):
         for label, peer, box in self.each_caller():
@@ -306,7 +402,10 @@ class TestRoutesFollowTheVerdict(SlowQueryCase):
                ("X-Real-IP 127.0.0.1 without a verdict", NO_VERDICT_LOOPBACK, "127.0.0.1", False),
                ("X-Forwarded-For and Forwarded 127.0.0.1, verdict outside", {**OUTSIDE, "X-Forwarded-For": "127.0.0.1",
                                                                               "Forwarded": "for=127.0.0.1"}, "127.0.0.1", False),
-               ("the socket", {}, "", True), ("the debugging server, from elsewhere", {}, "203.0.113.20", False),
+               ("a caller's own verdict box, passed on by a location without the verdict", FORGED, "", False),
+               ("the same without an address", FORGED_NO_ADDRESS, "", False),
+               ("the socket without a verdict", {}, "", False), ("the socket, from JAAQL's own process", {"X-JAAQL-Peer": VERDICT__box}, "", True),
+               ("the debugging server, from elsewhere", {}, "203.0.113.20", False),
                ("the debugging server, from elsewhere, sending the verdict box", BOX, "203.0.113.20", False)]
 
     def test_the_bypass_key(self):
@@ -370,6 +469,94 @@ class TestMergePassesTheVerdict(unittest.TestCase):
         # A comment that names the socket is no location
         self.assertIn(PEER_LINE, merged(site_config(), APP_CONFIG.replace("    location /api/ {\n", "    # JAAQL is on jaaql.sock\n    location /api/ {\n")))
 
+    def test_a_location_keeps_the_proxy_set_header_lines_it_inherited(self):
+        # The review's row: the server sets Host, X-Real-IP and X-Forwarded-*, the location none of its own. Up to 5.3.40 the verdict line
+        # cut them off: nginx -t passed, JAAQL saw every caller as 127.0.0.1 and refused a person's token, bound to their own address
+        server_level = ("    charset UTF-8;\n    proxy_set_header Host $http_host;\n    proxy_set_header X-Real-IP $remote_addr;\n"
+                        "    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;\n")
+        app_config = server_level + "    location /api/ {\n        proxy_pass http://unix:/j/jaaql.sock:/;\n    }\n" \
+                                    "    location /own/ {\n        proxy_pass http://unix:/j/jaaql.sock:/;\n        proxy_set_header Host x;\n    }"
+        for server in servers(merged(site_config(), app_config))[:2]:
+            self.assertIn("    location /api/ {\n        proxy_pass http://unix:/j/jaaql.sock:/;\n        " + PEER_LINE + "\n"
+                          "        proxy_set_header Host $http_host;\n        proxy_set_header X-Real-IP $remote_addr;\n"
+                          "        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;\n    }", server)
+            # A location with a line of its own inherited nothing, and gets nothing
+            self.assertIn("    location /own/ {\n        proxy_pass http://unix:/j/jaaql.sock:/;\n        " + PEER_LINE + "\n"
+                          "        proxy_set_header Host x;\n    }", server)
+            # The server's own lines stay where they were
+            self.assertIn(server_level.replace("    charset UTF-8;\n", ""), server)
+
+    def test_a_nested_location_keeps_what_the_nearest_level_with_lines_gives_it(self):
+        app_config = ("    charset UTF-8;\n    proxy_set_header X-Real-IP $remote_addr;\n    location / {\n        proxy_set_header Host $host;\n"
+                      "        location /api/ { proxy_pass http://unix:/j/jaaql.sock:/; }\n        location /plain/ {\n"
+                      "            if ($request_method = POST) { return 405; }\n            location /plain/api/ {\n"
+                      "                proxy_pass http://unix:/j/jaaql.sock:/;\n            }\n        }\n    }")
+        text = merged(site_config(), app_config)
+        self.assertIn("location /api/ { proxy_pass http://unix:/j/jaaql.sock:/; " + PEER_LINE + " proxy_set_header Host $host; }", text)
+        self.assertIn("                proxy_pass http://unix:/j/jaaql.sock:/;\n                " + PEER_LINE + "\n"
+                      "                proxy_set_header Host $host;\n            }", text)
+        self.assertNotIn("proxy_set_header X-Real-IP $remote_addr; }", text)
+
+    def test_an_included_file_s_lines_count_as_the_level_s_own(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, "proxy_params"), "w") as f:
+                f.write("proxy_set_header Host $http_host;\nproxy_set_header X-Real-IP $remote_addr; # the caller\n")
+            with mock.patch.object(model, "WEB_CONFIG__nginx_directory", directory):
+                # In the server: copied into the location, as nginx would have passed them down
+                text = merged(site_config(), "    charset UTF-8;\n    include proxy_params;\n    location /api/ {\n"
+                                             "        proxy_pass http://unix:/j/jaaql.sock:/;\n    }")
+                self.assertIn("jaaql.sock:/;\n        " + PEER_LINE + "\n        proxy_set_header Host $http_host;\n"
+                              "        proxy_set_header X-Real-IP $remote_addr;\n    }", text)
+                # In the location itself (BATON's patterns of 2024): its own lines, so nothing is copied
+                text = merged(site_config(), "    charset UTF-8;\n    proxy_set_header Host x;\n    location /api {\n        include proxy_params;\n"
+                                             "        proxy_pass http://unix:/j/jaaql.sock:/;\n    }")
+                self.assertIn("        include proxy_params;\n        proxy_pass http://unix:/j/jaaql.sock:/;\n        " + PEER_LINE + "\n    }", text)
+
+    def test_a_quoted_verdict_of_the_application_s_own_is_dropped_too(self):
+        app_config = APP_CONFIG.replace("        proxy_set_header X-Forwarded-Proto $scheme;\n",
+                                        "        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header \"X-JAAQL-Peer\" \"box\";\n")
+        text = merged(site_config(), app_config)
+        self.assertNotIn('"X-JAAQL-Peer"', text)
+        for server in servers(text)[:2]:
+            self.assertEqual(1, blocks(server, "    location /api/ {")[0].count("X-JAAQL-Peer"))
+
+    def test_a_location_that_relays_to_the_box_s_own_nginx_is_refused(self):
+        # The review's /relay/: every caller of the location reached nginx again from 127.0.0.1, and was the box
+        for target in ["http://127.0.0.1/api/", "http://127.0.0.1:80/api/", "http://localhost/api/", "https://localhost", "http://[::1]/api/",
+                       "http://127.0.0.2/api/", "http://0.0.0.0/", "http://LOCALHOST./api/", "http://[::ffff:127.0.0.1]/api/",
+                       "http://%s/api/" % SITE, "https://www.%s/" % SITE, "http://api.localhost/"]:
+            with self.subTest(target=target):
+                with self.assertRaises(HttpStatusException) as raised:
+                    merged(site_config(IS_HTTPS="TRUE"), "    charset UTF-8;\n    location /relay/ {\n        proxy_pass %s;\n"
+                                                         "        proxy_set_header Host localhost;\n    }" % target)
+                self.assertEqual(500, raised.exception.response_code)
+                self.assertIn("relays its callers to this box's own nginx (proxy_pass %s;)" % target, raised.exception.message)
+        for target in ["http://$host/api/", "$scheme://127.0.0.1/api/", "http://127.0.0.1:$server_port/", "$target"]:
+            with self.subTest(target=target):
+                with self.assertRaises(HttpStatusException) as raised:
+                    merged(site_config(), "    charset UTF-8;\n    location /relay/ {\n        proxy_pass %s;\n    }" % target)
+                self.assertIn("relays its callers to a server a variable names", raised.exception.message)
+
+    def test_a_location_that_relays_elsewhere_is_merged(self):
+        # Keycloak on the box's loopback is no nginx of the box's; BATON's identity server; an address of nobody's (TEST-NET)
+        for target in ["http://127.0.0.1:8080", "http://localhost:8080/realms/", "https://192.0.2.1", "http://198.51.100.7/api/$uri",
+                       "http://192.0.2.1:80/x?$args", "http://unix:/run/other.sock:/"]:
+            with self.subTest(target=target):
+                self.assertIn("proxy_pass %s;\n" % target,
+                              merged(site_config(), "    charset UTF-8;\n    location /x/ {\n        proxy_pass %s;\n    }" % target))
+
+    def test_an_address_the_box_holds_is_the_box(self):
+        with mock.patch.object(model.socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.20", 80))]), \
+                mock.patch.object(model, "_is_the_box_s_address", side_effect=lambda address: address == "203.0.113.20"):
+            with self.assertRaises(HttpStatusException):
+                merged(site_config(), "    charset UTF-8;\n    location /x/ {\n        proxy_pass http://the-box.example/;\n    }")
+            self.assertIn("proxy_pass http://the-box.example:8080/;",
+                          merged(site_config(), "    charset UTF-8;\n    location /x/ {\n        proxy_pass http://the-box.example:8080/;\n    }"))
+        with mock.patch.dict(os.environ, {"JAAQL_DEV_UNSAFE_POSTGRES": "TRUE"}):
+            self.assertTrue(model._is_the_box_s_address("172.17.0.1"))
+        with mock.patch.dict(os.environ, {"JAAQL_DEV_UNSAFE_POSTGRES": "FALSE"}):
+            self.assertFalse(model._is_the_box_s_address("172.17.0.1"))
+
     def test_repeated_merges_write_the_first_one_s_text(self):
         for app_config in [APP_CONFIG, REAL_IP_IN_THE_SERVER, A_VERDICT_OF_ITS_OWN]:
             first = merged(site_config(IS_HTTPS="TRUE"), app_config)
@@ -401,6 +588,54 @@ class TestTheEntrypointWritesTheSite(unittest.TestCase):
         if os.path.isfile(DOCKERFILE):
             with open(DOCKERFILE, encoding="utf-8") as f:
                 self.assertIn("    dos2unix $INSTALL_PATH/docker/nginx_site.sh && \\\n", f.read())
+
+    def test_every_start_makes_a_new_key_known_only_to_root(self):
+        with open(ENTRYPOINT or SITE_SCRIPT, encoding="utf-8") as f:
+            entrypoint = f.read()
+        if ENTRYPOINT is not None:
+            # At every start, after jaaql.conf whether it was kept or not, and before nginx and JAAQL start
+            self.assertIn("\nfi\nsh $INSTALL_PATH/docker/nginx_peer.sh $PEER_FILE $PEER_KEY_FILE\n", entrypoint)
+            self.assertIn("PEER_FILE=/etc/nginx/conf.d/jaaql-peer.conf\nPEER_KEY_FILE=%s\n" % box_peer.FILE__peer_key, entrypoint)
+            self.assertLess(entrypoint.index("docker/nginx_peer.sh $PEER_FILE"), entrypoint.index("service nginx restart"))
+            self.assertLess(entrypoint.index("docker/nginx_peer.sh $PEER_FILE"), entrypoint.index("patch_mms.py"))
+        if os.path.isfile(DOCKERFILE):
+            with open(DOCKERFILE, encoding="utf-8") as f:
+                self.assertIn("    dos2unix $INSTALL_PATH/docker/nginx_peer.sh && \\\n", f.read())
+        with tempfile.TemporaryDirectory() as directory:
+            first, first_key = peer_files(directory)
+            second, second_key = peer_files(directory)
+            self.assertRegex(first_key, r"^[0-9a-f]{64}$")
+            self.assertNotEqual(first_key, second_key)
+            self.assertEqual('map $jaaql_peer_is_local $jaaql_peer {\n    1        "box %s";\n    default  outside;\n}\n' % second_key, second)
+            if hasattr(os, "geteuid"):
+                for path in [os.path.join(directory, "jaaql-peer.conf"), os.path.join(directory, "run", "peer.key")]:
+                    self.assertEqual(0o600, os.stat(path).st_mode & 0o777, path)
+            self.assertEqual([], [name for name in os.listdir(directory) if name.endswith(".new")])
+        # jaaql.conf says nothing of the key, nor who the box is in the verdict: only conf.d/jaaql-peer.conf does
+        for environ in [{}, {"IS_HTTPS": "TRUE"}]:
+            text = site_config(**environ)
+            self.assertNotRegex(text, r"\$jaaql_peer\s*\{")
+            self.assertIn("map \"$jaaql_peer_is_box_address$jaaql_peer_is_own_address\" $jaaql_peer_is_local {", text)
+
+    def test_a_kept_jaaql_conf_of_an_older_jaaql_is_written_again(self):
+        # The entrypoint's own test of a kept jaaql.conf (IS_HTTPS unchanged): used again only when it names $jaaql_peer_is_local and does not
+        # say itself who the box is (5.3.39 and 5.3.40 did, with no key; 5.3.38 and older named no verdict)
+        if ENTRYPOINT is None:
+            self.skipTest("neither docker/entrypoint.sh nor /entrypoint.sh is here")
+        with open(ENTRYPOINT, encoding="utf-8") as f:
+            condition = re.search(r"(?m)^  elif (.*) ; then\n    echo \"jaaql.conf was written by an older JAAQL", f.read()).group(1)
+        old_540 = site_config() + 'map $jaaql_peer_is_local $jaaql_peer {\n    1        box;\n    default  outside;\n}\n'
+        old_538 = re.sub(r"(?s)geo .*?\n\}\n", "", site_config()).replace("$jaaql_peer_is_local", "$x")
+        with tempfile.TemporaryDirectory() as directory:
+            for label, text, rewritten in [("this JAAQL's", site_config(), False), ("this JAAQL's, merged", merged(site_config()), False),
+                                           ("5.3.39 and 5.3.40", old_540, True), ("5.3.38 and older", old_538, True)]:
+                with self.subTest(label):
+                    path = os.path.join(directory, "jaaql.conf")
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(text)
+                    result = subprocess.run(["sh", "-c", "SITE_FILE=\"$1\"; if %s ; then echo again; else echo kept; fi" % condition, "sh", path],
+                                            capture_output=True, text=True)
+                    self.assertEqual("again" if rewritten else "kept", result.stdout.strip(), result.stderr)
 
     def test_the_box_is_the_loopback_its_own_addresses_and_on_a_developer_s_box_the_bridge_gateway(self):
         for environ, bridge in [({}, False), ({"JAAQL_DEV_UNSAFE_POSTGRES": "FALSE"}, False), ({"JAAQL_DEV_UNSAFE_POSTGRES": "true"}, False),
@@ -613,11 +848,13 @@ class TestNginxDecidesTheBox(unittest.TestCase):
         text = text.replace("    listen [::]:80 default_server;\n", "    listen [::]:%d default_server;\n" % self.port if self.ipv6 else "")
         with open(os.path.join(self.directory, "jaaql.conf"), "w") as f:
             f.write(text)
+        # The verdict's map with a new key, as at every start of the container
+        _, type(self).key = peer_files(self.directory)
         user = "user root;\n" if hasattr(os, "geteuid") and os.geteuid() == 0 else ""
         with open(os.path.join(self.directory, "nginx.conf"), "w") as f:
             f.write(user + f"pid {self.directory}/nginx.pid;\nerror_log {self.directory}/error.log;\nevents {{}}\nhttp {{\n    access_log off;\n"
                     + "".join(f"    {kind}_temp_path {self.directory}/{kind};\n" for kind in ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"])
-                    + f"    include {self.directory}/jaaql.conf;\n}}\n")
+                    + f"    include {self.directory}/jaaql-peer.conf;\n    include {self.directory}/jaaql.conf;\n}}\n")
         command = [os.environ["JAAQL_TEST_NGINX"], "-p", self.directory, "-c", self.directory + "/nginx.conf", "-e", self.directory + "/error.log"]
         tested = subprocess.run(command + ["-t"], capture_output=True, text=True)
         self.assertEqual(0, tested.returncode, tested.stderr)
@@ -692,9 +929,12 @@ class TestNginxDecidesTheBox(unittest.TestCase):
         return int(head.split(" ")[1]), head, rest
 
     def assert_peer(self, expected, source, **kwargs):
+        # "box" is the verdict with this start's key, which JAAQL takes for the box's, and "outside" what JAAQL takes for an outsider's
         status, seen = self.send(source, **kwargs)
         self.assertEqual(200, status, kwargs)
-        self.assertEqual([expected], seen["peer"], kwargs)
+        self.assertEqual(["box " + self.key if expected == "box" else expected], seen["peer"], kwargs)
+        with mock.patch.object(box_peer, "_key", self.key):
+            self.assertEqual(expected == "box", is_the_box(caller({"X-JAAQL-Peer": seen["peer"][0], "X-Real-IP": seen["real_ip"][0]}, "")))
         return seen
 
     def statuses(self, source, count, path="/api/internal/is-alive", host=SITE, headers=None):
@@ -776,7 +1016,7 @@ class TestNginxDecidesTheBox(unittest.TestCase):
             for source in self.box_sources():
                 for path, route in [("/api/oauth/token", "/oauth/token"), ("/api/oauth/cookie", "/oauth/cookie")]:
                     status, seen = self.send(source, path=path, host=host, method="POST", body=self.PASSWORD)
-                    self.assertEqual((200, route, ["box"], self.PASSWORD), (status, seen["path"], seen["peer"], seen["body"]))
+                    self.assertEqual((200, route, ["box " + self.key], self.PASSWORD), (status, seen["path"], seen["peer"], seen["body"]))
 
     def test_a_box_before_its_application_s_config(self):
         text = self.site()
@@ -941,6 +1181,46 @@ class TestNginxDecidesTheBox(unittest.TestCase):
                 time.sleep(0.5)
                 self.assert_peer("outside", "127.0.0.2")
                 self.assert_peer("outside", "127.0.0.2", host="localhost")
+
+    def test_a_location_that_passes_no_verdict_makes_every_caller_outside(self):
+        # The review's rows: a location that reaches the socket without the verdict line (an older JAAQL's jaaql.conf kept, a hand-made
+        # location) passes on what the caller sent. Up to 5.3.40 X-JAAQL-Peer: box from outside made the caller the box there (the reviewer
+        # got /api/flush-cache 200), and the box's own tools lost their verdict. Now no caller's verdict names this start's key, and the
+        # box's own tools go on through the box's own locations
+        foreign = ("    location /foreign/ {\n        proxy_pass http://unix:%s/jaaql.sock:/;\n        proxy_set_header X-Real-IP $remote_addr;\n"
+                   "    }\n    location /bare/ {\n        proxy_pass http://unix:%s/jaaql.sock:/;\n    }\n" % (self.directory, self.directory))
+        text = merged(self.site(), install_path=self.directory)
+        # Without the refusal of X-JAAQL-Peer, as in a jaaql.conf of 5.3.38, and the hand-made locations before the charset line
+        text = text.replace("    if ($http_x_jaaql_peer) { return 400; }\n", "").replace("    charset UTF-8;\n", foreign + "    charset UTF-8;\n")
+        self.serve(text)
+        with mock.patch.object(box_peer, "_key", self.key):
+            for path in ["/foreign/flush-cache", "/bare/flush-cache"]:
+                for source in ["127.0.0.2"] + self.box_sources():
+                    for sent in [{}, {"X-JAAQL-Peer": "box"}, {"X-JAAQL-Peer": "box " + "0" * 64}, {"X-JAAQL-Peer": "box", "X-Real-IP": "127.0.0.1"}]:
+                        with self.subTest(path=path, source=source, sent=sent):
+                            status, seen = self.send(source, path=path, headers=sent)
+                            self.assertEqual(200, status)
+                            self.assertFalse(is_the_box(caller({name: values[0] for name, values in
+                                                                [("X-JAAQL-Peer", seen["peer"]), ("X-Real-IP", seen["real_ip"])] if values}, "")))
+            # The box's own tools, through JAAQL's own locations, are the box
+            for source in self.box_sources():
+                self.assert_peer("box", source, path="/api/flush-cache", host="localhost")
+                self.assert_peer("box", source, path="/api/flush-cache")
+            self.assert_peer("outside", "127.0.0.2", path="/api/flush-cache", host="localhost")
+
+    def test_a_location_that_inherits_its_headers_keeps_them_beside_the_verdict(self):
+        # The review's row: Host, X-Real-IP and X-Forwarded-* at the server level and none in /api/. Up to 5.3.40 the verdict line cut them
+        # off, and JAAQL saw no X-Real-IP: every caller was 127.0.0.1 to it
+        app_config = APP_CONFIG.replace("    root /{{JAAQL_INSTALL_LOCATION}}/www;\n", "    root /{{JAAQL_INSTALL_LOCATION}}/www;\n"
+                                        "    proxy_set_header Host              $http_host;\n    proxy_set_header X-Real-IP         $remote_addr;\n"
+                                        "    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;\n")
+        app_config = app_config.replace("        proxy_set_header Host              $http_host;\n        proxy_set_header X-Real-IP         $remote_addr;\n"
+                                        "        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;\n"
+                                        "        proxy_set_header X-Forwarded-Proto $scheme;\n", "", 1)
+        self.assertNotIn("$remote_addr", blocks(app_config, "    location /api/ {")[0])
+        self.serve(merged(self.site(), app_config, install_path=self.directory))
+        self.assertEqual(["127.0.0.2"], self.assert_peer("outside", "127.0.0.2")["real_ip"])
+        self.assertEqual(["127.0.0.1"], self.assert_peer("box", "127.0.0.1")["real_ip"])
 
     def test_an_application_s_real_ip_setting_changes_nothing(self):
         for label, app_config in {"in the server": REAL_IP_IN_THE_SERVER, "in /api/": REAL_IP_IN_THE_LOCATION,
