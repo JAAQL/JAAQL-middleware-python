@@ -33,6 +33,7 @@ from jaaql.db.db_utils import create_interface_for_db, CONN_LOST__max_attempts
 from jaaql.db.db_utils_no_circ import submit
 from jaaql.exceptions.http_status_exception import HttpStatusException, ConnectionLostError, JaaqlInterpretableHandledError
 from jaaql.interpreter import interpret_jaaql
+from jaaql.mvc.public_frames import LOCK__public_frames
 
 CONFIG = {"DEBUG": {"output_query_exceptions": "false"}, "DATABASE": {"interface": "postgres"}, "SYSTEM": {"logging": False}}
 
@@ -41,7 +42,8 @@ TEST_DATABASE = "jaaql_test_lifecycle"
 TEST_ROLE = "jaaql_test_lifecycle_user"
 OTHER_ROLE = "jaaql_test_lifecycle_other"
 
-RESET_STATEMENTS = ["RESET ROLE;", "SELECT jaaql_extension.jaaql__reset_session_authorization('key');", "RESET ALL;"]
+RESET_STATEMENTS = ["RESET ROLE;", "SELECT jaaql_extension.jaaql__reset_session_authorization('key');", "RESET ALL;",
+                    db_pg_interface.QUERY__release_session_state]
 
 
 class ReturnedConnection:
@@ -128,7 +130,7 @@ class TestPutback(unittest.TestCase):
         self.assertEqual(conn, self.pool.returned[-1])
 
     def test_a_connection_that_cannot_be_reset_is_closed_and_still_returned(self):
-        for fail_on in ["rollback", "RESET ROLE", "jaaql__reset_session_authorization", "RESET ALL", "commit"]:
+        for fail_on in ["rollback", "RESET ROLE", "jaaql__reset_session_authorization", "RESET ALL", "pg_advisory_unlock_all", "commit"]:
             conn = ReturnedConnection(TransactionStatus.INTRANS, fail_on=fail_on)
             self.put_back(conn)
             self.assertEqual("close", conn.calls[-1], fail_on)
@@ -582,6 +584,24 @@ class TestConnectionLifecycleAgainstPostgres(unittest.TestCase):
         self.assertEqual([], self.audit())
         self.assertNothingLeaked()
         self.assertEqual({"cur": OTHER_ROLE, "ses": OTHER_ROLE}, self.identity())
+
+    def test_a_request_leaves_nothing_on_its_session_for_the_next(self):
+        # A session advisory lock, a LISTEN and a WITH HOLD cursor outlive the request's transaction on its pooled connection. Up to 5.3.40
+        # they stayed there for the connection's life: a person's pg_advisory_lock of JAAQL's own number held off JAAQL's lock of the public
+        # frames' grants (LOCK__public_frames), whose lock timeout then left the public pages closed
+        self.rows(self.request({"query": "SELECT pg_advisory_lock(%d)::text AS locked" % LOCK__public_frames}))
+        self.rows(self.request({"query": "LISTEN jaaql_test_channel"}))
+        self.rows(self.request({"query": "DECLARE jaaql_test_cursor CURSOR WITH HOLD FOR SELECT 1"}))
+        with psycopg.connect(self.test_uri) as other:
+            other.execute("SET LOCAL lock_timeout = '2s'")
+            other.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK__public_frames,))
+        self.assertEqual([], self.admin("SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND objid = %s", (LOCK__public_frames,)))
+        # The pool of three hands its connections out in turn: each is asked once
+        for _ in range(3):
+            self.assertEqual([{"channels": 0, "cursors": 0}], self.rows(self.request({
+                "query": "SELECT (SELECT count(*) FROM pg_listening_channels())::int AS channels, "
+                         "(SELECT count(*) FROM pg_cursors WHERE name = 'jaaql_test_cursor')::int AS cursors"})))
+        self.assertNothingLeaked()
 
     def test_a_connection_the_putback_cannot_reset_is_discarded_not_leaked(self):
         self.request({"query": "SELECT 1"})

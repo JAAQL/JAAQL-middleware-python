@@ -51,6 +51,8 @@ QUERY__dba_query_external = "SELECT pg_has_role(datdba::regrole, 'MEMBER') FROM 
 # Applies an interface's session_settings in one statement however many there are, names and values bound as parameters.
 # is_local = true: they end with the request's transaction (COMMIT or ROLLBACK), so they never reach a later checkout
 QUERY__apply_session_settings = "SELECT set_config(s.n, s.v, true) FROM unnest(%s::text[], %s::text[]) AS s(n, v)"
+# Run at the putback of a request's connection, after the reset of its authorization: what a request leaves on the session past its end
+QUERY__release_session_state = "CLOSE ALL; UNLISTEN *; SELECT pg_advisory_unlock_all();"
 
 try:
     # Pipeline mode needs libpq >= 14. create_app refuses to boot when this is False so a server
@@ -268,6 +270,10 @@ class DBPGInterface(DBInterface):
                     if hasattr(conn, "jaaql_reset_key"):
                         cursor.execute("SELECT jaaql_extension.jaaql__reset_session_authorization('" + str(conn.jaaql_reset_key) + "');")
                     cursor.execute("RESET ALL;")
+                    # What else of the request outlives its transaction on the session, which the pool keeps for up to 30 minutes: a
+                    # session advisory lock (one held on JAAQL's own number, LOCK__public_frames, closed the public pages), a LISTEN and a
+                    # WITH HOLD cursor. DISCARD ALL would also drop psycopg's prepared statements and cannot run in a transaction
+                    cursor.execute(QUERY__release_session_state)
                 conn.commit()
             except Exception:
                 # A connection that could not be reset must never serve another request, and must not be kept from the pool
