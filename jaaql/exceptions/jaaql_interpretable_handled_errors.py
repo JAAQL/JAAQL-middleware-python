@@ -82,12 +82,28 @@ class HandledProcedureError(JaaqlInterpretableHandledError):
         )
 
 
+def handled_records_in_detail(detail):
+    # The error records of a handled error in DETAIL, as raise_jaaql_handled_query_exception gives them to JAAQL's connections
+    # (CONN_OPTIONS__handled_error_detail); None when DETAIL holds none (a database generated before, a procedure's own DETAIL)
+    if not detail:
+        return None
+    try:
+        records = json.loads(detail)
+    except Exception:
+        return None
+    return records if isinstance(records, list) else None
+
+
 def handled_procedure_error_from_raise(ex):
     # A JQ000 raise carries a JSON array of error records, whether it surfaced during its statement or at
-    # COMMIT from a deferred trigger; one that does not is left to the caller as an unhandled error
+    # COMMIT from a deferred trigger; one that does not is left to the caller as an unhandled error. The records are in DETAIL,
+    # or, from a database generated before or a procedure that raises them itself, in the message
     diag = getattr(ex, "diag", None)
     if diag is None or diag.sqlstate != SQLStateJaaql:
         return None
+    records = handled_records_in_detail(diag.message_detail)
+    if records is not None:
+        return HandledProcedureError(message=None, index=None, table_name=None, descriptor=records)
     try:
         descriptor = json.loads(diag.message_primary)
     except Exception:

@@ -102,7 +102,8 @@ class TestConnectionString(unittest.TestCase):
             with self.subTest(db_name=db_name):
                 parsed = self.conninfo("localhost", 5432, db_name, "secret")
                 self.assertEqual({"keepalives": "1", "keepalives_idle": "10", "keepalives_interval": "5", "keepalives_count": "3",
-                                  "user": "jaaql_test_conninfo_user", "password": "secret", "dbname": db_name}, parsed)
+                                  "user": "jaaql_test_conninfo_user", "password": "secret", "dbname": db_name,
+                                  "options": "-c jaaql.handled_error_detail=on"}, parsed)
 
     def test_a_password_with_spaces_and_quotes_stays_one_value(self):
         self.assertEqual("p w'x \\ host=y", self.conninfo("localhost", 5432, "database", "p w'x \\ host=y")["password"])

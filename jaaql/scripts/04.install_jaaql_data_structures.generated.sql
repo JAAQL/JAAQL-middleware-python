@@ -47,9 +47,8 @@ CREATE DOMAIN _status_record AS _status_type
 
 CREATE FUNCTION raise_jaaql_handled_query_exception(_status _status_record)
 RETURNS void AS $$
-BEGIN
-	RAISE EXCEPTION '%',
-	(
+DECLARE
+	_errors text = (
 		SELECT json_agg(row_to_json(t))::text
 		FROM (
 			SELECT
@@ -59,7 +58,23 @@ BEGIN
 				e.column_name::text AS column_name
 			FROM unnest(_status.errors) AS e
 		) t
-	)
+	);
+BEGIN
+	IF current_setting('jaaql.handled_error_detail', true) = 'on' THEN
+		RAISE EXCEPTION '%',
+		(
+			SELECT json_agg(row_to_json(t))::text
+			FROM (
+				SELECT
+					e.table_name::text AS table_name,
+					e.index::integer AS index,
+					e.column_name::text AS column_name
+				FROM unnest(_status.errors) AS e
+			) t
+		)
+		USING ERRCODE = 'JQ000', DETAIL = _errors;
+	END IF;
+	RAISE EXCEPTION '%', _errors
 	USING ERRCODE = 'JQ000';
 END;
 $$ LANGUAGE plpgsql;

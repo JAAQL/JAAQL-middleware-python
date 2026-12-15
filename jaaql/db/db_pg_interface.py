@@ -51,6 +51,10 @@ ERR__verification_timed_out = "Authorization verification timed out"
 # auth-verification thread can wedge forever on a dead connection and, via the wait below, take
 # every authenticated request down with it. Ignored by libpq for unix-socket connections.
 CONN_STR__keepalives = " keepalives=1 keepalives_idle=10 keepalives_interval=5 keepalives_count=3"
+# Every connection asks the generated raise_jaaql_handled_query_exception for the error records of a handled error (JQ000) in DETAIL, which
+# PostgreSQL's log leaves out (log_error_verbosity = terse), instead of in the message, which it keeps: a record's message can quote a row's
+# values (the key a duplicate repeats). A database whose function predates the setting ignores it (handled_procedure_error_from_raise)
+CONN_OPTIONS__handled_error_detail = "-c jaaql.handled_error_detail=on"
 
 ERR__invalid_role = "Role not allowed, invalid format!"
 ERR__must_use_canned_query = "Must use canned query as you are not an admin!"
@@ -396,6 +400,8 @@ class DBPGInterface(DBInterface):
 
                 if str(port) != "5432":
                     conn_params["port"] = str(port)
+
+                conn_params["options"] = CONN_OPTIONS__handled_error_detail
 
                 # make_conninfo quotes every value, so no value can add a setting of its own (a database named
                 # "x host=elsewhere" would otherwise send the superuser credentials to that host)

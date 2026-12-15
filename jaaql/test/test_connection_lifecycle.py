@@ -282,6 +282,44 @@ class TestCommitErrors(unittest.TestCase):
         self.assertEqual((UnhandledProcedureError, 1005, "JQ000"), (type(commit_error), commit_error.error_code, commit_error.descriptor["sqlstate"]))
 
 
+class HandledRaise(Exception):
+    def __init__(self, primary, detail):
+        super().__init__(primary)
+        self.diag = types.SimpleNamespace(sqlstate="JQ000", message_primary=primary, message_detail=detail)
+
+
+class TestHandledErrorRecords(unittest.TestCase):
+    """
+    A handled error (JQ000) raised on a connection of JAAQL by a database whose raise_jaaql_handled_query_exception reads
+    jaaql.handled_error_detail holds its records in DETAIL, which PostgreSQL's log leaves out, and in its message only their tables, codes and
+    columns, because a record's message can quote a row's values. One of an older database, or of a procedure that raises its records
+    itself, holds them in its message
+    """
+
+    RECORDS = [{"table_name": "person", "index": None, "error_code": "ALREADY_EXISTS", "message": "Person with Email (ann@example.org) already exists",
+                "column_name": "email"}]
+
+    def records(self, primary, detail):
+        from jaaql.exceptions.jaaql_interpretable_handled_errors import handled_procedure_error_from_raise
+        error = handled_procedure_error_from_raise(HandledRaise(primary, detail))
+        return None if error is None else (error.error_code, error.descriptor)
+
+    def test_the_records_are_read_from_detail(self):
+        primary = json.dumps([{key: value for key, value in self.RECORDS[0].items() if key != "message"}])
+        self.assertEqual((1003, self.RECORDS), self.records(primary, json.dumps(self.RECORDS)))
+
+    def test_the_records_of_an_older_database_are_read_from_the_message(self):
+        self.assertEqual((1003, self.RECORDS), self.records(json.dumps(self.RECORDS), None))
+
+    def test_a_detail_that_holds_no_records_leaves_the_message(self):
+        for detail in ["Refused by a rule", "{\"not\": \"a list\"}", ""]:
+            with self.subTest(detail=detail):
+                self.assertEqual((1003, self.RECORDS), self.records(json.dumps(self.RECORDS), detail))
+
+    def test_neither_holding_records_is_no_handled_error(self):
+        self.assertIsNone(self.records("JAAQL handled error", "not json"))
+
+
 class TestReconnecting(unittest.TestCase):
     """
     A pool that lost its connections tries to make new ones at most POOL__reconnect_delay_most apart, where psycopg_pool waits twice as long
