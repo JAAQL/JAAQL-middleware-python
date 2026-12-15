@@ -179,6 +179,14 @@ CONSTRAINT__account_id = "account_pkey"
 CONSTRAINT__account_username = "account_username_key"
 CONSTRAINT__account_sub = "account_sub_provider_tenant_key"
 
+# A wipe (clean) reboots Postgres and installs JAAQL again while the email service, the migrations manager and the other workers connect again;
+# a statement of the install that meets one of them in a deadlock (or waits out its lock_timeout) is cut off, and the wipe is then done again
+# from the reboot, as the install it left is half made. Up to 5.3.40 it answered 500 at once and left a box whose jaaql database or role was
+# missing, which every later build met ("jaaql does not exist") until the container was removed by hand
+SQLSTATE__deadlock_detected = "40P01"
+CLEAN__attempts = 3
+LINE__clean_retried = "The wipe met %s in attempt %d of %d, so it reboots Postgres and installs JAAQL again"
+
 PG__default_connection_string = "postgresql://postgres:%s@localhost:5432/jaaql"
 DIR__scripts = "scripts"
 FILE__audit_trail = "audit_trail.sql"
@@ -602,6 +610,20 @@ def health_check_failed(ex: Exception, body: str, reason: HealthCheckReason, ins
     if installed:
         reason.note(ex)
     return server_errors.in_place_of(HttpStatusException(body, HTTPStatus.SERVICE_UNAVAILABLE), ex)
+
+
+def _lock_conflict(ex: BaseException):
+    """ "a deadlock" or "the lock timeout" when the exception, or one it came from, is Postgres cutting off a statement for one, else None.
+    The install's errors reach clean as HttpStatusException with Postgres's message, a statement's own as psycopg's error with its sqlstate"""
+    while ex is not None:
+        sqlstate = getattr(ex, "sqlstate", None)
+        text = str(ex)
+        if sqlstate == SQLSTATE__deadlock_detected or "deadlock detected" in text:
+            return "a deadlock"
+        if sqlstate == SQLSTATE__lock_not_available or "canceling statement due to lock timeout" in text:
+            return "the lock timeout"
+        ex = ex.__cause__ or ex.__context__
+    return None
 
 
 class JAAQLModel(BaseJAAQLModel):
@@ -2012,12 +2034,8 @@ WHERE
         else:
             print("No headers set for local debugging server")
 
-    def clean(self, connection: DBInterface):
-        self.is_super_admin(connection)
-
+    def _reboot_and_install(self):
         if self.is_container:
-            if not self.vault.get_obj(VAULT_KEY__allow_jaaql_uninstall):
-                raise HttpStatusException("JAAQL not permitted to uninstall itself")
             DBPGInterface.close_all_pools()
             subprocess.call("./pg_reboot.sh", cwd="/")
         else:
@@ -2038,6 +2056,22 @@ WHERE
             False,
             self.vault.get_obj(VAULT_KEY__jaaql_db_password)
         )
+
+    def clean(self, connection: DBInterface):
+        self.is_super_admin(connection)
+
+        if self.is_container and not self.vault.get_obj(VAULT_KEY__allow_jaaql_uninstall):
+            raise HttpStatusException("JAAQL not permitted to uninstall itself")
+
+        for attempt in range(1, CLEAN__attempts + 1):
+            try:
+                self._reboot_and_install()
+                break
+            except Exception as ex:
+                met = _lock_conflict(ex)
+                if met is None or attempt == CLEAN__attempts:
+                    raise
+                print(LINE__clean_retried % (met, attempt, CLEAN__attempts), file=sys.stderr)
 
         # Postgres was just rebooted and reinstalled. Discard any connections opened against the old
         # postmaster during that window (by the cron/verifier/install) so the next request cannot be
