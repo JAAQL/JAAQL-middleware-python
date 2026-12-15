@@ -103,6 +103,33 @@ write_frozen_rule() {
   echo "    if (\$jaaql_frozen = \"frozen outside\") { return 503; }" >> $SITE_FILE
 }
 
+# The answers nginx gives of its own, before JAAQL sees the request: 403 to a password log-in from outside the box, 413 to a body over
+# client_max_body_size and 429 from the rate limits are JAAQL's error body (error_code, message, ...) as JSON to a request for /api/, as
+# JAAQL itself answers a client error, so that BATON hands them to the request's own error handler instead of taking nginx's HTML page for
+# an unexpected answer; every other request keeps nginx's own page. They are written before each server's charset, where set_web_config
+# leaves them, and hold in every location of the application's config that has no error_page of its own. The keys in the order JAAQL
+# writes them
+write_error_page() {
+  echo "    location = /__jaaql_error__/$1/api {" >> $SITE_FILE
+  echo "        internal;" >> $SITE_FILE
+  echo "        default_type application/json;" >> $SITE_FILE
+  echo "        return $1 '{\"error_code\": $2, \"message\": \"$3\", \"table_name\": null, \"index\": null, \"column_name\": null, \"descriptor\": null, \"set\": null}';" >> $SITE_FILE
+  echo "    }" >> $SITE_FILE
+  echo "    location = /__jaaql_error__/$1/page {" >> $SITE_FILE
+  echo "        internal;" >> $SITE_FILE
+  echo "        return $1;" >> $SITE_FILE
+  echo "    }" >> $SITE_FILE
+}
+
+write_error_pages() {
+  for status in 403 413 429; do
+    echo "    error_page $status /__jaaql_error__/$status/\$jaaql_error_body;" >> $SITE_FILE
+  done
+  write_error_page 403 1028 "A password log-in is answered only on the box itself"
+  write_error_page 413 1032 "The request is larger than the server accepts"
+  write_error_page 429 1033 "Too many requests at once. Please try again in a moment"
+}
+
 # JAAQL's password log-in (/api/oauth/token and /api/oauth/cookie) answers only the box itself. From anywhere else /api/oauth/token is
 # refused and /api/oauth/cookie logs in as the anonymous account whatever its body says, which is the log-in BATON's public frames send
 # (PUBLIC_CREDENTIALS in BATON.jaaql.ts, PASSWORD__anonymous in jaaql/constants.py), so no password sent from the internet is ever checked:
@@ -127,6 +154,7 @@ write_password_login_rule() {
   echo "        proxy_set_header Host              \$http_host;" >> $SITE_FILE
   echo "        proxy_set_header X-JAAQL-Peer      \$jaaql_peer;" >> $SITE_FILE
   echo "    }" >> $SITE_FILE
+  write_error_pages
 }
 
 echo "geo \$realip_remote_addr \$jaaql_peer_is_box_address {" >> $SITE_FILE
@@ -160,6 +188,10 @@ map "$jaaql_peer_is_local $uri" $jaaql_password_login {
     default                "";
     "0 /api/oauth/token"  refuse;
     "0 /api/oauth/cookie" anonymous;
+}
+map $request_uri $jaaql_error_body {
+    ~^/api/  api;
+    default  page;
 }
 EOF
 if [ "$ALLOW_UNLIMITED_REQUESTS" = "TRUE" ]; then

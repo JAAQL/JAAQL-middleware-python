@@ -490,6 +490,24 @@ class TestTheEntrypointWritesTheSite(unittest.TestCase):
                 # set_web_config leaves it as it is
                 self.assertEqual(expected, merged(text).count(default))
 
+    def test_nginx_s_own_refusals_are_answered_before_the_charset_in_both_servers(self):
+        for environ in [{}, {"IS_HTTPS": "TRUE"}, {"ALLOW_UNLIMITED_REQUESTS": "TRUE"}]:
+            with self.subTest(environ=environ):
+                text = site_config(**environ)
+                self.assertIn("map $request_uri $jaaql_error_body {\n    ~^/api/  api;\n    default  page;\n}\n", text)
+                for written in [text, merged(text)]:
+                    for server in servers(written)[:2]:
+                        for status, code in [("403", "1028"), ("413", "1032"), ("429", "1033")]:
+                            line = "    error_page %s /__jaaql_error__/%s/$jaaql_error_body;\n" % (status, status)
+                            self.assertEqual(1, server.count(line))
+                            self.assertLess(server.index(line), server.index("    charset UTF-8;"))
+                            api = blocks(server, "    location = /__jaaql_error__/%s/api {" % status)
+                            self.assertEqual(1, len(api))
+                            self.assertIn("        internal;\n        default_type application/json;\n", api[0])
+                            self.assertIn("\"error_code\": %s," % code, api[0])
+                            self.assertEqual(["    location = /__jaaql_error__/%s/page {\n        internal;\n        return %s;\n    }" % (status, status)],
+                                             blocks(server, "    location = /__jaaql_error__/%s/page {" % status))
+
     def test_is_frozen_writes_nothing_to_the_log_that_was_meant_for_the_file(self):
         # TGhxL8B9: IS_FROZEN=TRUE echoed "return 503;" twice to the container's output instead of into jaaql.conf. The entrypoint now
         # makes the flag file instead (test_internal_services), and nginx_site.sh no longer reads IS_FROZEN
@@ -643,20 +661,35 @@ class TestNginxDecidesTheBox(unittest.TestCase):
 
     def head(self, source, path="/", host=SITE, headers=None):
         # The status and the head nginx answers a GET with
+        status, head, _ = self.exchange(source, path=path, host=host, headers=headers)
+        return status, head
+
+    def exchange(self, source, path="/", host=SITE, headers=None, method="GET", body=b""):
+        # The status, the head and the body of nginx's answer (the head's lines each end in CRLF)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(30)
             s.bind((source, 0))
             s.connect(("127.0.0.1", self.port))
-            lines = ["GET %s HTTP/1.1" % path, "Host: " + host] + ["%s: %s" % item for item in (headers or {}).items()] + ["Connection: close"]
+            lines = ["%s %s HTTP/1.1" % (method, path), "Host: " + host] + ["%s: %s" % item for item in (headers or {}).items()]
+            lines += ["Content-Length: %d" % len(body), "Connection: close"]
             s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            try:
+                s.sendall(body)
+            except OSError:
+                # nginx may answer a body over its limit before it has all of it
+                pass
             answer = b""
             while True:
-                chunk = s.recv(65536)
+                try:
+                    chunk = s.recv(65536)
+                except ConnectionResetError:
+                    break
                 if not chunk:
                     break
                 answer += chunk
-        head = answer.partition(b"\r\n\r\n")[0].decode("latin-1") + "\r\n"
-        return int(head.split(" ")[1]), head
+        head, _, rest = answer.partition(b"\r\n\r\n")
+        head = head.decode("latin-1") + "\r\n"
+        return int(head.split(" ")[1]), head, rest
 
     def assert_peer(self, expected, source, **kwargs):
         status, seen = self.send(source, **kwargs)
@@ -794,6 +827,57 @@ class TestNginxDecidesTheBox(unittest.TestCase):
                         self.assertEqual(301, status, (source, path))
                         self.assertIn("\r\nLocation: https://%s%s\r\n" % (SITE, path), head)
                 self.assert_peer("outside", "127.0.0.2")
+
+    def assert_jaaql_error(self, answer, status, error_code):
+        # JAAQL's error body as JSON, as JAAQL answers a client error
+        self.assertEqual(status, answer[0], answer[1])
+        self.assertRegex(answer[1], r"\r\nContent-Type: application/json\r\n")
+        body = json.loads(answer[2])
+        self.assertEqual({"error_code", "message", "table_name", "index", "column_name", "set", "descriptor"}, set(body))
+        self.assertEqual(error_code, body["error_code"])
+        self.assertTrue(body["message"])
+        self.assertNotIn("X-Stand-In", answer[1])
+
+    def assert_nginx_page(self, answer, status):
+        self.assertEqual(status, answer[0], answer[1])
+        self.assertRegex(answer[1], r"\r\nContent-Type: text/html(; charset=UTF-8)?\r\n")
+        self.assertIn(b"<hr><center>nginx", answer[2])
+
+    def test_nginx_s_own_refusals_are_jaaql_s_error_body_on_the_api_and_nginx_s_page_elsewhere(self):
+        # tP0vLX4c: the password log-in from outside (403), a body over client_max_body_size (413) and the rate limits (429) were nginx's
+        # HTML pages on /api/ too, which BATON took for an unexpected answer
+        too_large = b"x" * (1024 * 1024 + 1)
+        for label, text in [("before set_web_config", self.site()), ("after set_web_config", merged(self.site(), install_path=self.directory))]:
+            with self.subTest(label):
+                self.serve(text)
+                for host in [SITE, "localhost"]:
+                    time.sleep(0.5)
+                    self.assert_jaaql_error(self.exchange("127.0.0.2", path="/api/oauth/token", host=host, method="POST",
+                                                          body=self.PASSWORD.encode()), 403, 1028)
+                    time.sleep(0.5)
+                    self.assert_jaaql_error(self.exchange("127.0.0.2", path="/api/procedures", host=host, method="POST", body=too_large), 413, 1032)
+                    time.sleep(0.5)
+                    self.assert_nginx_page(self.exchange("127.0.0.2", path="/index.html", host=host, method="POST", body=too_large), 413)
+                    # The box itself is refused nothing of the three: its password log-in reaches JAAQL, and it is never rate limited
+                    self.assertIn("X-Stand-In: jaaql", self.exchange("127.0.0.1", path="/api/oauth/token", host=host, method="POST",
+                                                                     body=self.PASSWORD.encode())[1])
+                    # More at once than the application's bursts: 40 on /api/, 120 on its files
+                    for path, json_body, count in [("/api/internal/is-alive", True, 80), ("/index.html", False, 200)]:
+                        time.sleep(1)
+                        with concurrent.futures.ThreadPoolExecutor(count) as pool:
+                            answers = list(pool.map(lambda _: self.exchange("127.0.0.2", path=path, host=host), range(count)))
+                        limited = [answer for answer in answers if answer[0] == 429]
+                        self.assertTrue(limited, (host, path))
+                        for answer in limited:
+                            if json_body:
+                                self.assert_jaaql_error(answer, 429, 1033)
+                            else:
+                                self.assert_nginx_page(answer, 429)
+                # The pages themselves are only nginx's: asked for directly they are not there
+                time.sleep(1)
+                for path in ["/__jaaql_error__/403/api", "/__jaaql_error__/429/page"]:
+                    self.assertEqual(404, self.exchange("127.0.0.2", path=path)[0])
+                    self.assertEqual(404, self.exchange("127.0.0.1", path=path)[0])
 
     def test_the_bridge_gateway_is_outside_on_a_box_that_is_not_a_developer_s(self):
         # Here the loopback's 127.0.0.2 stands in for the gateway: written where 172.17.0.1 is, it is the box on a developer's box only
