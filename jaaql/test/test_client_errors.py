@@ -433,7 +433,7 @@ class TestTheResponseCodeLookup(unittest.TestCase):
                    if issubclass(cls, JaaqlInterpretableHandledError) and cls is not JaaqlInterpretableHandledError]
         statuses = {}
         for cls in classes:
-            required = {name: "m" for name, parameter in inspect.signature(cls).parameters.items()
+            required = {name: 1 if parameter.annotation is int else "m" for name, parameter in inspect.signature(cls).parameters.items()
                         if parameter.default is inspect.Parameter.empty and parameter.kind is not inspect.Parameter.VAR_KEYWORD}
             error = cls(**required)
             statuses[error.error_code] = error.response_code
