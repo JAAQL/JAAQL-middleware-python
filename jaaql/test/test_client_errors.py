@@ -12,6 +12,7 @@ JAAQL's own account table and create_account function (jaaql/scripts) in a scrat
 to postgresql://<superuser>:<password>@<host>:<port>/<database> and creates, then drops, the database jaaql_test_conflicts and the roles
 jaaql_test_conflict_*
 """
+import inspect
 import json
 import os
 import re
@@ -29,7 +30,8 @@ from jaaql.db.db_utils import create_interface
 from jaaql.documentation.documentation_internal import DOCUMENTATION__procedures
 from jaaql.documentation.documentation_public import DOCUMENTATION__create_account, DOCUMENTATION__create_account_batch
 from jaaql.exceptions.custom_http_status import CustomHTTPStatus
-from jaaql.exceptions.http_status_exception import HttpStatusException
+from jaaql.exceptions import jaaql_interpretable_handled_errors
+from jaaql.exceptions.http_status_exception import HttpStatusException, JaaqlInterpretableHandledError
 from jaaql.exceptions.jaaql_interpretable_handled_errors import AccountAlreadyExists, UnhandledQueryError, client_error
 from jaaql.generated_constants import RESPONSE_CODE_LOOKUP
 from jaaql.mvc import base_controller, model
@@ -421,6 +423,22 @@ class TestTheErrorBody(ServerErrorCase):
                 if code != 1009:
                     self.assertEqual(RESPONSE_CODE_LOOKUP[code], status if code != 1033 else 422)
         self.assertEqual(401, RESPONSE_CODE_LOOKUP[1009])
+
+
+class TestTheResponseCodeLookup(unittest.TestCase):
+    def test_every_error_class_and_its_status(self):
+        # RESPONSE_CODE_LOOKUP gives an error that a cloud procedure relays the status of its class (deserialize_from_json): it holds every
+        # code a class of jaaql_interpretable_handled_errors raises, with the status that class answers with, and no other code
+        classes = [cls for _, cls in inspect.getmembers(jaaql_interpretable_handled_errors, inspect.isclass)
+                   if issubclass(cls, JaaqlInterpretableHandledError) and cls is not JaaqlInterpretableHandledError]
+        statuses = {}
+        for cls in classes:
+            required = {name: "m" for name, parameter in inspect.signature(cls).parameters.items()
+                        if parameter.default is inspect.Parameter.empty and parameter.kind is not inspect.Parameter.VAR_KEYWORD}
+            error = cls(**required)
+            statuses[error.error_code] = error.response_code
+        self.assertEqual(statuses, RESPONSE_CODE_LOOKUP)
+        self.assertEqual((403, 500), (RESPONSE_CODE_LOOKUP[1010], RESPONSE_CODE_LOOKUP[1099]))
 
 
 # The Accept of a request that reads the client errors of /email and /documents only as plain text (none: BATON's node runtime; */*: a
