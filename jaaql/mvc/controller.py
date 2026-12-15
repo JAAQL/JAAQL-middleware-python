@@ -16,7 +16,7 @@ from jaaql.db.db_interface import DBInterface
 from flask import request
 import queue
 
-from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_OIDC_LOGOUT, COOKIE_JAAQL_AUTH, \
+from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_LOGIN, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_OIDC_LOGOUT, COOKIE_JAAQL_AUTH, \
     COOKIE_IDENTITY_SERVER_UNREACHABLE
 from monitor.main import HEADER__security
 from jaaql.interpreter.interpret_jaaql import KEY_query, KEY_parameters
@@ -30,6 +30,11 @@ ERR__security_event_parameters = "Expected 'parameters' to be an object holding 
 def anonymous_only(is_the_anonymous_user: bool) -> dict:
     # Said to the model only of the anonymous account's session (jaaql/mvc/public_frames.py), which the model holds to the public frames
     return {"is_the_anonymous_user": True} if is_the_anonymous_user else {}
+
+
+def sign_in_cookies(cookies) -> dict:
+    # The login state cookies of the sign-ins open in this browser (COOKIE_OIDC_LOGIN + state each, and COOKIE_OIDC of one started before 5.3.41)
+    return {name: value for name, value in cookies.items() if name == COOKIE_OIDC or name.startswith(COOKIE_OIDC_LOGIN)}
 
 
 class JAAQLController(BaseJAAQLController):
@@ -230,12 +235,13 @@ class JAAQLController(BaseJAAQLController):
 
         @self.publish_route('/oidc-redirect-url', DOCUMENTATION__oidc_redirect_url, answers_head=False)
         def fetch_redirect_url(http_inputs: dict, response: JAAQLResponse, request_headers=None, ip_address=None):
-            self.model.fetch_redirect_uri(http_inputs, response, request_headers=request_headers, ip_address=ip_address)
+            self.model.fetch_redirect_uri(http_inputs, response, request_headers=request_headers, ip_address=ip_address,
+                                          login_cookies=sign_in_cookies(request.cookies))
 
         @self.publish_route(ENDPOINT__oidc_get_token, DOCUMENTATION__oidc_exchange_code, answers_head=False)
         def exchange_auth_code(http_inputs: dict, ip_address: str, response: JAAQLResponse):
             try:
-                self.model.exchange_auth_code(http_inputs, request.cookies.get(COOKIE_OIDC), ip_address, response)
+                self.model.exchange_auth_code(http_inputs, sign_in_cookies(request.cookies), ip_address, response)
             except Exception as e:
                 # Without the person's claims, which a failure past the ID token can quote (slow_queries.note_personal)
                 slow_queries.print_exc()

@@ -72,7 +72,11 @@ def pull_from_dict(self, inputs: dict, keys: Union[list, str, dict]):
 
 COOKIE_JAAQL_AUTH = "jaaql_auth"
 COOKIE_LOGIN_MARKER = "jaaql_successful_auth"
+# The login state of one sign-in through the identity provider: COOKIE_OIDC_LOGIN + its state, one per sign-in, so that sign-ins started in two
+# tabs at once each find their own at the code exchange (until 5.3.41 there was one, COOKIE_OIDC, which the other tab's start overwrote).
+# COOKIE_OIDC is still read, for a sign-in started before the upgrade
 COOKIE_OIDC = "oidc"
+COOKIE_OIDC_LOGIN = "oidc_login_"
 COOKIE_OIDC_RETURN = "oidc_return"
 COOKIE_OIDC_ID_TOKEN = "oidc_id_token"
 COOKIE_OIDC_LOGOUT = "oidc_logout"

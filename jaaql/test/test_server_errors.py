@@ -215,6 +215,10 @@ class ErrorStubModel(StubModel):
     _send_new_account_verification_email = JAAQLModel._send_new_account_verification_email
     handle_procedure = JAAQLModel.handle_procedure
     exchange_auth_code = JAAQLModel.exchange_auth_code
+    _state_the_identity_provider_returned = JAAQLModel._state_the_identity_provider_returned
+    _login_cookie_path = JAAQLModel._login_cookie_path
+    _oidc_login_cookie_attrs = JAAQLModel._oidc_login_cookie_attrs
+    oidc_login_expiry_ms = 1800000
     identity_server_unreachable_cookie = JAAQLModel.identity_server_unreachable_cookie
     _gate_run_singleton = JAAQLModel._gate_run_singleton
     _run_federation_procedure = JAAQLModel._run_federation_procedure

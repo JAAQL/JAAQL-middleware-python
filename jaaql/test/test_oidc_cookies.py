@@ -59,7 +59,7 @@ from jaaql.mvc.model import JAAQLModel
 from jaaql.mvc.response import JAAQLResponse
 from jaaql.utilities import crypt_utils, identity_provider
 from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN, COOKIE_OIDC_ID_TOKEN, COOKIE_JAAQL_AUTH, \
-    COOKIE_OIDC_LOGOUT, COOKIE_IDENTITY_SERVER_UNREACHABLE
+    COOKIE_OIDC_LOGOUT, COOKIE_IDENTITY_SERVER_UNREACHABLE, COOKIE_OIDC_LOGIN
 
 JWT_KEY = "jwt-secret-of-thirty-two-bytes!!"
 BASE_URL = "http://localhost"
@@ -79,6 +79,13 @@ DISCOVERY = {"issuer": ISSUER, "token_endpoint": ISSUER + "/protocol/openid-conn
 def attributes(cookie):
     name_value, *rest = cookie.split("; ")
     return name_value.split("=", 1), rest
+
+
+def login_cookie(response):
+    # The login state cookie a sign-in's start sets, named by its state (COOKIE_OIDC_LOGIN + state)
+    names = [name for name in response.cookies if name.startswith(COOKIE_OIDC_LOGIN) and not attributes(response.cookies[name])[0][1] == ""]
+    assert len(names) == 1, names
+    return response.cookies[names[0]]
 
 
 def id_token(key=REALM_KEY, kid="realm-key", audience=CLIENT_ID, expires_in=300, nonce="n1", issued_at=None):
@@ -165,13 +172,13 @@ class Patched:
             patch.stop()
 
 
-def redirect(oidc_login_expiry_ms=1800000, is_container=True, is_https=False):
+def redirect(oidc_login_expiry_ms=1800000, is_container=True, is_https=False, login_cookies=None):
     jaaql_model = a_model(is_container, is_https)
     jaaql_model.oidc_login_expiry_ms = oidc_login_expiry_ms
     response = JAAQLResponse()
     with Patched(registry_lookups()):
         jaaql_model.fetch_redirect_uri({"application": "mfatest", "provider": "Relay Systems", "tenant": "default", "redirect_uri": "person__browse.html"},
-                                       response)
+                                       response, login_cookies=login_cookies)
     return response
 
 
@@ -186,17 +193,18 @@ class TestOidcCookies(unittest.TestCase):
 
     def test_both_cookies_live_as_long_as_the_oidc_login(self):
         response = self.redirect()
-        for name in [COOKIE_OIDC, COOKIE_OIDC_RETURN]:
-            with self.subTest(cookie=name):
-                (cookie_name, _), rest = attributes(response.cookies[name])
-                self.assertEqual(name, cookie_name)
+        for cookie in [login_cookie(response), response.cookies[COOKIE_OIDC_RETURN]]:
+            with self.subTest(cookie=cookie.split("=")[0]):
+                (cookie_name, _), rest = attributes(cookie)
+                self.assertTrue(cookie_name.startswith(COOKIE_OIDC_LOGIN) or cookie_name == COOKIE_OIDC_RETURN)
                 self.assertEqual(["HttpOnly", "SameSite=Lax", "Path=/api", "Max-Age=1800"], rest)
+        self.assertNotIn(COOKIE_OIDC, response.cookies)
         self.assertEqual(302, response.response_code)
         self.assertTrue(response.raw_headers["Location"].startswith(BASE_URL + "/realms/MfaTest/protocol/openid-connect/auth?"))
 
     def test_the_max_age_follows_oidc_login_expiry_ms_and_matches_the_token_in_the_cookie(self):
         response = self.redirect(oidc_login_expiry_ms=600000)
-        (_, token), rest = attributes(response.cookies[COOKIE_OIDC])
+        (_, token), rest = attributes(login_cookie(response))
         self.assertIn("Max-Age=600", rest)
         self.assertEqual(BASE_URL + "/person__browse.html", crypt_utils.jwt_decode(JWT_KEY, token, model.JWT_PURPOSE__oidc)["redirect_uri"])
         expires_at = jwt.decode(token, JWT_KEY, algorithms=[crypt_utils.JWT__algo])[crypt_utils.JWT__exp]
@@ -207,9 +215,69 @@ class TestOidcCookies(unittest.TestCase):
 
     def test_the_other_attributes_are_unchanged(self):
         response = self.redirect(is_container=False, is_https=True)
-        for name in [COOKIE_OIDC, COOKIE_OIDC_RETURN]:
-            with self.subTest(cookie=name):
-                self.assertEqual(["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=1800"], attributes(response.cookies[name])[1])
+        for cookie in [login_cookie(response), response.cookies[COOKIE_OIDC_RETURN]]:
+            with self.subTest(cookie=cookie.split("=")[0]):
+                self.assertEqual(["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=1800"], attributes(cookie)[1])
+
+    def test_each_sign_in_keeps_its_own_login_state_and_the_exchange_takes_only_its_own(self):
+        # Two tabs of one browser sign in at the same time: until 5.3.41 the second start overwrote the one login cookie (oidc), so the
+        # first tab's exchange found the other's state and was refused, and deleted the cookie, so the second's was refused too
+        jar = {}
+        states = []
+        for _ in range(2):
+            response = self.redirect(login_cookies=dict(jar))
+            (name, value), _ = attributes(login_cookie(response))
+            jar[name] = value
+            states.append(name[len(COOKIE_OIDC_LOGIN):])
+            self.assertEqual(1, len([cookie for cookie in response.cookies if cookie.startswith(COOKIE_OIDC_LOGIN)]))
+        self.assertEqual(2, len(jar))
+        self.assertNotEqual(states[0], states[1])
+        for state in [states[0], states[1]]:
+            with self.subTest(state=state):
+                given = []
+                jaaql_model = a_model()
+                response = JAAQLResponse()
+                with mock.patch.object(model.crypt_utils, "jwt_decode", side_effect=lambda key, token, purpose: given.append(token) and False):
+                    with self.assertRaises(model.UserUnauthorized):
+                        jaaql_model.exchange_auth_code({"code": "the-code", "state": state}, dict(jar), "127.0.0.1", response)
+                # The cookie of this sign-in was the one read, and only it goes: the other tab's stays
+                self.assertEqual([jar[COOKIE_OIDC_LOGIN + state]], given)
+                self.assertEqual([COOKIE_OIDC_LOGIN + state], list(response.cookies))
+                self.assertIn("Path=/api", response.cookies[COOKIE_OIDC_LOGIN + state])
+                self.assertIn("Expires=Thu, 01 Jan 1970 00:00:00 GMT", response.cookies[COOKIE_OIDC_LOGIN + state])
+
+    def test_a_sign_in_started_before_the_upgrade_still_comes_back(self):
+        # Its one login cookie (oidc) is read when no cookie of the returned state is there, and deleted as before
+        given = []
+        response = JAAQLResponse()
+        with mock.patch.object(model.crypt_utils, "jwt_decode", side_effect=lambda key, token, purpose: given.append(token) and False):
+            with self.assertRaises(model.UserUnauthorized):
+                a_model().exchange_auth_code({"code": "the-code", "state": "x" * 43}, {COOKIE_OIDC: "the-old-cookie"}, "127.0.0.1", response)
+        self.assertEqual(["the-old-cookie"], given)
+        self.assertEqual([COOKIE_OIDC], list(response.cookies))
+        # Without any, refused as before, deleting nothing
+        response = JAAQLResponse()
+        with self.assertRaises(model.UserUnauthorized):
+            a_model().exchange_auth_code({"code": "the-code", "state": "x" * 43}, {}, "127.0.0.1", response)
+        self.assertEqual({}, response.cookies)
+
+    def test_at_most_so_many_sign_ins_are_kept_in_one_browser(self):
+        # A card opened time after time: the oldest login cookies go, so the request's headers stay within what nginx takes
+        jar = {}
+        for _ in range(model.OIDC__open_sign_ins + 3):
+            response = self.redirect(login_cookies=dict(jar))
+            for name, cookie in response.cookies.items():
+                if not name.startswith(COOKIE_OIDC_LOGIN):
+                    continue
+                (_, value), rest = attributes(cookie)
+                if "Expires=Thu, 01 Jan 1970 00:00:00 GMT" in rest:
+                    jar.pop(name)
+                else:
+                    jar[name] = value
+            time.sleep(0.01)
+        self.assertEqual(model.OIDC__open_sign_ins, len(jar))
+        # The newest are kept
+        self.assertIn(attributes(login_cookie(response))[0][0], jar)
 
 
 class TestIdTokenCookie(unittest.TestCase):
@@ -224,7 +292,7 @@ class TestIdTokenCookie(unittest.TestCase):
         with Patched(registry_lookups() + [mock.patch.dict(os.environ, {"OIDC_ISSUER": "", "KEYCLOAK_URL": ""}),
                                            mock.patch.object(model.crypt_utils, "jwt_decode", return_value=oidc_state),
                                            mock.patch.object(model, "jaaql__decrypt", side_effect=lambda value, key: value)]):
-            jaaql_model.exchange_auth_code({"code": "the-code", "state": "s1"}, "oidc-cookie", "127.0.0.1", response)
+            jaaql_model.exchange_auth_code({"code": "the-code", "state": "s1"}, {COOKIE_OIDC: "oidc-cookie"}, "127.0.0.1", response)
         return response
 
     def logout(self, cookie=None, inputs=None, is_container=True, is_https=False, started_on_the_site=True, identity_provider=None,
@@ -305,8 +373,8 @@ class TestIdTokenCookie(unittest.TestCase):
         self.assertEqual(["HttpOnly", "Secure", "SameSite=Strict", "Path=/oidc/logout", "Max-Age=604800"],
                          attributes(response.cookies[COOKIE_OIDC_ID_TOKEN])[1])
         login = redirect(is_container=False, is_https=True)
-        self.assertEqual(attributes(login.cookies[COOKIE_OIDC])[1][:2], attributes(response.cookies[COOKIE_OIDC_ID_TOKEN])[1][:2])
-        self.assertEqual("SameSite=Lax", attributes(login.cookies[COOKIE_OIDC])[1][2])
+        self.assertEqual(attributes(login_cookie(login))[1][:2], attributes(response.cookies[COOKIE_OIDC_ID_TOKEN])[1][:2])
+        self.assertEqual("SameSite=Lax", attributes(login_cookie(login))[1][2])
 
     def test_a_refused_login_keeps_no_id_token(self):
         # The exchange raises before it sets the cookie, and the route answers with its own redirect (controller.exchange_auth_code)
@@ -632,7 +700,7 @@ class TestIdTokenCookie(unittest.TestCase):
         # /oidc/post-logout is a GET anyone can link to as well: its state must be one /oidc/logout signed, and not expired
         response, query = self.logout()
         (_, state_cookie), _ = attributes(response.cookies[COOKIE_OIDC_LOGOUT])
-        login_state = attributes(redirect().cookies[COOKIE_OIDC])[0][1]
+        login_state = attributes(login_cookie(redirect()))[0][1]
         expired = crypt_utils.jwt_encode(JWT_KEY, {"redirect_uri": BASE_URL + "/index.html", "nonce": "n"}, model.JWT_PURPOSE__oidc_logout,
                                          expiry_ms=-1000)
         forged = jwt.encode({"redirect_uri": "https://another.example/", "nonce": "n", crypt_utils.JWT__purpose: model.JWT_PURPOSE__oidc_logout,
@@ -704,6 +772,7 @@ class TestIdTokenCookie(unittest.TestCase):
             with self.subTest(with_cookie=cookie is not None):
                 response, _ = self.logout(cookie=cookie)
                 self.assertNotIn(COOKIE_OIDC, response.cookies)
+                self.assertEqual([], [name for name in response.cookies if name.startswith(COOKIE_OIDC_LOGIN)])
 
     def test_an_id_token_hint_sent_by_the_caller_is_never_posted(self):
         # In place of the kept token once; now never: with the kept token the kept token is posted, without it nothing, with a session or not,

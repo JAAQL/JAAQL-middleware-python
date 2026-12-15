@@ -42,7 +42,7 @@ from jaaql.db.db_utils import create_interface, jaaql__encrypt, create_interface
     execute_supplied_statements_together
 from jaaql.db.db_utils_no_circ import submit, get_required_db, objectify, _describe_rejected_value
 from jaaql.utilities import crypt_utils, slow_queries, server_errors, verify_email_resends, process_slots, identity_provider
-from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JAAQL_AUTH, COOKIE_OIDC, COOKIE_OIDC_RETURN, \
+from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JAAQL_AUTH, COOKIE_OIDC, COOKIE_OIDC_LOGIN, COOKIE_OIDC_RETURN, \
     COOKIE_LOGIN_MARKER, get_sloppy_cookie_attrs, COOKIE_ATTR_MAX_AGE, COOKIE_ATTR_PATH, COOKIE_OIDC_ID_TOKEN, COOKIE_ATTR_SAME_SITE, \
     COOKIE_VAL_STRICT, COOKIE_OIDC_LOGOUT, COOKIE_IDENTITY_SERVER_UNREACHABLE, COOKIE_VAL_LAX, COOKIE_ATTR_EXPIRES, format_cookie
 from jaaql.mvc.response import *
@@ -118,6 +118,12 @@ ERR__execute_query_malformed = "Expected 'query' to be an object naming each com
 ERR__call_proc_query_malformed = "Expected 'query' to be the name of the procedure to call, not %s"
 # The body of a 302 that sends the browser straight back into the application, not to the identity server
 ANSWER__back_in_the_application = "You are being redirected back to your place in the app..."
+
+# A sign-in's state as JAAQL makes it (secrets.token_urlsafe(32)), which names its login cookie; when the state was made (KEY__started), in
+# the cookie; and how many a browser keeps at most (JAAQLModel._start_sign_in)
+REGEX__oidc_state = re.compile(r"[A-Za-z0-9_-]{16,64}")
+KEY__started = "started"
+OIDC__open_sign_ins = 3
 
 ERR__call_proc_parameters_malformed = "Expected 'parameters' to be an object of the procedure's arguments by name, not %s"
 ERR__prepare_database_missing = "Expected 'database'"
@@ -1263,8 +1269,39 @@ WHERE
         fingerprint = self.fapi_cert.fingerprint(hashes.SHA256())
         return base64.urlsafe_b64encode(fingerprint).rstrip(b'=').decode('utf-8')
 
-    def exchange_auth_code(self, inputs: dict, oidc_cookie: str, ip_address: str, response: JAAQLResponse):
-        response.delete_cookie(COOKIE_OIDC, self.is_https)
+    def _state_the_identity_provider_returned(self, inputs: dict) -> str | None:
+        # The state of the sign-in coming back, read only to find its login cookie: the authorization response is verified below, and its
+        # state must still be the cookie's
+        if self.use_oidc_basic:
+            state = inputs.get(KEY__state)
+        else:
+            try:
+                returned = inputs.get("response")
+                if self.use_fapi_advanced:
+                    jwe_token = jwe.JWE()
+                    jwe_token.deserialize(returned)
+                    jwe_token.decrypt(self.fapi_enc_key)
+                    returned = jwe_token.payload
+                state = jwt.decode(returned, options={"verify_signature": False}).get(KEY__state)
+            except Exception:
+                return None
+        return state if isinstance(state, str) and REGEX__oidc_state.fullmatch(state) else None
+
+    def _login_cookie_path(self) -> str:
+        return self._oidc_login_cookie_attrs()[COOKIE_ATTR_PATH]
+
+    def exchange_auth_code(self, inputs: dict, login_cookies: dict, ip_address: str, response: JAAQLResponse):
+        # The login cookie of this sign-in, by the state the identity provider returned, and only that one goes: a sign-in open in another tab
+        # keeps its own. One started before 5.3.41 has COOKIE_OIDC, which goes as it always did
+        login_cookies = login_cookies or {}
+        state = self._state_the_identity_provider_returned(inputs)
+        name = COOKIE_OIDC_LOGIN + state if state else None
+        oidc_cookie = login_cookies.get(name) if name else None
+        if oidc_cookie:
+            response.delete_cookie(name, self.is_https, path=self._login_cookie_path())
+        elif login_cookies.get(COOKIE_OIDC):
+            oidc_cookie = login_cookies[COOKIE_OIDC]
+            response.delete_cookie(COOKIE_OIDC, self.is_https)
         if not oidc_cookie:
             raise UserUnauthorized()
         oidc_state = crypt_utils.jwt_decode(self.vault.get_obj(VAULT_KEY__jwt_crypt_key), oidc_cookie, JWT_PURPOSE__oidc)
@@ -1763,6 +1800,20 @@ WHERE
 
         return str(account[KG__account__id]), sub, str(address), False, True
 
+    def _sign_ins_beyond_the_most(self, login_cookies: dict) -> list:
+        # The login cookies of this browser's open sign-ins but the newest OIDC__open_sign_ins - 1, for a new one to start: those that no
+        # longer decode (expired, or another box's) first
+        key = self.vault.get_obj(VAULT_KEY__jwt_crypt_key)
+        started = []
+        for name, value in login_cookies.items():
+            if not name.startswith(COOKIE_OIDC_LOGIN):
+                continue
+            decoded = crypt_utils.jwt_decode(key, value, JWT_PURPOSE__oidc)
+            when = decoded.get(KEY__started) if isinstance(decoded, dict) else None
+            started.append((when if isinstance(when, (int, float)) else float("-inf"), name))
+        started.sort(reverse=True)
+        return [name for _, name in started[OIDC__open_sign_ins - 1:]]
+
     def _oidc_login_cookie_attrs(self):
         # The oidc and oidc_return cookies carry a login through the identity provider, so they live as long as the OIDC session token
         # in the oidc cookie (oidc_login_expiry_ms) instead of the 15 minutes of an inactivity cookie: a login that sets up a second
@@ -1813,7 +1864,7 @@ WHERE
         attributes[COOKIE_ATTR_MAX_AGE] = str(self.refresh_expiry_ms // 1000)
         return attributes
 
-    def fetch_redirect_uri(self, inputs: dict, response: JAAQLResponse, request_headers=None, ip_address=None):
+    def fetch_redirect_uri(self, inputs: dict, response: JAAQLResponse, request_headers=None, ip_address=None, login_cookies: dict = None):
         # In EasyAuth mode, skip the OIDC redirect — authenticate via Azure headers and redirect back
         if self.use_easyauth:
             self._ensure_easyauth_data_model()
@@ -1826,7 +1877,7 @@ WHERE
             return
 
         try:
-            self._start_sign_in(inputs, response)
+            self._start_sign_in(inputs, response, login_cookies)
         except identity_provider.RealmUnknown as unknown:
             # The identity server answers, but has no realm of the name the application signs in with: a fault of the box's configuration,
             # answered 500 with the realm's name (error_code 1035) and reported as a server error, never "try again in a moment"
@@ -1841,7 +1892,7 @@ WHERE
         return format_cookie(COOKIE_IDENTITY_SERVER_UNREACHABLE, what, {COOKIE_ATTR_SAME_SITE: COOKIE_VAL_LAX, COOKIE_ATTR_PATH: "/",
                                                                         COOKIE_ATTR_MAX_AGE: str(SECONDS__unreachable_cookie)}, self.is_https)
 
-    def _start_sign_in(self, inputs: dict, response: JAAQLResponse):
+    def _start_sign_in(self, inputs: dict, response: JAAQLResponse, login_cookies: dict = None):
         # A sign-in through the identity provider: its discovery document and, but for OIDC basic, the pushed authorization request, each of
         # which raises identity_provider.Unreachable when the identity server cannot be used
         schema = inputs.get(KEY__schema, None)
@@ -1891,12 +1942,18 @@ WHERE
             "provider": inputs[KG__user_registry__provider],
             "application": inputs[KEY__application],
             "schema": schema,
-            "database": jaaql__encrypt(database[KG__application_schema__database], self.get_db_crypt_key())
+            "database": jaaql__encrypt(database[KG__application_schema__database], self.get_db_crypt_key()),
+            KEY__started: time.time()
         }, JWT_PURPOSE__oidc, expiry_ms=self.oidc_login_expiry_ms)
 
-        response.set_cookie(COOKIE_OIDC, value=oidc_session,
+        # One cookie per sign-in, named by its state, so that two tabs signing in at once each find their own at the code exchange. At most
+        # OIDC__open_sign_ins in one browser: the oldest beyond go, as every one is sent with each request to /api, and a card opened time
+        # after time would otherwise pile them up until the request's headers are too large for nginx
+        response.set_cookie(COOKIE_OIDC_LOGIN + state, value=oidc_session,
                             attributes=self._oidc_login_cookie_attrs(),
                             is_https=self.is_https)
+        for older in self._sign_ins_beyond_the_most(login_cookies or {}):
+            response.delete_cookie(older, self.is_https, path=self._login_cookie_path())
 
         # Store the return URL in a separate cookie so the exchange catch block can redirect correctly
         # even if the OIDC session cookie has been consumed by a prior exchange request

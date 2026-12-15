@@ -69,7 +69,7 @@ class TestTokenClientAssertion(unittest.TestCase):
                 mock.patch.object(model, "database_user_registry__select", return_value={"client_id": CLIENT_ID}), \
                 mock.patch.object(model.jwt, "decode", return_value={"state": "s1", "code": "the-code"}):
             with self.assertRaises(TokenRequestSent):
-                jaaql_model.exchange_auth_code({"response": "jarm"}, "oidc-cookie", "127.0.0.1", JAAQLResponse())
+                jaaql_model.exchange_auth_code({"response": "jarm"}, {"oidc": "oidc-cookie"}, "127.0.0.1", JAAQLResponse())
         return sent, key
 
     def test_the_token_request_goes_to_the_backchannel(self):
