@@ -311,7 +311,9 @@ def entrypoint_settings():
     if started is None:
         return None
     tokens = shlex.split(started.group(1))
-    return [tokens[i + 1] for i in range(len(tokens) - 1) if tokens[i] == "-c"]
+    # Not listen_addresses, which the entrypoint takes from a variable (the loopback, or every address on a developer's box): the server
+    # here listens on its socket only
+    return [tokens[i + 1] for i in range(len(tokens) - 1) if tokens[i] == "-c" and not tokens[i + 1].startswith("listen_addresses=")]
 
 
 def entrypoint_filter():

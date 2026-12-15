@@ -146,9 +146,12 @@ What people notice:
 - The site's merged nginx configuration (set-web-config's, at every deploy) lives in the container: a replaced container serves the box's own basic configuration, without the identity server's proxy and with tighter request limits, until the site is deployed again. Deploy the site after replacing the container. On a box devops' initialize_box.sh deploys at the boot that starts the container (reset_app.sh, "Setup finished") where the box names its application; where it did not, deploy by hand.
 
 ## Allowing db access outside the container
-If you wish to gain access to the database outside of your container then please add the argument
+If you wish to gain access to the database outside of your container then please add the arguments
 
     -p 5432:5432 \
+    -e POSTGRES_LISTEN_ADDRESSES='*' \
+
+PostgreSQL listens on the container's loopback only unless it is given POSTGRES_LISTEN_ADDRESSES (PostgreSQL's listen_addresses), or the container is a developer's (JAAQL_DEV_UNSAFE_POSTGRES=TRUE, as BATON's microcompiler starts it), which listens on every address. Only the Unix socket inside the container is trusted: every TCP connection, also one from 127.0.0.1 or ::1, gives the password, and pg_hba.conf is written again at every start, so a data directory an older image made has the same rules. Up to 5.3.40 the TCP loopback was trusted, which on a box (--net=host, where the container's loopback is the host's) let any process on the host in as postgres without a password, and PostgreSQL listened on every address of the host.
 
 This will open up the database port to be accessible outside. You can use psql to hook up to the database, we recommend installing on centos as follows
 

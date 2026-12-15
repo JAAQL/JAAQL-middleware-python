@@ -36,14 +36,16 @@ PY
   export POSTGRES_PASSWORD
 }
 
+# Who PostgreSQL lets in without a password: the Unix socket only, which is in the container's own filesystem, where JAAQL, its services,
+# the entrypoint's and cron's scripts and docker exec reach it (JAAQL's own connections drop localhost and 127.0.0.1 for the socket, in
+# jaaql/db/db_pg_interface.py). Every TCP connection gives a password, the loopback's too: a box runs the container with --net=host, where
+# that loopback is the host's, and up to 5.3.40 any process on the host, of any user, was let in as postgres without one
+PG_HBA__lines='local   all             all                                     trust
+local   replication     all                                     trust
+host    all             all             all                     scram-sha-256'
+
 write_pg_hba() {
-  echo "local   all             all                                     trust" > $1/pg_hba.conf
-  echo "host    all             all             127.0.0.1/32            trust" >> $1/pg_hba.conf
-  echo "host    all             all             ::1/128                 trust" >> $1/pg_hba.conf
-  echo "local   replication     all                                     trust" >> $1/pg_hba.conf
-  echo "host    replication     all             127.0.0.1/32            trust" >> $1/pg_hba.conf
-  echo "host    replication     all             ::1/128                 trust" >> $1/pg_hba.conf
-  echo "host all all all scram-sha-256" >> $1/pg_hba.conf
+  printf '%s\n' "$PG_HBA__lines" > $1/pg_hba.conf
 }
 
 # Every database records the version of the C library collation its text indexes were sorted by. A volume
@@ -560,6 +562,25 @@ elif [ "$IS_HTTPS" = "TRUE" ] && [ -d "$CERT_DIR" ] ; then
   service nginx restart || { echo "Failed to restart nginx. Reason: $(nginx -t 2>&1)"; exit 1; }
 fi
 
+# pg_hba.conf is on the data volume, which an image only initialises: every start writes it again, so a data directory an older image made
+# (or a restore brought) trusts no TCP connection either
+if [ -s "$PG_DATA_DIR/PG_VERSION" ] && [ "$(cat "$PG_DATA_DIR/pg_hba.conf" 2>/dev/null)" != "$PG_HBA__lines" ]; then
+  write_pg_hba $PG_DATA_DIR
+  echo "PostgreSQL's pg_hba.conf rewritten: only the Unix socket is trusted, every TCP connection gives a password"
+fi
+
+# PostgreSQL listens on the loopback only (127.0.0.1 and ::1), where it listened on every address: nothing outside the container uses it
+# on a box. A developer's box (JAAQL_DEV_UNSAFE_POSTGRES=TRUE, which every box refuses) keeps every address, as BATON's microcompiler
+# reaches it through the port Docker publishes, with its password; so does a container given POSTGRES_LISTEN_ADDRESSES (docker.md,
+# "Allowing db access outside the container")
+PG_LISTEN_ADDRESSES=localhost
+if [ "$JAAQL_DEV_UNSAFE_POSTGRES" = "TRUE" ]; then
+  PG_LISTEN_ADDRESSES='*'
+fi
+if [ -n "$POSTGRES_LISTEN_ADDRESSES" ]; then
+  PG_LISTEN_ADDRESSES="$POSTGRES_LISTEN_ADDRESSES"
+fi
+
 # max_connections is given here, not only by jaaql.sql's ALTER SYSTEM: that takes effect at the next restart, so a fresh
 # cluster (a first boot, a release that wipes the database) ran at the default 100, which JAAQL's pools fill on their own.
 # log_error_verbosity=terse: PostgreSQL's own log, the container's output (a box's journal), writes a failed statement's
@@ -573,7 +594,7 @@ fi
 # each line's SQLSTATE, by which sed takes out of a data exception's ERROR line (class 22) the input PostgreSQL quotes in it
 # (invalid input syntax for type integer: "...", value "..." is out of range): PostgreSQL has no setting that leaves it out.
 # Its lines stay on the container's stderr
-docker-entrypoint.sh postgres -c max_connections=300 -c log_error_verbosity=terse -c log_lock_waits=on -c "log_line_prefix=%m [%p] %e " $(sh /pg_dev_settings.sh) 2>&1 | sed -u -E 's/^([^[]*\[[0-9]+\] 22[0-9A-Z]{3} ERROR:  [^"]*)".*"/\1"<redacted>"/' >&2 &
+docker-entrypoint.sh postgres -c "listen_addresses=$PG_LISTEN_ADDRESSES" -c max_connections=300 -c log_error_verbosity=terse -c log_lock_waits=on -c "log_line_prefix=%m [%p] %e " $(sh /pg_dev_settings.sh) 2>&1 | sed -u -E 's/^([^[]*\[[0-9]+\] 22[0-9A-Z]{3} ERROR:  [^"]*)".*"/\1"<redacted>"/' >&2 &
 
 # PID 1 is this shell, so the kernel discards any signal whose disposition is still the default:
 # a `docker stop` therefore waited out the full grace period and SIGKILLed the container, taking
