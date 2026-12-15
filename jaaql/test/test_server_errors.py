@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest import mock
@@ -55,6 +55,7 @@ from jaaql.mvc.model import JAAQLModel
 from jaaql.test.test_slow_queries import StubModel, StubVault, TimedInterface, SlowQueryCase, CONFIG, SUPER_KEY, PUBLIC_URL, \
     APPLICATION, SOURCE_SYSTEM, REPORT_KEYS, SENTINEL_DDL, ENVIRON__test_postgres_uri, closed_port
 from jaaql.utilities import sentinel, slow_queries, server_errors
+from jaaql.utilities import utils_no_project_imports
 from jaaql.utilities.utils_no_project_imports import COOKIE_OIDC, COOKIE_OIDC_RETURN
 from monitor.main import HEADER__security_bypass, HEADER__security
 
@@ -283,6 +284,15 @@ class StubKeycloak:
         self.server.server_close()
 
 
+def stopped_clock(at: datetime):
+    """datetime, whose now() is always at"""
+    class Stopped(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at if tz is None else at.astimezone(tz)
+    return Stopped
+
+
 class ServerErrorCase(SlowQueryCase):
 
     def setUp(self):
@@ -293,6 +303,9 @@ class ServerErrorCase(SlowQueryCase):
         self.quiet.enter_context(contextlib.redirect_stdout(self.printed))
         self.quiet.enter_context(contextlib.redirect_stderr(io.StringIO()))
         self.quiet.enter_context(mock.patch.object(model, "is_federation_procedure", return_value=False))
+        # One clock for the cookies' Expires through the whole test: answers() compares answers made a moment apart byte for byte, and
+        # two that fell either side of a second differed in it (test_signed_in_account's HEAD against its GET)
+        self.quiet.enter_context(mock.patch.object(utils_no_project_imports, "datetime", stopped_clock(datetime.now())))
 
     def tearDown(self):
         self.quiet.close()

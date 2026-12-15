@@ -8,8 +8,10 @@ own streams wrote print()'s pieces one by one (unbuffered), or 8 KiB at a time w
 
 The race runs in a process of its own that forks the printing processes (Linux, macOS)
 """
+import gc
 import importlib.util
 import io
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -200,9 +202,7 @@ class TestLineWriter(unittest.TestCase):
         self.path = os.path.join(self.directory.name, "gunicorn.log")
         self.fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         self.writes = []
-        real_write = os.write
-        self.recording = mock.patch.object(line_output.os, "write", side_effect=lambda fd, data: self.writes.append(bytes(data)) or
-                                           real_write(fd, data))
+        self.recording = self.ours(lambda fd, data: self.writes.append(bytes(data)) or self.real_write(fd, data))
         self.recording.start()
         self.writer = LineWriter(self.fd, "utf-8", "strict", "<stdout>")
 
@@ -214,6 +214,17 @@ class TestLineWriter(unittest.TestCase):
     def logged(self) -> bytes:
         with open(self.path, "rb") as file:
             return file.read()
+
+    real_write = staticmethod(os.write)
+
+    def ours(self, write):
+        """
+        os.write replaced by write for the test's own file descriptor only. It is the whole process's os.write: anything else that writes
+        meanwhile, such as the clean-up of a multiprocessing lock an earlier test left behind (UNREGISTER:/mp-...:semaphore, written to the
+        resource tracker's pipe), is written as ever, and neither recorded nor taken for one of the test's writes
+        """
+        return mock.patch.object(line_output.os, "write", side_effect=lambda fd, data: write(fd, data) if fd == self.fd else
+                                 self.real_write(fd, data))
 
     def test_a_print_of_several_pieces_is_one_write(self):
         print("SERVER ERROR", "Webhook a/b", 503, file=self.writer)
@@ -280,7 +291,7 @@ class TestLineWriter(unittest.TestCase):
 
     def test_a_write_the_system_refuses_is_dropped_never_raised(self):
         self.recording.stop()
-        with mock.patch.object(line_output.os, "write", side_effect=OSError(28, "No space left on device")):
+        with self.ours(mock.Mock(side_effect=OSError(28, "No space left on device"))):
             print("lost on a full disk", file=self.writer)
         self.recording.start()
         print("written once there is room", file=self.writer)
@@ -293,15 +304,14 @@ class TestLineWriter(unittest.TestCase):
         """
         self.recording.stop()
         self.addCleanup(self.recording.start)
-        real_write = os.write
         pending = list(handlers)
 
         def write(fd, data):
             self.writes.append(bytes(data))
             if pending:
                 pending.pop(0)()
-            return real_write(fd, data)
-        return mock.patch.object(line_output.os, "write", side_effect=write)
+            return self.real_write(fd, data)
+        return self.ours(write)
 
     def test_a_signal_handler_printing_while_a_line_is_written_is_written_after_it_whole(self):
         with self.interrupting(lambda: print("Received cache flush instruction", file=self.writer)):
@@ -317,6 +327,19 @@ class TestLineWriter(unittest.TestCase):
         self.assertEqual([b"the line written\n", b"Received cache flush instruction\n", b"the line not yet complete, now complete\n"],
                          self.writes)
         self.assertEqual(b"the line written\nReceived cache flush instruction\nthe line not yet complete, now complete\n", self.logged())
+
+    def test_another_write_of_the_process_is_neither_recorded_nor_interrupted(self):
+        # As the full suite ran it: a multiprocessing lock an earlier test left behind is collected while os.write is replaced, and its
+        # clean-up writes UNREGISTER:/mp-...:semaphore to the resource tracker's pipe through it. Up to 5.3.40 that write was recorded and
+        # the handler ran there, so the test failed in the full suite and passed alone
+        left_behind = [multiprocessing.Lock()]
+        with self.interrupting(lambda: print("Received cache flush instruction", file=self.writer)):
+            left_behind.clear()
+            gc.collect()
+            self.writer.write("the line written\nthe line not yet complete")
+            self.writer.write(", now complete\n")
+        self.assertEqual([b"the line written\n", b"Received cache flush instruction\n", b"the line not yet complete, now complete\n"],
+                         self.writes)
 
     def test_a_signal_handler_interrupting_the_handler_s_own_write_is_written_too(self):
         first = lambda: print("from the first handler", "in pieces", file=self.writer)
