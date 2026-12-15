@@ -395,7 +395,10 @@ DOCUMENTATION__oidc_redirect_url = SwaggerDocumentation(
                     "verification, a server error, or busy: as many calls already waiting on it in the gunicorn worker as JAAQL lets wait, "
                     "jaaql/utilities/identity_provider.py), or its discovery document cannot be had, it answers 503 at "
                     "once with error_code 1034 and sets the cookie jaaql_identity_server_unreachable=sign-in (readable by the page, Path=/, "
-                    "5 minutes), from which BATON's sign-in card says the identity server could not be reached" + DESCRIPTION__head_refused,
+                    "5 minutes), from which BATON's sign-in card says the identity server could not be reached. When the identity server "
+                    "answers that the discovery document does not exist (404: it has no realm of the name the registry's discovery address "
+                    "gives, or the address is wrong), it answers 500 with error_code 1035 naming the realm, without that cookie, and reports "
+                    "it as a server error: trying again does not help until the realm exists" + DESCRIPTION__head_refused,
         method=REST__GET,
         arguments=[
             ARG_RES__tenant,
@@ -411,6 +414,7 @@ DOCUMENTATION__oidc_redirect_url = SwaggerDocumentation(
         ),
         exceptions=[
             SwaggerResponseException(HTTPStatus.SERVICE_UNAVAILABLE, "error_code 1034, the identity server cannot be reached"),
+            SwaggerResponseException(HTTPStatus.INTERNAL_SERVER_ERROR, "error_code 1035, the identity server has no such realm"),
         ]
     )
 )

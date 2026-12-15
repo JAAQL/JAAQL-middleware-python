@@ -1130,6 +1130,9 @@ WHERE
             if res.status_code != 200:
                 if res.status_code < 500:
                     identity_provider.say("GET", discovery_url, what, identity_provider.KIND__answered % res.status_code)
+                if res.status_code == HTTPStatus.NOT_FOUND:
+                    # A realm the identity server does not know, or a wrong address: no moment later will do better
+                    raise identity_provider.RealmUnknown(discovery_url)
                 raise identity_provider.Unreachable(identity_provider.KIND__answered % res.status_code)
             try:
                 content = res.json()
@@ -1732,6 +1735,10 @@ WHERE
 
         try:
             self._start_sign_in(inputs, response)
+        except identity_provider.RealmUnknown as unknown:
+            # The identity server answers, but has no realm of the name the application signs in with: a fault of the box's configuration,
+            # answered 500 with the realm's name (error_code 1035) and reported as a server error, never "try again in a moment"
+            raise IdentityRealmUnknown(unknown.realm, unknown.address) from unknown
         except identity_provider.Unreachable as unreachable:
             # Neither a hang nor a server error: 503 at once with JAAQL's error body (error_code 1034), which BATON's sign-in card shows as
             # "signing in is not possible at the moment", and the cookie that tells it why

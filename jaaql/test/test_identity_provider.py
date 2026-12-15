@@ -363,6 +363,39 @@ class TestTheRoutes(ServerErrorCase):
         self.assertToldTheIdentityServerCannotBeReached(answer, reports)
         self.assertEqual([], answering.asked)
 
+    def test_a_sign_in_whose_realm_the_identity_server_does_not_know_says_so(self):
+        # The discovery document answered 404: up to 5.3.40 answered and reported as an identity server that is down ("try again in a
+        # moment", 503, the cookie that has BATON's card say it could not be reached). Now 500 with error_code 1035 naming the realm, no
+        # such cookie, reported once as the server error it is: the box's configuration is at fault, and trying again will not help
+        answering = Answering(404)
+        self.addCleanup(answering.close)
+        self.quiet.enter_context(mock.patch.object(model, "user_registry__select", return_value={
+            "discovery_url": answering.url + "/realms/Library/.well-known/openid-configuration"}))
+        self.quiet.enter_context(mock.patch.object(self.model, "fetch_discovery_content", JAAQLModel.fetch_discovery_content.__get__(self.model)))
+        self.quiet.enter_context(mock.patch.object(self.model, "DISCOVERY_CACHE", {}, create=True))
+        (status, headers, data), reports = self.start()
+        self.assertEqual((500, 1035), (status, json.loads(data)["error_code"]), data)
+        self.assertEqual("The identity server has no realm 'Library', which this application signs in with, so signing in is not possible "
+                         "until that realm exists or the application's identity provider names the right one. Trying again will not help.",
+                         json.loads(data)["message"])
+        self.assertEqual([], [value for name, value in headers if name == "Set-Cookie" and COOKIE_IDENTITY_SERVER_UNREACHABLE in value])
+        self.assertEqual(1, len(reports))
+        self.assertIn("\nAnswered: 500 (error_code 1035)\n", reports[0]["stacktrace"])
+        self.assertIn("The identity server has no realm 'Library'", reports[0]["stacktrace"])
+        self.assertEqual(["/realms/Library/.well-known/openid-configuration"] * 3, answering.asked)
+        # An identity server that answers 502 is still one that cannot be reached at the moment
+        answering.status = 502
+        self.model.DISCOVERY_CACHE.clear()
+        answer, reports = self.start()
+        self.assertToldTheIdentityServerCannotBeReached(answer, reports)
+
+    def test_the_realm_of_a_discovery_address(self):
+        for url, realm in [("http://kc:8080/realms/Library/.well-known/openid-configuration", "Library"),
+                           ("https://id.example/auth/realms/Relay%20Systems/.well-known/openid-configuration", "Relay Systems"),
+                           ("https://id.example/.well-known/openid-configuration", None), ("", None), (None, None)]:
+            with self.subTest(url):
+                self.assertEqual(realm, identity_provider.realm_of(url))
+
     def test_a_route_the_identity_server_is_needed_for_answers_503(self):
         # The verification mail resent while every place is taken: at once, 503 with error_code 1034, reported once
         with taken(), mock.patch.dict(os.environ, {"KEYCLOAK_URL": "http://127.0.0.1:%d" % closed_port(), "KEYCLOAK_REALM": "lesbij"}):

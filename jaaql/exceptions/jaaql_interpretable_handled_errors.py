@@ -565,6 +565,30 @@ class IdentityServerUnreachable(JaaqlInterpretableHandledError):
             descriptor=descriptor
         )
 
+class IdentityRealmUnknown(JaaqlInterpretableHandledError):
+    # The identity server answered, but has no realm of the name the application's user registry gives (its discovery document answered 404),
+    # or the registry's address is wrong: signing in is not possible until that is put right, and trying again does not help. A fault of the
+    # box's configuration: 500, and reported as any server error is. realm: the realm's name, address: the discovery address as a log shows it
+    def __init__(self, realm: str = None, address: str = None, descriptor=None):
+        self.realm = realm
+        super().__init__(
+            error_code=1035,
+            http_response_code=500,
+            table_name=None,
+            message=(ERR__identity_realm_unknown % realm) if realm else (ERR__identity_discovery_missing % address),
+            column_name=None,
+            _set=None,
+            index=None,
+            descriptor=descriptor
+        )
+
+
+ERR__identity_realm_unknown = ("The identity server has no realm '%s', which this application signs in with, so signing in is not possible "
+                               "until that realm exists or the application's identity provider names the right one. Trying again will not help.")
+ERR__identity_discovery_missing = ("The identity server has no discovery document at %s, the address this application signs in with, so signing "
+                                   "in is not possible until the address is put right. Trying again will not help.")
+
+
 # The error a client error (4xx) is answered with when it was raised with a status and a message alone (an HttpStatusException, or werkzeug's
 # own answer to a request it cannot route or read), by its status
 CLIENT_ERRORS__by_status = {

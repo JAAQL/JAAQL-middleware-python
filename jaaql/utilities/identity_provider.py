@@ -83,6 +83,26 @@ class Unreachable(requests.exceptions.ConnectionError):
         self.kind = kind
 
 
+class RealmUnknown(Unreachable):
+    """
+    The identity provider answered that the discovery document asked for does not exist (404): it has no realm of the name the user registry's
+    discovery address gives, or the address is wrong. Trying again does not help until the realm is made or the address put right, so the
+    sign-in route says so instead of "try again in a moment" (JAAQLModel.fetch_redirect_uri); everywhere else it is Unreachable, as before
+    """
+
+    def __init__(self, discovery_url: str):
+        super().__init__(KIND__answered % 404)
+        self.realm = realm_of(discovery_url)
+        self.address = loggable_address(discovery_url)
+
+
+def realm_of(url: str) -> str | None:
+    """The realm a Keycloak address names (/realms/<realm>/...), or None"""
+    segments = urllib.parse.urlsplit(url or "").path.split("/")
+    at = segments.index("realms") + 1 if "realms" in segments else len(segments)
+    return urllib.parse.unquote(segments[at]) if at < len(segments) and segments[at] else None
+
+
 def loggable_address(url: str) -> str:
     """The address of a call for a log line: scheme, host, port and path, an id in its path as {id}, never userinfo or the query string"""
     try:
