@@ -186,6 +186,12 @@ NODE__executables = ("node", "nodejs")
 ENVIRON__node_options = "NODE_OPTIONS"
 # The longest command a cloud procedure is started with as it is, below MAX_ARG_STRLEN (131,072 bytes with its NUL) for sh -c
 PROCEDURE__max_command_bytes = 100000
+# JAAQL's own secrets in gunicorn's environment, which no process JAAQL starts for an application is given: a remote procedure runs code for
+# a person or a visitor, and a cron or a webhook gets the super bypass key alone, on purpose (env_with_super_bypass_key). With the vault's
+# password, a process running as root in the container could open INSTALL_PATH/vault, which holds the super bypass key and the database's
+# credentials. The services that need the vault (patch_ems.py, patch_mms.py) are started by the entrypoint, not by gunicorn
+ENVIRON__jaaql_secrets = (ENVIRON__vault_key, "POSTGRES_PASSWORD", ENVIRON__JAAQL__SUPER_BYPASS_KEY, ENVIRON__JAAQL__JAAQL_BYPASS_KEY,
+                          "KEYCLOAK_REALM_ADMIN_SECRET", "CLIENT_SECRET", "AUTORUN_DISPATCHER_PASSWORD", "JAAQL_ACCEPTANCE_PASSWORD")
 HEADER__retry_after = "Retry-After"
 CONTENT__text = "text/plain"
 TAG__audit_trail_function = "$jaaql_audit_trail_function$"
@@ -508,6 +514,11 @@ def _keycloak_failure_description(ex) -> str:
         return "the identity server cannot be reached: " + ex.kind
     status = getattr(getattr(ex, "response", None), "status_code", None)
     return type(ex).__name__ + ("" if status is None else " (Keycloak answered %s)" % status)
+
+
+def procedure_environment() -> dict:
+    """The environment of a process JAAQL starts for an application: gunicorn's, without JAAQL's own secrets"""
+    return {name: value for name, value in os.environ.items() if name not in ENVIRON__jaaql_secrets}
 
 
 def _raw_cursor(conn):
@@ -3486,7 +3497,7 @@ WHERE
         encoded_account_id = base64.b64encode(account_id.encode(ENCODING__utf)).decode(ENCODING__utf)
 
         command = [rpc[KG__remote_procedure__command], encoded_args, encoded_access_token, encoded_username, encoded_ip_address, encoded_account_id]
-        stdin, env = None, None
+        stdin, env = None, procedure_environment()
         if len(" ".join(command).encode(ENCODING__utf)) > PROCEDURE__max_command_bytes:
             # sh -c takes the whole command as one argument, which Linux allows at most 128 KiB (MAX_ARG_STRLEN), so args too large for it
             # failed to spawn (OSError, E2BIG) and were answered 500 as JAAQL's own server error. Such args go to the process's stdin instead,
@@ -3494,7 +3505,7 @@ WHERE
             # back there as base64, where BATON's cloud runtime reads them (initialize, process.argv[2]). Args that fit stay where they were
             command[1] = WEBHOOK__body_on_stdin
             stdin = json.dumps(args)
-            env = {**os.environ, ENVIRON__node_options: (os.environ.get(ENVIRON__node_options, "") + " --import=" + WEBHOOK__body_preload_url).strip()}
+            env[ENVIRON__node_options] = (env.get(ENVIRON__node_options, "") + " --import=" + WEBHOOK__body_preload_url).strip()
         command = " ".join(command)
 
         # A public procedure, which the anonymous user may call, runs in one of PUBLIC_PROCEDURE_MAX_RUNNING places per worker, a few more
@@ -3660,8 +3671,9 @@ WHERE
         # System crons and webhooks authenticate back to JAAQL with the super bypass key, which the BATON runtime
         # reads from this env var. get_or_seed_vault_secret scrubs the var from os.environ at startup, so spawned
         # children no longer inherit it - it must be re-injected here. Never inject it for private/public remote
-        # procedures (handle_procedure): those run code on behalf of a normal user and must not hold the master key
-        return {**os.environ, ENVIRON__JAAQL__SUPER_BYPASS_KEY: self.local_super_access_key}
+        # procedures (handle_procedure): those run code on behalf of a normal user and must not hold the master key.
+        # Neither gets JAAQL's other secrets, the vault's password among them (procedure_environment)
+        return {**procedure_environment(), ENVIRON__JAAQL__SUPER_BYPASS_KEY: self.local_super_access_key}
 
     def execute_cron_jobs(self, ip_address: str):
         if not is_the_box(ip_address):

@@ -25,7 +25,9 @@ from unittest import mock
 
 from jaaql.constants import WEBHOOK__body_on_stdin, ENVIRON__public_procedure_max_running, ENVIRON__public_procedure_max_waiting, \
     ENVIRON__webhook_max_running, ENVIRON__webhook_max_waiting, SLOT__retry_after_seconds
+from jaaql.constants import ENVIRON__JAAQL__SUPER_BYPASS_KEY
 from jaaql.mvc import model
+from jaaql.mvc.model import JAAQLModel
 from jaaql.test.test_server_errors import ServerErrorCase
 from jaaql.test.test_slow_queries import SUPER_KEY, APPLICATION
 from jaaql.utilities import process_slots
@@ -47,7 +49,9 @@ let cmdline = -1;
 try { cmdline = readFileSync("/proc/self/cmdline").length; } catch (_) {}
 console.log(JSON.stringify({
 	argc: process.argv.length - 2, length: text.length, sha256: createHash("sha256").update(text).digest("hex"), args: JSON.parse(text).note ?? null,
-	token: decoded(3), ip: decoded(5), node_options: process.env.NODE_OPTIONS ?? null, cmdline
+	token: decoded(3), ip: decoded(5), node_options: process.env.NODE_OPTIONS ?? null, cmdline,
+	inherited: Object.keys(process.env).filter((name) => /VAULT|BYPASS|PASSWORD|SECRET/.test(name)).sort(),
+	setting: process.env.APPLICATION_SETTING ?? null
 }));
 """
 
@@ -127,7 +131,10 @@ class TestProcedureArgs(ServerErrorCase):
                 self.assertLess(seen["cmdline"], 4096)
         else:
             self.assertIn(base64.b64encode(text.encode()).decode(), command)
-            self.assertEqual((None, None), (kwargs["input"], kwargs["env"]))
+            self.assertIsNone(kwargs["input"])
+        # The box's environment without JAAQL's secrets; NODE_OPTIONS, when the args go to stdin, with the preload added
+        without_node_options = lambda env: {name: value for name, value in env.items() if name != "NODE_OPTIONS"}
+        self.assertEqual(without_node_options(model.procedure_environment()), without_node_options(kwargs["env"]))
         return seen
 
     def test_args_of_150_kb_and_of_the_request_size_limit_reach_the_procedure(self):
@@ -151,6 +158,24 @@ class TestProcedureArgs(ServerErrorCase):
         os.environ["NODE_OPTIONS"] = "--max-old-space-size=256"
         seen = self.assertReached(args_of(150 * 1000), on_stdin=True)
         self.assertEqual("--max-old-space-size=256 --import=" + model.WEBHOOK__body_preload_url, seen["node_options"])
+
+    def test_a_procedure_holds_none_of_jaaqls_secrets(self):
+        # Up to 5.3.40 it inherited gunicorn's whole environment, the vault's password (JAAQL_VAULT_PASSWORD) among it: as root in the
+        # container that opens INSTALL_PATH/vault, with the super bypass key and the database's credentials. The box's other settings stay
+        for name in model.ENVIRON__jaaql_secrets:
+            os.environ[name] = "a-secret-value"
+        os.environ["APPLICATION_SETTING"] = "kept"
+        for args, on_stdin in [({"note": "kept"}, False), (args_of(150 * 1000), True)]:
+            with self.subTest(on_stdin=on_stdin):
+                seen = self.assertReached(args, on_stdin)
+                self.assertEqual(([], "kept"), (seen["inherited"], seen["setting"]))
+
+    def test_crons_and_webhooks_hold_the_super_bypass_key_and_no_other_secret(self):
+        for name in model.ENVIRON__jaaql_secrets:
+            os.environ[name] = "a-secret-value"
+        env = JAAQLModel.env_with_super_bypass_key(self.model)
+        self.assertEqual([ENVIRON__JAAQL__SUPER_BYPASS_KEY], [name for name in model.ENVIRON__jaaql_secrets if name in env])
+        self.assertEqual(SUPER_KEY, env[ENVIRON__JAAQL__SUPER_BYPASS_KEY])
 
     def test_args_too_big_for_one_argument_failed_to_spawn_before(self):
         # The control: what 5.3.29 did with the same 150 kB of args, base64-encoded into the one argument of sh -c
