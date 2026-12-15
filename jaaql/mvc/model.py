@@ -147,6 +147,12 @@ ERR__anonymous_event_refused = "The anonymous account may start only the sign-up
 KEYCLOAK__sign_up_actions = ["VERIFY_EMAIL", "UPDATE_PASSWORD"]
 # The answer to the anonymous account's sign-up, the same whether the address was new or not
 ANSWER__sign_up = {"response": None}
+# Public sign-ups waiting to be done after their answer in a worker (JAAQLModel.security_event__sign_up)
+SIGN_UPS__waiting_most = 50
+_sign_ups_waiting = [0]
+_sign_ups_lock = threading.Lock()
+ERR__sign_up_address = "Expected the sign-up's 'email' to be an e-mail address"
+ERR__sign_ups_busy = "Too many sign-ups at once: please try again in a minute"
 FILE__install_super_user_exceptions = "02.install_super_user.exceptions.sql"
 FILE__configure_database = "configure_database_for_use_with_jaaql.sql"
 # Whose a rendered document is (document_request.requested_by), made where it is missing
@@ -525,6 +531,8 @@ def _keycloak_error_message(response) -> str:
     if not isinstance(message, str) or "@" in message:
         return ""
     return " (" + message[:200] + ")"
+
+
 def _keycloak_error_code(answer: dict) -> str:
     # The OAuth error code of a token endpoint's error answer (invalid_client, unauthorized_client, ...), when it is one
     error = answer.get("error") if isinstance(answer, dict) else None
@@ -3082,8 +3090,10 @@ WHERE
         if identity_provider.is_server_error(r):
             raise identity_provider.answered_with_server_error(r)
         r.raise_for_status()
+        # Keycloak keeps a username in lower case and finds it in any case: until 5.3.41 an address in another case than Keycloak's was taken
+        # for one without a user (a public sign-up then ran the site's gate procedure for an existing person's address)
         for u in r.json() or []:
-            if u.get("username") == username:
+            if isinstance(u.get("username"), str) and isinstance(username, str) and u["username"].lower() == username.lower():
                 return u
         return None
 
@@ -3422,12 +3432,41 @@ WHERE
 
     def security_event__sign_up(self, inputs: dict, account_id: str, security_event: dict) -> Dict[str, Any]:
         """
-        A sign-up a public frame starts, for the anonymous account (hold_anonymous_to_a_public_sign_up has checked it): for an address that
-        has no Keycloak user, the gate procedure runs as the anonymous account (one row), a Keycloak user is made with no password and its
-        address unverified, the JAAQL account as a create (C) makes one, and Keycloak mails the address a link to verify it and set a password
-        of the owner's own choosing. For an address that has a Keycloak user nothing runs and nothing changes on that user. Either way the
-        answer is the same, and it holds no password, no subject and no account: whoever sent it learns nothing about the address, nor gets a
-        credential of any account
+        A sign-up a public frame starts, for the anonymous account (hold_anonymous_to_a_public_sign_up has checked it), answered at once and
+        done after the answer (_sign_up_for_the_address): the answer is the same, as fast and with the same status for every address, new or
+        with an account, whatever the identity server or the site's gate procedure then does, and holds no password, no subject and no
+        account. Until 5.3.41 the work came first, so that an address with an account answered in 0.04 s and a new one in 0.5 s, or 502 when
+        the mail failed. At most SIGN_UPS__waiting_most wait in a worker: past them every sign-up is answered 503 alike, whatever its address
+        """
+        if not isinstance(inputs.get("email"), str) or not inputs["email"].strip():
+            raise HttpStatusException(ERR__sign_up_address, HTTPStatus.BAD_REQUEST)
+        with _sign_ups_lock:
+            if _sign_ups_waiting[0] >= SIGN_UPS__waiting_most:
+                raise client_fault(HttpStatusException(ERR__sign_ups_busy, HTTPStatus.SERVICE_UNAVAILABLE))
+            _sign_ups_waiting[0] += 1
+        self._after_the_answer(lambda: self._sign_up_after_the_answer(dict(inputs), account_id, security_event))
+        return dict(ANSWER__sign_up)
+
+    def _after_the_answer(self, work):
+        threading.Thread(target=work, daemon=True).start()
+
+    def _sign_up_after_the_answer(self, inputs: dict, account_id: str, security_event: dict):
+        try:
+            self._sign_up_for_the_address(inputs, account_id, security_event)
+        except Exception as ex:
+            # Never the address, nor what Keycloak or the gate procedure said of it
+            print("A public sign-up was not completed: " + _keycloak_failure_description(ex))
+            server_errors.background_failed(ex, "200, before the sign-up was done")
+        finally:
+            with _sign_ups_lock:
+                _sign_ups_waiting[0] -= 1
+
+    def _sign_up_for_the_address(self, inputs: dict, account_id: str, security_event: dict):
+        """
+        For an address that has no Keycloak user, in any letter case, the gate procedure runs as the anonymous account (one row), a Keycloak
+        user is made with no password and its address unverified, the JAAQL account as a create (C) makes one, and Keycloak mails the address
+        a link to verify it and set a password of the owner's own choosing. For an address that has a Keycloak user nothing runs and nothing
+        changes on that user
         """
         username = inputs["email"]  # username == email
         access_token = self._kc_get_token()
@@ -3442,7 +3481,6 @@ WHERE
                     should_create_user = True
                 self._create_jaaql_account_for_keycloak_user(security_event, user_id, username, should_create_user)
                 self._kc_send_set_password_email(access_token, user_id)
-        return dict(ANSWER__sign_up)
 
     def security_event__reset_user_password(
             self,

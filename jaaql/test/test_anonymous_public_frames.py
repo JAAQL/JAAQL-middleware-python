@@ -239,6 +239,12 @@ def sign_up_model(public=SIGN_UP, existing=None):
     stub._kc_send_set_password_email = mock.Mock()
     stub._create_jaaql_account_for_keycloak_user = mock.Mock(return_value="new-account")
     stub.security_event__sign_up = lambda inputs, account_id, event: JAAQLModel.security_event__sign_up(stub, inputs, account_id, event)
+    stub._sign_up_after_the_answer = lambda *args: JAAQLModel._sign_up_after_the_answer(stub, *args)
+    stub._sign_up_for_the_address = lambda *args: JAAQLModel._sign_up_for_the_address(stub, *args)
+    # The work after the answer, kept to be done when the test says (done()), as the thread that does it after the answer would
+    stub.after_the_answer = []
+    stub._after_the_answer = stub.after_the_answer.append
+    stub.done = lambda: [work() for work in stub.after_the_answer] and None
     return stub
 
 
@@ -299,6 +305,7 @@ class TestSecurityEvent(unittest.TestCase):
         existing = sign_up_model(existing="their-user")
         answered_existing = JAAQLModel.security_event__create_user(existing, dict(inputs), "anonymous-role", SECURITY_EVENT,
                                                                    is_the_anonymous_user=True)
+        existing.done()
         existing.gate.assert_not_called()
         existing._kc_create_new_user.assert_not_called()
         existing._kc_send_set_password_email.assert_not_called()
@@ -307,6 +314,8 @@ class TestSecurityEvent(unittest.TestCase):
         with mock.patch.object(model, "fetch_account_from_username", side_effect=model.HttpSingletonStatusException("none", 0)):
             answered_new = JAAQLModel.security_event__create_user(new, dict(inputs), "anonymous-role", SECURITY_EVENT,
                                                                   is_the_anonymous_user=True)
+            new.gate.assert_not_called()
+            new.done()
         new._create_jaaql_account_for_keycloak_user.assert_called_once_with(SECURITY_EVENT, "new-user", "someone@example.com", True)
         new.gate.assert_called_once()
         new._kc_create_new_user.assert_called_once_with("admin-token", "someone@example.com")
@@ -320,8 +329,57 @@ class TestSecurityEvent(unittest.TestCase):
         stub._kc_create_new_user = mock.Mock(return_value=None)
         JAAQLModel.security_event__sign_up(stub, {"email": "someone@example.com", "parameters": {"email": "someone@example.com"}}, "anon",
                                            SECURITY_EVENT)
+        stub.done()
         stub._kc_send_set_password_email.assert_not_called()
         stub._create_jaaql_account_for_keycloak_user.assert_not_called()
+    def test_the_answer_comes_before_the_identity_server_and_the_site_are_asked_anything(self):
+        # Until 5.3.41 an address with an account answered in 0.04 s and a new one in 0.5 s (the user made and the mail sent first), and a new
+        # one 502 when the mail failed. Now both are answered before anything is asked, so the answer, its status and its time are the same
+        inputs = {"application": "app", "name": "sign_up", "type": "C", "email": "someone@example.com",
+                  "parameters": {"email": "someone@example.com"}}
+        answers = []
+        for existing in ["their-user", None]:
+            stub = sign_up_model(existing=existing)
+            stub._kc_get_token = mock.Mock(side_effect=AssertionError("asked before the answer"))
+            answers.append(JAAQLModel.security_event__create_user(stub, dict(inputs), "anonymous-role", SECURITY_EVENT, is_the_anonymous_user=True))
+            stub.gate.assert_not_called()
+            self.assertEqual(1, len(stub.after_the_answer))
+        self.assertEqual([{"response": None}] * 2, answers)
+
+    def test_a_mail_that_fails_after_the_answer_is_logged_and_tells_the_visitor_nothing(self):
+        stub = sign_up_model()
+        stub._kc_send_set_password_email = mock.Mock(side_effect=model.VerificationEmailNotSent())
+        printed = io.StringIO()
+        with mock.patch.object(model, "fetch_account_from_username", side_effect=model.HttpSingletonStatusException("none", 0)), \
+                contextlib.redirect_stdout(printed):
+            answered = JAAQLModel.security_event__sign_up(stub, {"email": "someone@example.com", "parameters": {"email": "someone@example.com"}},
+                                                          "anon", SECURITY_EVENT)
+            stub.done()
+        self.assertEqual({"response": None}, answered)
+        self.assertIn("A public sign-up was not completed: VerificationEmailNotSent", printed.getvalue())
+        self.assertNotIn("someone@example.com", printed.getvalue())
+        self.assertEqual(0, model._sign_ups_waiting[0])
+
+    def test_an_address_in_another_case_than_the_identity_server_s_is_the_same_user(self):
+        # Keycloak keeps the username in lower case and finds it in any case: the exact compare took EXISTING@Example.TEST for a new address
+        answer = mock.Mock(status_code=200)
+        answer.json.return_value = [{"id": "their-user", "username": "existing@example.test"}]
+        stub = SimpleNamespace()
+        with mock.patch.dict(os.environ, {"KEYCLOAK_REALM": "r"}), mock.patch.object(model.identity_provider, "sent", return_value=answer):
+            for written in ["existing@example.test", "EXISTING@Example.TEST", "Existing@EXAMPLE.test"]:
+                with self.subTest(written=written):
+                    self.assertEqual("their-user", JAAQLModel._kc_find_user_by_username(stub, "admin-token", written)["id"])
+            self.assertIsNone(JAAQLModel._kc_find_user_by_username(stub, "admin-token", "existing@example.tes"))
+
+    def test_at_most_so_many_sign_ups_wait_and_past_them_every_address_is_answered_alike(self):
+        stub = sign_up_model()
+        inputs = {"email": "someone@example.com", "parameters": {"email": "someone@example.com"}}
+        with mock.patch.object(model, "_sign_ups_waiting", [model.SIGN_UPS__waiting_most]):
+            with self.assertRaises(model.HttpStatusException) as caught:
+                JAAQLModel.security_event__sign_up(stub, dict(inputs), "anon", SECURITY_EVENT)
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, caught.exception.response_code)
+        self.assertEqual([], stub.after_the_answer)
+
 
 
 class AnonymousStubModel(StubModel):
