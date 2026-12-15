@@ -623,16 +623,17 @@ if [ "$JAAQL_DEBUGGING" = "TRUE" ] ; then
 fi
 
 # JAAQL's own services beside gunicorn, the email service (port 6061) and the migrations manager (port 6062), listen on 127.0.0.1 only
-# (jaaql/utilities/utils.py, run_internal_service), and the email service takes a message only with the box's super bypass key
+# (jaaql/utilities/utils.py, run_internal_service), and the email service takes a message only with the box's super bypass key. Their
+# logs are appended to: '>' emptied them at every start, and after logrotate's copytruncate a service went on writing at its old offset
 if [ "$SKIP_EMAIL_SERVICE" = "TRUE" ]; then
 	echo "Skipping email service (SKIP_EMAIL_SERVICE=TRUE)"
 elif [ -f /pki/ca.cert.pem ]; then
 	echo "Starting patch_ems.py with IGNORE_CERTS=TRUE"
-	IGNORE_CERTS=TRUE $PY_PATH /JAAQL-middleware-python/jaaql/email/patch_ems.py > $LOG_FILE_EMAILS 2>&1 &
+	IGNORE_CERTS=TRUE $PY_PATH /JAAQL-middleware-python/jaaql/email/patch_ems.py >> $LOG_FILE_EMAILS 2>&1 &
 else
-	$PY_PATH /JAAQL-middleware-python/jaaql/email/patch_ems.py > $LOG_FILE_EMAILS 2>&1 &
+	$PY_PATH /JAAQL-middleware-python/jaaql/email/patch_ems.py >> $LOG_FILE_EMAILS 2>&1 &
 fi
-$PY_PATH /JAAQL-middleware-python/jaaql/services/patch_mms.py > $LOG_FILE_MIGRATIONS 2>&1 &
+$PY_PATH /JAAQL-middleware-python/jaaql/services/patch_mms.py >> $LOG_FILE_MIGRATIONS 2>&1 &
 
 echo "from jaaql.patch import monkey_patch" >> wsgi_patch.py
 echo "monkey_patch()" >> wsgi_patch.py
