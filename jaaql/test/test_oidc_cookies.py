@@ -441,16 +441,51 @@ class TestIdTokenCookie(unittest.TestCase):
         while identity_provider._waiting.acquire(blocking=False):
             taken += 1
         try:
-            identity_provider._last_answer[0] = float("-inf")
-            self.assertEqual(identity_provider.WAITING__most, taken)
-            token = id_token()
-            started = time.monotonic()
-            response, _ = self.logout(cookie=token, to=BASE_URL + "/index.html")
-            self.assertLess(time.monotonic() - started, 1)
+            with mock.patch.object(identity_provider, "_last_answer", [float("-inf")]), \
+                    mock.patch.object(identity_provider, "_last_failure", [time.monotonic()]):
+                self.assertEqual(identity_provider.WAITING__most, taken)
+                token = id_token()
+                started = time.monotonic()
+                response, _ = self.logout(cookie=token, to=BASE_URL + "/index.html")
+                self.assertLess(time.monotonic() - started, 1)
             self.assertEqual([], self.posted)
             self.assertEqual([self.session], self.ended)
             self.assertBackInTheApplication(response)
             self.assertIn("failed: " + identity_provider.KIND__busy, self.printed)
+        finally:
+            for _ in range(taken):
+                identity_provider._waiting.release()
+
+    def test_the_answer_that_sends_the_browser_straight_back_says_so(self):
+        # Until 5.3.41 its body was the route's "You are being redirected to the identity server for logout..."
+        for discovery in [lambda *args: (_ for _ in ()).throw(identity_provider.Unreachable(identity_provider.KIND__refused))]:
+            jaaql_model = a_model()
+            jaaql_model.fetch_discovery_content = discovery
+            response = JAAQLResponse()
+            with Patched(registry_lookups()), contextlib.redirect_stdout(io.StringIO()):
+                body = jaaql_model.begin_oidc_logout({"application": "mfatest", "provider": "Relay Systems", "tenant": "default",
+                                                      "redirect_uri": "index.html"}, response, None)
+            self.assertEqual(BASE_URL + "/index.html", response.raw_headers["Location"])
+            self.assertEqual("You are being redirected back to your place in the app...", body)
+
+    def test_when_every_place_is_taken_but_the_identity_server_answers_the_browser_goes_to_its_sign_out_page(self):
+        # A burst of sign-outs to a slow identity server that still answers: one that finds no place in time is no longer told the identity
+        # server could not be reached (until 5.3.41, 230 of 250 sign-outs to one answering in 4 s were, and their sessions lived on): the
+        # browser goes to its sign-out page, which asks "Do you want to log out?" and ends the session there
+        taken = 0
+        while identity_provider._waiting.acquire(blocking=False):
+            taken += 1
+        try:
+            with mock.patch.object(identity_provider, "_last_answer", [time.monotonic()]), \
+                    mock.patch.object(identity_provider, "_last_failure", [float("-inf")]), \
+                    mock.patch.object(identity_provider, "SECONDS__wait_for_a_place", 0.3):
+                response, query = self.logout(cookie=id_token())
+            self.assertEqual([], self.posted)
+            self.assertEqual([self.session], self.ended)
+            self.assertSentWithTheClientIdOnly(query)
+            self.assertNotIn(COOKIE_IDENTITY_SERVER_UNREACHABLE, response.cookies)
+            self.assertIn(COOKIE_OIDC_LOGOUT, response.cookies)
+            self.assertIn("its sign-out page asks instead", self.printed)
         finally:
             for _ in range(taken):
                 identity_provider._waiting.release()

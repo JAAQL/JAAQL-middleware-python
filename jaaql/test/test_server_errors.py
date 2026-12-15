@@ -494,9 +494,16 @@ class TestWhatIsReported(ServerErrorCase):
                         mock.patch.dict(os.environ, {"KEYCLOAK_URL": stub_keycloak.url, "KEYCLOAK_REALM": "lesbij"}), \
                         mock.patch.object(self.model, "call_proc", lambda inputs, account_id, verification_hook=None:
                                           self.model.resend_verification_email("someone" + "@example.com")):
-                    (status, _, _), reports = self.answers(self.call_proc)
-                    self.assertEqual(500, status)
-                    self.assertEqual([], reports)
+                    (status, _, data), reports = self.answers(self.call_proc)
+                    if keycloak_status < 500:
+                        self.assertEqual(500, status)
+                        self.assertEqual([], reports)
+                    else:
+                        # A failure of its own (5xx) is the identity server not to be used, as on every other route: 503 with error_code
+                        # 1034, reported as such. Until 5.3.41 raise_for_status made it a 500 (/resend-verify-email on a 502)
+                        self.assertEqual((503, 1034), (status, json.loads(data)["error_code"]))
+                        self.assertEqual(1, len(reports))
+                        self.assertIn("\nAnswered: 503 (error_code 1034)\n", reports[0]["stacktrace"])
             finally:
                 stub_keycloak.close()
 
@@ -1383,6 +1390,17 @@ class TestTheCodeExchange(ServerErrorCase):
         answer, reports = self.exchange(post=raiser(AssertionError), state="other")
         self.assertRedirected(answer)
         self.assertEqual([], reports)
+    def test_a_token_endpoint_that_refuses_the_client_is_a_refused_login_not_a_server_error(self):
+        # Until 5.3.41 any other refusal than invalid_grant had no id_token, which went to the JWT library: a DecodeError, reported as a
+        # server error, and the sign-in card said signing in was not possible at the moment
+        for status, error in [(400, "invalid_client"), (401, "unauthorized_client"), (400, None)]:
+            with self.subTest(status=status, error=error):
+                answer, reports = self.exchange(post=lambda url, data=None, **kwargs: SimpleNamespace(
+                    status_code=status, json=lambda: {"error": error, "error_description": "Invalid client or Invalid client credentials"}
+                    if error else {}))
+                self.assertRedirected(answer)
+                self.assertEqual([], reports)
+                self.assertNotIn("jaaql_identity_server_unreachable", " ".join(value for name, value in answer[1] if name == "Set-Cookie"))
 
     def test_a_code_used_twice_is_not_reported(self):
         answer, reports = self.exchange(post=lambda url, data=None, **kwargs: SimpleNamespace(json=lambda: {

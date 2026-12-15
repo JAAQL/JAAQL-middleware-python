@@ -1014,6 +1014,8 @@ class BaseJAAQLController:
             if getattr(error, "cookie", None):
                 # IdentityServerUnreachable's cookie, which tells the page why
                 res.headers.add("Set-Cookie", error.cookie)
+            if getattr(error, "retry_after", None):
+                res.headers["Retry-After"] = str(error.retry_after)
             return BaseJAAQLController._cors(res)
 
         @app.errorhandler(HttpStatusException)

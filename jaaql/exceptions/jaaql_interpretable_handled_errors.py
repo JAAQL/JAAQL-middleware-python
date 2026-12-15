@@ -570,8 +570,13 @@ class IdentityServerUnreachable(JaaqlInterpretableHandledError):
     # The identity server (Keycloak) could not be asked what the request needs: down, hanging, too slow, failing verification, answering with
     # a server error, or already waited on by as many requests as a worker lets wait (jaaql/utilities/identity_provider.py). Not the client's:
     # 503, and reported as any server error is. cookie: a Set-Cookie value the answer carries (JAAQLModel.identity_server_unreachable_cookie)
+    # The seconds a client is asked to wait before it tries again (Retry-After): a call that found it down or hanging is retried by the next
+    # request at the earliest, and those wait at most SECONDS__wait_for_a_place for a place
+    RETRY_AFTER = 10
+
     def __init__(self, descriptor=None, cookie: str = None):
         self.cookie = cookie
+        self.retry_after = IdentityServerUnreachable.RETRY_AFTER
         super().__init__(
             error_code=1034,
             http_response_code=503,

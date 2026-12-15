@@ -287,7 +287,7 @@ class JAAQLController(BaseJAAQLController):
         @self.publish_route(ENDPOINT__oidc_logout, DOCUMENTATION__oidc_begin_logout, answers_head=False)
         def begin_oidc_logout(http_inputs: dict, response: JAAQLResponse):
             # inputs: application, tenant, provider, optional schema, redirect_uri, optional id_token_hint (accepted, never used)
-            self.model.begin_oidc_logout(http_inputs, response, request.cookies.get(COOKIE_OIDC_ID_TOKEN),
+            return self.model.begin_oidc_logout(http_inputs, response, request.cookies.get(COOKIE_OIDC_ID_TOKEN),
                                          started_on_the_site=cross_site.started_on_the_site(request.headers),
                                          session_token=request.cookies.get(COOKIE_JAAQL_AUTH))
 

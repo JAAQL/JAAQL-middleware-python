@@ -116,6 +116,9 @@ ERR__query_reference_malformed = "Expected a compiled query as '<file>:<index>',
 ERR__query_not_compiled = "The application has no compiled query %s"
 ERR__execute_query_malformed = "Expected 'query' to be an object naming each compiled query to run as '<file>:<index>', not %s"
 ERR__call_proc_query_malformed = "Expected 'query' to be the name of the procedure to call, not %s"
+# The body of a 302 that sends the browser straight back into the application, not to the identity server
+ANSWER__back_in_the_application = "You are being redirected back to your place in the app..."
+
 ERR__call_proc_parameters_malformed = "Expected 'parameters' to be an object of the procedure's arguments by name, not %s"
 ERR__prepare_database_missing = "Expected 'database'"
 ERR__prepare_queries_malformed = "Expected 'queries' to be a list of objects, each with its query, file, line_number and name, not %s"
@@ -516,6 +519,10 @@ def _keycloak_error_message(response) -> str:
     if not isinstance(message, str) or "@" in message:
         return ""
     return " (" + message[:200] + ")"
+def _keycloak_error_code(answer: dict) -> str:
+    # The OAuth error code of a token endpoint's error answer (invalid_client, unauthorized_client, ...), when it is one
+    error = answer.get("error") if isinstance(answer, dict) else None
+    return error if isinstance(error, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", error) else "(no error code)"
 
 
 def _keycloak_failure_description(ex) -> str:
@@ -1404,9 +1411,21 @@ WHERE
         if identity_provider.is_server_error(token_response):
             raise identity_provider.answered_with_server_error(token_response)
 
-        token_data = token_response.json()
+        try:
+            token_data = token_response.json()
+        except ValueError:
+            token_data = {}
+        if not isinstance(token_data, dict):
+            token_data = {}
         if token_data.get("error") == "invalid_grant":
             # The code was used already or has expired, as a reload of the return page makes it: the client's, refused as any failed login
+            raise UserUnauthorized()
+        status = getattr(token_response, "status_code", None)
+        if (isinstance(status, int) and status >= 400) or not isinstance(token_data.get('id_token'), str):
+            # Any other refusal of the identity provider's (invalid_client, unauthorized_client, ...): a refused login, as above. Until 5.3.41
+            # the missing ID token went to the JWT library, a DecodeError answered and reported as a server error. Its error code only: its
+            # description can quote the request
+            print("The identity provider refused the sign-in's token exchange: it answered %s %s" % (status, _keycloak_error_code(token_data)))
             raise UserUnauthorized()
         id_token = token_data.get('id_token')
         access_token = token_data.get('access_token')
@@ -2983,6 +3002,9 @@ WHERE
             },
             timeout=timeout,
         )
+        if identity_provider.is_server_error(resp):
+            # As every other call that cannot go on (503, error_code 1034): raise_for_status made it a 500 (/resend-verify-email on a 502)
+            raise identity_provider.answered_with_server_error(resp)
         resp.raise_for_status()
         return resp.json()["access_token"]
 
@@ -3000,6 +3022,8 @@ WHERE
             params={"username": username, "exact": "true"},
             timeout=identity_provider.TIMEOUT__admin,
         )
+        if identity_provider.is_server_error(r):
+            raise identity_provider.answered_with_server_error(r)
         r.raise_for_status()
         for u in r.json() or []:
             if u.get("username") == username:
@@ -4161,6 +4185,7 @@ WHERE
                                                                       COOKIE_ATTR_SAME_SITE: "None"}, True)
         response.response_code = HTTPStatus.FOUND
         response.raw_headers["Location"] = final_app_redirect
+        return ANSWER__back_in_the_application
 
     def begin_oidc_logout(self, inputs: dict, response: JAAQLResponse, id_token_cookie: str = None, started_on_the_site: bool = True,
                           session_token: str = None):
@@ -4241,12 +4266,21 @@ WHERE
                 issuer = discovery.get("issuer", "").rstrip("/")
                 end_session = issuer + "/protocol/openid-connect/logout"
             if kept_id_token:
-                self._end_identity_provider_session(end_session, kept_id_token, client_id, user_registry[KG__user_registry__discovery_url])
+                try:
+                    self._end_identity_provider_session(end_session, kept_id_token, client_id, user_registry[KG__user_registry__discovery_url])
+                except identity_provider.Busy as busy:
+                    if not busy.answering:
+                        raise
+                    # The identity server answers, but this worker had no place to ask it from in time (a burst of sign-outs to a slow one):
+                    # the browser goes to its sign-out page all the same, which asks "Do you want to log out?" and ends its session there.
+                    # Until 5.3.41 the person was told it could not be reached, and its session lived on
+                    print("The identity provider's session was not ended from the server, as every place to ask it from was taken: its "
+                          "sign-out page asks instead")
         except requests.RequestException:
             # identity_provider.Unreachable among them, each already printed as one line
-            self._signed_out_without_the_identity_provider(response, final_app_redirect, on_the_site, application[KG__application__base_url],
-                                                           user_registry[KG__user_registry__discovery_url])
-            return
+            return self._signed_out_without_the_identity_provider(response, final_app_redirect, on_the_site,
+                                                                  application[KG__application__base_url],
+                                                                  user_registry[KG__user_registry__discovery_url])
 
         # The logout round trip's state: the identity provider hands it back to /oidc/post-logout as it was given, signed so that that route
         # knows where the application wants to land and where the logout state cookie lives (and nothing else) whether or not that cookie

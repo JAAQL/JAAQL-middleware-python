@@ -71,7 +71,7 @@ class Hanging:
 class Answering:
     """A server that answers every request with status (and a discovery document or the realm's keys when that is asked)"""
 
-    def __init__(self, status=200):
+    def __init__(self, status=200, seconds=0.0):
         stub = self
         self.status = status
         self.asked = []
@@ -79,6 +79,8 @@ class Answering:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 stub.asked.append(self.path)
+                # A slow identity server that still answers: each answer takes so many seconds
+                time.sleep(seconds)
                 body = json.dumps({"keys": []} if self.path.endswith("/certs") else {"issuer": "x"}).encode()
                 self.send_response(stub.status)
                 self.send_header("Content-Type", "application/json")
@@ -109,6 +111,7 @@ class LinesCase(unittest.TestCase):
         self.quiet.enter_context(contextlib.redirect_stdout(self.printed))
         self.quiet.enter_context(mock.patch.object(identity_provider, "_said", {}))
         self.quiet.enter_context(mock.patch.object(identity_provider, "_last_answer", [float("-inf")]))
+        self.quiet.enter_context(mock.patch.object(identity_provider, "_last_failure", [float("-inf")]))
         self.addCleanup(self.quiet.close)
 
     def lines(self):
@@ -231,37 +234,149 @@ class TestTheBound(LinesCase):
         while len(hanging.held) < identity_provider.WAITING__most and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertEqual(identity_provider.WAITING__most, len(hanging.held))
-        # Every place taken: the next call is not made, whatever it is for and wherever it goes, and fails at once
-        for url in [hanging.url + "/realms/r/protocol/openid-connect/logout", answering.url + "/admin/realms/r/users"]:
-            started = time.monotonic()
-            with self.assertRaises(identity_provider.Unreachable) as raised:
-                identity_provider.sent(requests.post, url)
-            self.assertLess(time.monotonic() - started, 0.5)
-            self.assertEqual(identity_provider.KIND__busy, raised.exception.kind)
-        self.assertEqual([], answering.asked)
-        self.assertEqual(identity_provider.WAITING__most, len(hanging.held))
+        # Every place taken and nothing known yet: the next call waits for a place, and gives up the moment the first of them fails, about
+        # 3 s after they started (until 5.3.41 it could take the place that failure freed and wait its own timeout too)
+        started = time.monotonic()
+        with self.assertRaises(identity_provider.Busy) as raised:
+            identity_provider.sent(requests.post, hanging.url + "/realms/r/protocol/openid-connect/logout")
+        self.assertLess(time.monotonic() - started, 3.5)
+        self.assertEqual((identity_provider.KIND__busy, False), (raised.exception.kind, raised.exception.answering))
         for thread in waiting:
             thread.join(10)
         self.assertEqual(["no answer within 3 s"] * identity_provider.WAITING__most, outcomes)
+        # Failing now: a call that finds every place taken is not made, whatever it is for and wherever it goes, and fails at once
+        with taken(answered_lately=False):
+            for url in [hanging.url + "/realms/r/protocol/openid-connect/logout", answering.url + "/admin/realms/r/users"]:
+                started = time.monotonic()
+                with self.assertRaises(identity_provider.Busy) as raised:
+                    identity_provider.sent(requests.post, url)
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertFalse(raised.exception.answering)
+        self.assertEqual([], answering.asked)
         # Once they have timed out, calls are made again
         self.assertEqual(200, identity_provider.sent(requests.get, answering.url + "/realms/r/.well-known/openid-configuration").status_code)
 
     def test_while_the_identity_server_answers_a_call_waits_for_a_place(self):
-        # A burst of calls to an identity server that answers (it answered in the last SECONDS__answered_lately): a call that finds every
-        # place taken waits up to SECONDS__wait_for_a_place for one, and goes when one is freed
+        # A burst of calls to an identity server that answers (the last call that ended got an answer): a call that finds every place taken
+        # waits up to SECONDS__wait_for_a_place for one, and goes when one is freed
+        answering = Answering()
+        self.addCleanup(answering.close)
+        with taken(answered_lately=True), mock.patch.object(identity_provider, "SECONDS__wait_for_a_place", 1):
+            started = time.monotonic()
+            with self.assertRaises(identity_provider.Busy) as raised:
+                identity_provider.sent(requests.get, answering.url + "/realms/r/.well-known/openid-configuration")
+            self.assertGreaterEqual(time.monotonic() - started, 0.95)
+            self.assertTrue(raised.exception.answering)
+
+            def free_one():
+                identity_provider._waiting.release()
+                with identity_provider._place_freed:
+                    identity_provider._place_freed.notify()
+            threading.Timer(0.3, free_one).start()
+            started = time.monotonic()
+            self.assertEqual(200, identity_provider.sent(requests.get, answering.url + "/realms/r/.well-known/openid-configuration").status_code)
+            self.assertLess(time.monotonic() - started, 1)
+            identity_provider._waiting.acquire(blocking=False)
+        self.assertEqual(["/realms/r/.well-known/openid-configuration"], answering.asked)
+
+    def test_a_call_waiting_for_a_place_gives_up_the_moment_another_fails(self):
         answering = Answering()
         self.addCleanup(answering.close)
         with taken(answered_lately=True):
+            threading.Timer(0.3, identity_provider.failed).start()
             started = time.monotonic()
-            with self.assertRaises(identity_provider.Unreachable):
+            with self.assertRaises(identity_provider.Busy) as raised:
                 identity_provider.sent(requests.get, answering.url + "/realms/r/.well-known/openid-configuration")
-            self.assertGreaterEqual(time.monotonic() - started, identity_provider.SECONDS__wait_for_a_place - 0.05)
-            threading.Timer(0.3, identity_provider._waiting.release).start()
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertFalse(raised.exception.answering)
+        self.assertEqual([], answering.asked)
+
+    def test_at_most_so_many_calls_wait_for_a_place(self):
+        answering = Answering()
+        self.addCleanup(answering.close)
+        outcomes = []
+
+        def wait_on_it():
+            try:
+                identity_provider.sent(requests.get, answering.url + "/realms/r/.well-known/openid-configuration")
+                outcomes.append("answered")
+            except identity_provider.Busy:
+                outcomes.append("busy")
+        with taken(answered_lately=True), mock.patch.object(identity_provider, "QUEUED__most", 2), \
+                mock.patch.object(identity_provider, "SECONDS__wait_for_a_place", 2):
+            waiting = [threading.Thread(target=wait_on_it) for _ in range(2)]
+            for thread in waiting:
+                thread.start()
+            deadline = time.monotonic() + 2
+            while identity_provider._queued[0] < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
             started = time.monotonic()
-            self.assertEqual(200, identity_provider.sent(requests.get, answering.url + "/realms/r/.well-known/openid-configuration").status_code)
-            self.assertLess(time.monotonic() - started, identity_provider.SECONDS__wait_for_a_place)
-            identity_provider._waiting.acquire(blocking=False)
-        self.assertEqual(["/realms/r/.well-known/openid-configuration"], answering.asked)
+            with self.assertRaises(identity_provider.Busy) as raised:
+                identity_provider.sent(requests.get, answering.url + "/realms/r/.well-known/openid-configuration")
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertTrue(raised.exception.answering)
+            for thread in waiting:
+                thread.join(5)
+        self.assertEqual(["busy", "busy"], outcomes)
+
+    def test_past_the_waiting_calls_a_call_waits_for_the_first_verdict_of_those_under_way(self):
+        # A burst's first seconds: every place taken and no room to wait for one, and nothing has come back yet from the calls under way. A
+        # sign-out must not send the browser to an identity server that hangs, nor tell it one that is only slow could not be reached: the call
+        # waits for the first answer (answering) or failure (not)
+        for server, answering, seconds in [(Hanging(), False, 1.0), (Answering(seconds=1.0), True, 1.0)]:
+            self.addCleanup(server.close)
+            outcomes = []
+
+            def under_way():
+                try:
+                    identity_provider.sent(requests.get, server.url + "/realms/r/.well-known/openid-configuration", timeout=(1, seconds))
+                    outcomes.append("answered")
+                except identity_provider.Unreachable as ex:
+                    outcomes.append(ex.kind)
+            with self.subTest(answering=answering), mock.patch.object(identity_provider, "_waiting", threading.BoundedSemaphore(2)), \
+                    mock.patch.object(identity_provider, "QUEUED__most", 0), \
+                    mock.patch.object(identity_provider, "_last_answer", [time.monotonic() - 10]), \
+                    mock.patch.object(identity_provider, "_last_failure", [float("-inf")]):
+                calls = [threading.Thread(target=under_way) for _ in range(2)]
+                for thread in calls:
+                    thread.start()
+                deadline = time.monotonic() + 2
+                while len(identity_provider._flying) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                started = time.monotonic()
+                with self.assertRaises(identity_provider.Busy) as raised:
+                    identity_provider.sent(requests.post, server.url + "/realms/r/protocol/openid-connect/logout")
+                took = time.monotonic() - started
+                for thread in calls:
+                    thread.join(5)
+            self.assertEqual(answering, raised.exception.answering)
+            self.assertGreater(took, 0.5)
+            self.assertLess(took, seconds + 0.8)
+
+    def test_a_slow_identity_server_that_answers_gets_every_call_of_a_burst(self):
+        # Each answer takes 0.4 s, longer than this worker's places (2 here) can take them all at once: every call of a burst of 12 waits its
+        # turn and is answered, none is refused as busy. Until 5.3.41 a call waited only when an answer had come in the last 2 s, never true
+        # while each took longer, so 230 of 250 sign-outs to an identity server answering in 4 s were told it could not be reached
+        answering = Answering(seconds=0.4)
+        self.addCleanup(answering.close)
+        outcomes = []
+
+        def ask():
+            try:
+                outcomes.append(identity_provider.sent(requests.post, answering.url + "/realms/r/protocol/openid-connect/logout").status_code)
+            except identity_provider.Unreachable as ex:
+                outcomes.append(ex.kind)
+        with mock.patch.object(identity_provider, "_waiting", threading.BoundedSemaphore(2)):
+            started = time.monotonic()
+            burst = [threading.Thread(target=ask) for _ in range(12)]
+            for thread in burst:
+                thread.start()
+            for thread in burst:
+                thread.join(20)
+            took = time.monotonic() - started
+        self.assertEqual([200] * 12, outcomes)
+        self.assertEqual(12, len(answering.asked))
+        self.assertLess(took, 12 / 2 * 0.4 + 1.5)
 
     def test_the_realms_keys_are_fetched_under_the_same_bound_and_timeout(self):
         hanging = Hanging()
@@ -294,13 +409,14 @@ class TestTheBound(LinesCase):
 
 @contextlib.contextmanager
 def taken(answered_lately=False):
-    # Every place in this worker taken, as by WAITING__most calls waiting on a hanging identity server, which has answered nothing lately
-    # (or, answered_lately, by a burst of calls to one that answers)
+    # Every place in this worker taken, as by WAITING__most calls waiting on a hanging identity server, whose last call failed (or,
+    # answered_lately, by a burst of calls to one that answers)
     count = 0
     while identity_provider._waiting.acquire(blocking=False):
         count += 1
     try:
-        with mock.patch.object(identity_provider, "_last_answer", [time.monotonic() if answered_lately else float("-inf")]):
+        with mock.patch.object(identity_provider, "_last_answer", [time.monotonic() if answered_lately else float("-inf")]), \
+                mock.patch.object(identity_provider, "_last_failure", [float("-inf") if answered_lately else time.monotonic()]):
             yield
     finally:
         for _ in range(count):
@@ -313,6 +429,7 @@ class TestTheRoutes(ServerErrorCase):
         super().setUp()
         self.quiet.enter_context(mock.patch.object(identity_provider, "_said", {}))
         self.quiet.enter_context(mock.patch.object(identity_provider, "_last_answer", [float("-inf")]))
+        self.quiet.enter_context(mock.patch.object(identity_provider, "_last_failure", [float("-inf")]))
         stub = self.model
         stub.oidc_login_expiry_ms = 1800000
         for name in ["fetch_redirect_uri", "_start_sign_in", "_oidc_login_cookie_attrs", "generate_code_challenge"]:
@@ -335,6 +452,8 @@ class TestTheRoutes(ServerErrorCase):
         self.assertEqual(IdentityServerUnreachable().message, json.loads(data)["message"])
         cookie = [value for name, value in headers if name == "Set-Cookie" and value.startswith(COOKIE_IDENTITY_SERVER_UNREACHABLE + "=")]
         self.assertEqual([COOKIE_IDENTITY_SERVER_UNREACHABLE + "=" + what + "; SameSite=Lax; Path=/; Max-Age=300"], cookie)
+        # When to try again, which the 503 did not say until 5.3.41
+        self.assertEqual([str(IdentityServerUnreachable.RETRY_AFTER)], [value for name, value in headers if name == "Retry-After"])
         self.assertEqual(1, len(reports))
         self.assertIn("\nAnswered: 503 (error_code 1034)\n", reports[0]["stacktrace"])
 

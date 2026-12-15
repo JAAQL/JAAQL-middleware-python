@@ -6,12 +6,17 @@ the session check at a refresh and its admin API (verification mail, security ev
 - Each call has a timeout: TIMEOUT__connect to connect, and TIMEOUT__answer for the answer unless the call names its own (the admin API
   TIMEOUT__admin, and its mail-sending calls, which wait for Keycloak's SMTP transaction, TIMEOUT__admin_mail; a refresh's session check
   less, ended_sessions.TIMEOUT__identity_provider). Certificates are verified and redirects followed as each call did before.
-- In each gunicorn worker at most WAITING__most calls wait on the identity provider at once. The next call is not made: it fails at once as
-  Unreachable (KIND__busy), as one that found the identity provider down does. So an identity provider that hangs, whatever is asked of it
-  (sign-outs, refreshes, sign-ins, a mail resent), holds at most WAITING__most of a worker's worker_connections (100, docker/gunicorn_config.py)
-  for at most a timeout each, and every other request of the box is served meanwhile. Only while the identity provider is answering (it
-  answered a call of this worker in the last SECONDS__answered_lately) does the next call wait for a place, for at most
-  SECONDS__wait_for_a_place: a burst of sign-ins at nine o'clock is then served, not refused.
+- In each gunicorn worker at most WAITING__most calls wait on the identity provider at once. While it is answering (the last call of this
+  worker that ended got an answer, or none has ended yet), the next call waits for a place, at most QUEUED__most of them, for at most
+  SECONDS__wait_for_a_place, so that a burst of sign-ins or sign-outs to a slow identity server is served, not refused; but every waiting call
+  gives up at once when a call fails meanwhile (no answer within its timeout, refused, a server error). While it is failing (the last call
+  that ended failed), the next call is not made: it fails at once as Unreachable (KIND__busy, as Busy), as one that found the identity
+  provider down does. Past those, a call is not made either (Busy), but whether the identity provider is answering is known: an answer came
+  back since the oldest call waiting on it began, or else the call waits for the first answer or failure, at most VERDICT__most of them
+  for at most SECONDS__verdict (a sign-out sends the browser to the identity server's own sign-out page when it answers,
+  JAAQLModel.begin_oidc_logout). So an identity provider that hangs, whatever is asked of it (sign-outs, refreshes, sign-ins, a mail
+  resent), holds at most WAITING__most calls of a worker for at most a timeout each, and QUEUED__most and VERDICT__most more only until the
+  first of them fails, and every other request of the box is served meanwhile.
 - A failure is printed as one line: the method, the address (scheme, host, port and path, an id in the path as {id}, never the query string,
   which can hold a person's e-mail address), what was asked and the kind of failure (connection refused, no answer within so many seconds, a
   certificate that failed verification, an error answer, busy), never a token, a cookie or a person's address. The same failure is printed at
@@ -38,8 +43,10 @@ TIMEOUT__default = (TIMEOUT__connect, TIMEOUT__answer)
 TIMEOUT__admin = (TIMEOUT__connect, 10)
 TIMEOUT__admin_mail = (TIMEOUT__connect, 20)
 WAITING__most = 10
-SECONDS__answered_lately = 2
-SECONDS__wait_for_a_place = 1
+QUEUED__most = 30
+SECONDS__wait_for_a_place = 15
+VERDICT__most = 50
+SECONDS__verdict = TIMEOUT__connect + TIMEOUT__answer
 SECONDS__between_lines = 60
 
 KIND__busy = "not asked: %d calls already wait on it in this worker" % WAITING__most
@@ -71,8 +78,16 @@ _waiting = threading.BoundedSemaphore(WAITING__most)
 _said = {}
 _said_lock = threading.Lock()
 _now = time.monotonic
-# When this worker last had an answer from the identity provider that was not a server error
+# When a call of this worker last ended with an answer that was not a server error, and when one last failed (no answer, refused, a server
+# error); _failures counts the failures, so that a call waiting for a place sees one that happened while it waited
 _last_answer = [float("-inf")]
+_last_failure = [float("-inf")]
+_failures = [0]
+_queued = [0]
+_verdicts = [0]
+# When each call that holds a place began
+_flying = []
+_place_freed = threading.Condition()
 
 
 class Unreachable(requests.exceptions.ConnectionError):
@@ -81,6 +96,17 @@ class Unreachable(requests.exceptions.ConnectionError):
     def __init__(self, kind: str):
         super().__init__("The identity server cannot be reached: " + kind)
         self.kind = kind
+
+
+class Busy(Unreachable):
+    """
+    Not asked: every place of this worker taken. answering: the identity provider was answering all the same (only this worker had no place
+    within SECONDS__wait_for_a_place, or QUEUED__most calls already waited), so a sign-out can still send the browser to it
+    """
+
+    def __init__(self, answering: bool):
+        super().__init__(KIND__busy)
+        self.answering = answering
 
 
 class RealmUnknown(Unreachable):
@@ -185,26 +211,97 @@ def say(method: str, url: str, what: str, kind: str):
     print(LINE__failed % (method, address, what, kind) + (LINE__repeats % repeats if repeats else ""))
 
 
+def is_answering() -> bool:
+    # The last call of this worker that ended got an answer, or none has ended yet
+    return _last_answer[0] >= _last_failure[0]
+
+
+def _answered_since_the_oldest_call_began() -> bool:
+    # Whether the identity provider is answering now: an answer came back after the oldest call still waiting on it began, or none waits
+    return not _flying or _last_answer[0] >= min(_flying)
+
+
+def _place(method: str, url: str, what: str) -> float:
+    """
+    A place, or Busy. While the identity provider is answering, a call waits in turn for a place (at most QUEUED__most of them, each at most
+    SECONDS__wait_for_a_place, none past a call that fails meanwhile). Past those it is not made, Busy: answering when an answer came back
+    since the oldest call waiting on the identity provider began; when none has yet (a burst's first seconds, whether the identity provider
+    is slow or hangs), it waits for the first verdict instead (at most VERDICT__most calls, each at most SECONDS__verdict): an answer, then
+    answering, or a failure, then not. While the identity provider is failing, Busy at once, not answering. Returns when the place was taken
+    """
+    with _place_freed:
+        if _waiting.acquire(blocking=False):
+            return _fly()
+        if not is_answering():
+            answering = False
+        elif _queued[0] < QUEUED__most:
+            _queued[0] += 1
+            failures, deadline = _failures[0], _now() + SECONDS__wait_for_a_place
+            try:
+                while _failures[0] == failures:
+                    if _waiting.acquire(blocking=False):
+                        return _fly()
+                    left = deadline - _now()
+                    if left <= 0:
+                        break
+                    _place_freed.wait(left)
+            finally:
+                _queued[0] -= 1
+            answering = _failures[0] == failures
+        elif _answered_since_the_oldest_call_began():
+            answering = True
+        elif _verdicts[0] < VERDICT__most:
+            _verdicts[0] += 1
+            failures, began, deadline = _failures[0], _now(), _now() + SECONDS__verdict
+            try:
+                while _failures[0] == failures and _last_answer[0] < began and _now() < deadline:
+                    _place_freed.wait(deadline - _now())
+            finally:
+                _verdicts[0] -= 1
+            answering = _failures[0] == failures and _last_answer[0] >= began
+        else:
+            answering = False
+    say(method, url, what, KIND__busy)
+    raise Busy(answering)
+
+
+def _fly() -> float:
+    began = _now()
+    _flying.append(began)
+    return began
+
+
 @contextlib.contextmanager
 def waiting(method: str, url: str, what: str):
     """
-    A place among the WAITING__most calls that may wait on the identity provider in this worker, or Unreachable (KIND__busy) at once; but
-    while the identity provider is answering, the call waits up to SECONDS__wait_for_a_place for one
+    A place among the WAITING__most calls that may wait on the identity provider in this worker, or Busy (_place)
     """
-    if not _waiting.acquire(blocking=False):
-        if _now() - _last_answer[0] > SECONDS__answered_lately or not _waiting.acquire(timeout=SECONDS__wait_for_a_place):
-            say(method, url, what, KIND__busy)
-            raise Unreachable(KIND__busy)
+    began = _place(method, url, what)
     try:
         yield
     finally:
-        _waiting.release()
+        with _place_freed:
+            _flying.remove(began)
+            _waiting.release()
+            _place_freed.notify_all()
 
 
 def answered(answer):
-    # An answer that is no server error: the identity provider is answering
-    if not is_server_error(answer):
-        _last_answer[0] = _now()
+    # An answer that is no server error: the identity provider is answering. A server error is a failure
+    if is_server_error(answer):
+        failed()
+    else:
+        with _place_freed:
+            _last_answer[0] = _now()
+            _place_freed.notify_all()
+
+
+def failed():
+    # A call that got no answer, was refused or answered with a server error: the calls waiting for a place or a verdict give up
+    with _place_freed:
+        _last_failure[0] = _now()
+        _failures[0] += 1
+        _place_freed.notify_all()
 
 
 def is_server_error(answer) -> bool:
@@ -234,6 +331,7 @@ def sent(send, url: str, *args, what: str = None, **kwargs):
         except Unreachable:
             raise
         except requests.exceptions.RequestException as ex:
+            failed()
             kind = kind_of(ex, kwargs["timeout"])
             say(method, url, what, kind)
             raise Unreachable(kind) from ex
@@ -255,6 +353,7 @@ class KeySet(PyJWKClient):
             try:
                 keys = super().fetch_data()
             except jwt.PyJWKClientConnectionError as ex:
+                failed()
                 say("GET", self.uri, what, kind_of(ex, self.timeout))
                 raise
             answered(None)
