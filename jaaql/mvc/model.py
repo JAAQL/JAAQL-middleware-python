@@ -3435,7 +3435,9 @@ WHERE
             # As for a document (render_document): a cloud procedure's request has no session of the person's
             auth_token = self.session_for_the_box(account_id, box_acts_for, ip_address)
 
-        await_delivery = inputs.get(KEY__await_delivery) is True
+        # Not for the anonymous account, which every visitor of a public page holds: it is answered as soon as the e-mail service has the
+        # message, as before 5.3.41, so that a visitor neither holds a worker for the wait nor reads the mail server's answers
+        await_delivery = inputs.get(KEY__await_delivery) is True and not is_the_anonymous_user
         delivery = self.email_manager.construct_and_send_email(app[KG__application__templates_source],
                                                                fetched_template[KG__email_template__dispatcher], fetched_template,
                                                                username, email_replacement_data,

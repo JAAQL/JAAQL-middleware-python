@@ -135,7 +135,7 @@ DOCUMENTATION__emails = SwaggerDocumentation(
                             "the mail server's answer or the failure in the message, and 504 (error_code 1037) when it is still queued, "
                             "when it may yet be sent, or when the connection to the mail server was lost once the message had been handed "
                             "to it, when it may have been sent and is not sent again. Without it the answer is 200 as soon as the e-mail "
-                            "service has the message",
+                            "service has the message. The anonymous account's is ignored: it is answered as without it",
                 arg_type=bool,
                 required=False,
                 condition="Defaults to false"

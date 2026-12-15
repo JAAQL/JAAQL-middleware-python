@@ -376,9 +376,10 @@ TEMPLATE = {model.KG__email_template__can_be_sent_anonymously: False, model.KG__
 class TestTheModel(unittest.TestCase):
 
     def send(self, inputs, delivery=None, username="5b0f0c2e-8d0a-4c1e-9a63-2f1e0d9c8b7a", template=None, account_email="ann@example.com",
-             account_username=None):
+             account_username=None, anonymous=False):
         stub = SimpleNamespace(jaaql_lookup_connection=None, vault=None, config=None, cached_canned_query_service=None, is_container=False,
                                get_db_crypt_key=lambda: b"k" * 32, replace_default_app_url=lambda url: url,
+                               _hold_anonymous_to_the_application=lambda inputs: None,
                                email_manager=SimpleNamespace(construct_and_send_email=mock.Mock(return_value=delivery)))
         with mock.patch.object(model, "application__select", return_value={model.KG__application__base_url: "https://site.example.test",
                                                                            model.KG__application__name: "app",
@@ -388,7 +389,7 @@ class TestTheModel(unittest.TestCase):
                                                                            model.KG__account__username: account_username}), \
                 mock.patch.object(model, "submit", return_value={"lesson": 1}), \
                 mock.patch.object(model, "fetch_document_templates_for_email_template", return_value=[]):
-            JAAQLModel.send_email(stub, False, "an-account", {"application": "app", "template": "lesson_mail", **inputs}, username, "a-token")
+            JAAQLModel.send_email(stub, anonymous, "an-account", {"application": "app", "template": "lesson_mail", **inputs}, username, "a-token")
         return stub.email_manager.construct_and_send_email.call_args
 
     def test_a_caller_that_waits_hears_the_outcome(self):
@@ -411,6 +412,20 @@ class TestTheModel(unittest.TestCase):
         self.assertTrue(called.kwargs["await_delivery"])
         # Without it, as before: the answer as soon as the service has the message
         self.assertFalse(self.send({"parameters": {}}).kwargs["await_delivery"])
+
+    def test_the_anonymous_account_does_not_wait_and_hears_no_mail_server(self):
+        # The review of 5.3.41: a visitor of a public page could hold a worker for the wait and read the mail server's answers. Its
+        # await_delivery is ignored: the answer comes as soon as the e-mail service has the message, as before 5.3.41
+        anonymous = dict(TEMPLATE, **{model.KG__email_template__can_be_sent_anonymously: True})
+        for delivery in [None, {"state": STATE__failed, "reason": "SMTPDataError (SMTP 554): 5.7.1 refused by the mail server"},
+                         {"state": STATE__maybe_sent, "reason": "SMTPServerDisconnected: Connection unexpectedly closed"},
+                         {"state": STATE__queued, "reason": None}]:
+            with self.subTest(delivery=delivery):
+                called = self.send({"parameters": {}, "await_delivery": True}, delivery, username="anonymous", template=anonymous,
+                                   anonymous=True)
+                self.assertFalse(called.kwargs["await_delivery"])
+        # A signed-in person's is kept
+        self.assertTrue(self.send({"parameters": {}, "await_delivery": True}, {"state": STATE__delivered, "reason": None}).kwargs["await_delivery"])
 
     def test_a_mail_to_the_signed_in_person_goes_to_their_address_not_their_identity_server_user_id(self):
         called = self.send({"parameters": {}})
