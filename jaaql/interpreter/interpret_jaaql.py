@@ -13,6 +13,7 @@ import subprocess
 import json
 from jaaql.db.db_interface import DBInterface, ECHO__none
 from psycopg.errors import OperationalError, Error
+from jaaql.utilities.statement_position import shown_for_the_query_alone
 from jaaql.constants import KEY__position, KEY__file, KEY__application, KEY__error, KEY__error_row_number, KEY__error_query, \
     KEY__error_set, KEY__error_index, KEY__restrictions, REGEX__dmbs_object_name
 from jaaql.exceptions.jaaql_interpretable_handled_errors import handled_error_from_database_error, database_error_descriptor, DatabaseOperationalError, \
@@ -682,11 +683,17 @@ ORDER BY d.column_name;
                     elif do_prepare_only and not attempt_fetch_domain_types and not psql:
                         arg_open = "(" if len(found_params) != 0 else ""
                         arg_close = ")" if len(found_params) != 0 else ""
-                        last_query = "PREPARE _jaaql_query_check_" + do_prepare_only + arg_open + ", ".join(
-                            ["unknown" for _ in found_params.keys()]) + arg_close + " as " + last_query
-                        last_query = last_query + "; SET plan_cache_mode = force_generic_plan; "
-                        self.db_interface.execute_query_fetching_results(conn, last_query, found_params, wait_hook=wait_hook,
-                                                                         requires_dba_check=check_required and canned_query_service is not None)
+                        sent_before = "PREPARE _jaaql_query_check_" + do_prepare_only + arg_open + ", ".join(
+                            ["unknown" for _ in found_params.keys()]) + arg_close + " as "
+                        prepared_query = last_query
+                        last_query = sent_before + last_query + "; SET plan_cache_mode = force_generic_plan; "
+                        try:
+                            self.db_interface.execute_query_fetching_results(conn, last_query, found_params, wait_hook=wait_hook,
+                                                                             requires_dba_check=check_required and canned_query_service is not None)
+                        except Error as ex:
+                            # Its message shows the query's own line and caret, not line 1 as sent, which began with the statement's name
+                            shown_for_the_query_alone(ex, sent_before, prepared_query)
+                            raise
                         last_query = "EXPLAIN EXECUTE _jaaql_query_check_" + do_prepare_only + arg_open + ", ".join(
                             ["NULL" for _ in found_params.keys()]) + arg_close
                         found_params = {}

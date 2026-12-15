@@ -4,6 +4,7 @@ from psycopg import OperationalError
 
 from jaaql.constants import SQLStateJaaql
 from jaaql.exceptions.http_status_exception import JaaqlInterpretableHandledError
+from jaaql.utilities.statement_position import message_of
 
 
 class AccountAlreadyExists(JaaqlInterpretableHandledError):
@@ -152,7 +153,8 @@ def handled_error_from_database_error(ex, query_set):
     if query_set == "_jaaql_procedure":
         return UnhandledProcedureError(message=str(ex), table_name=ex.diag.table_name, column_name=ex.diag.column_name,
                                        descriptor=database_error_descriptor(ex))
-    return UnhandledQueryError(message=str(ex), _set=query_set, table_name=ex.diag.table_name, column_name=ex.diag.column_name,
+    # message_of: a frame query's check shows the query's own line where the error is (jaaql/utilities/statement_position.py)
+    return UnhandledQueryError(message=message_of(ex), _set=query_set, table_name=ex.diag.table_name, column_name=ex.diag.column_name,
                                descriptor=database_error_descriptor(ex))
 
 
