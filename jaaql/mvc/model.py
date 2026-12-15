@@ -70,7 +70,8 @@ from jaaql.mvc.jaaql_database_rights import SecuringState, jaaql_database_guard,
     SECURE__retry_seconds, SECURE__opening_seconds, LINE__secured, LINE__changed, LINE__closed, LINE__opened, ERR__jaaql_database_unsecured, \
     ERR__jaaql_database_closed, SENTINEL__closed_source, SENTINEL__opened_source, FILE__secure_jaaql_rights, JaaqlDatabaseUnsecured, \
     SecuringFailed, FunctionInTheWay, AttemptOverlapped, SQLSTATE__lock_not_available, read_rule, prepare_functions, take_away, taken_text, reason_of, to_container_output, \
-    report_to_sentinel, moment, duration
+    report_to_sentinel, moment, duration, SharedFlag, Secured, FILE__securing_state, QUERY__securing_state, QUERY__securing_done, \
+    QUERY__keep_closed_since, LINE__closed_not_kept, ENVIRON__log_to_output, taken_from, taken_summary
 
 PREPARE__concurrency = 6
 
@@ -615,6 +616,9 @@ class JAAQLModel(BaseJAAQLModel):
         # has secured it and read it back, shared by the master and its workers, with what a closed box has told whom. Outside a container
         # nothing secures it, nor closes
         self.jaaql_database_secured = SecuringState(not self.is_container)
+        # Whether this start of the box is the first of its JAAQL version on database jaaql (an install, an upgrade): what securing takes
+        # away in it is the one-time clean-up, told in one line. Shared as the state, so every securing of this start tells it so
+        self.first_start_on_version = SharedFlag(False)
         self.securing_retries = False
 
     def redeploy(self, connection: DBInterface):
@@ -2079,13 +2083,17 @@ WHERE
             # ended_sessions.sql: the table of signed-out sessions (jaaql/mvc/ended_sessions.py), which the token check reads, made where it is
             # missing and kept to the jaaql role, so that a box is never open without it. document_requests.sql: the column naming whose a
             # rendered document is, which every document route reads, likewise
+            # securing_state.sql: which JAAQL version last secured the database, and since when the box is closed, kept from one start to
+            # the next
             for script in (FILE__configure_database, FILE__install_super_user_exceptions, ended_sessions.FILE__ended_sessions,
-                           FILE__document_requests):
+                           FILE__document_requests, FILE__securing_state):
                 _, err = interface.execute_script_file(conn, join(scripts, script), commit=False)
                 if err is not None:
                     raise SecuringFailed("running " + script, err) from err
             with _raw_cursor(conn) as cursor:
                 try:
+                    cursor.execute(QUERY__securing_state)
+                    secured_by, kept_closed_since = cursor.fetchone()
                     taken, left, failures = take_away(cursor, rule)
                 except SecuringFailed:
                     raise
@@ -2093,8 +2101,10 @@ WHERE
                     raise SecuringFailed("reading the rights to take away (" + FILE__secure_jaaql_rights + ")", ex) from ex
             if left:
                 raise JaaqlDatabaseUnsecured(left, failures)
+            with _raw_cursor(conn) as cursor:
+                cursor.execute(QUERY__securing_done, {"version": VERSION})
             interface.commit(conn)
-            return changed + [taken_text(finding) for finding in taken]
+            return Secured(changed + [taken_text(finding) for finding in taken], secured_by != VERSION, taken_from(taken), kept_closed_since)
         except BaseException:
             interface.rollback(conn)
             raise
@@ -2137,19 +2147,64 @@ WHERE
             # A later attempt's outcome stands
             return state.get()
         closed_since, attempts = opened
-        lines = [LINE__changed % (when, line) for line in changed] + [LINE__secured % when]
+        # Closed in an earlier start of the box (a restart, a reboot, a rebuild while it was closed), which this start's state does not know
+        kept_closed_since = getattr(changed, "closed_since", None)
+        if kept_closed_since and (not closed_since or kept_closed_since < closed_since):
+            closed_since = kept_closed_since
+        first_start = getattr(self, "first_start_on_version", None)
+        if first_start is not None and getattr(changed, "first", False):
+            first_start.set(True)
+        counts = getattr(changed, "taken_from", None)
+        if first_start is not None and first_start.get() and counts:
+            # The one-time clean-up of a first start on this version: one line, each right taken in gunicorn.log only. A right taken at any
+            # later start, which something gave back since, keeps its own line in both
+            split = len(changed) - sum(counts.values())
+            listed = [LINE__changed % (when, line) for line in changed[split:]]
+            lines = [LINE__changed % (when, line) for line in changed[:split]] + \
+                [taken_summary(when, VERSION, counts, os.environ.get(ENVIRON__log_to_output) == "TRUE"), LINE__secured % when]
+        else:
+            listed = []
+            lines = [LINE__changed % (when, line) for line in changed] + [LINE__secured % when]
         if closed_since:
             lines.append(LINE__opened % (when, attempt, moment(closed_since), duration(jaaql_database_rights.now() - closed_since)))
-        self._say(lines)
+        self._say(lines, listed)
         if closed_since:
             report_to_sentinel(SENTINEL__opened_source, lines[-1], lines)
         return True
 
-    def _say(self, lines: list):
-        # Into gunicorn.log, and into the container's own output (docker logs, the journal) where the box keeps it
-        print("\n".join(lines), flush=True)
+    def _say(self, lines: list, log_only: list = ()):
+        # Into gunicorn.log, and into the container's own output (docker logs, the journal) where the box keeps it; log_only, before them,
+        # into gunicorn.log only
+        print("\n".join(list(log_only) + lines), flush=True)
         if self.is_container:
             to_container_output(lines)
+
+    def keep_closed_since(self, closed_since: float):
+        # Since when the box is closed, into database jaaql (jaaql/scripts/securing_state.sql), so that a box restarted, rebooted or rebuilt
+        # before it opens again still says once that it opened, and tells Sentinel. The earliest is kept. As securing's advisory lock holder,
+        # and not once the box is open again. Never raises: a database that cannot be reached is one of the reasons a box closes
+        try:
+            interface = self._super_interface(DB__jaaql)
+            conn = interface.get_conn()
+            try:
+                with _raw_cursor(conn) as cursor:
+                    cursor.execute("SET LOCAL lock_timeout = '" + SECURE__lock_timeout + "'")
+                    cursor.execute("SET LOCAL search_path = public")
+                    cursor.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK__secure_jaaql_database,))
+                if not self.jaaql_database_secured.get():
+                    _, err = interface.execute_script_file(conn, join(get_jaaql_root(), DIR__scripts, FILE__securing_state), commit=False)
+                    if err is not None:
+                        raise err
+                    with _raw_cursor(conn) as cursor:
+                        cursor.execute(QUERY__keep_closed_since, {"since": closed_since})
+                interface.commit(conn)
+            except BaseException:
+                interface.rollback(conn)
+                raise
+            finally:
+                interface.put_conn(conn)
+        except Exception as ex:
+            print(LINE__closed_not_kept % slow_queries.loggable(ex).strip().split("\n")[0], flush=True)
 
     def _report_closed(self, when: str, attempt: int, ex: Exception, sequence: int):
         reason, summary, findings_lines = reason_of(ex)
@@ -2159,6 +2214,8 @@ WHERE
             # A later attempt's outcome stands
             return
         closed_since, notice, report = closed
+        if closed_since == now:
+            self.keep_closed_since(closed_since)
         # PostgreSQL's first line only, never what follows it (a DETAIL can hold a row's values), in the logs and in Sentinel alike
         message = str(ex).strip().splitlines()[0] if str(ex).strip() else type(ex).__name__
         if notice:

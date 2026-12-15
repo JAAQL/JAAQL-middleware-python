@@ -36,7 +36,8 @@ from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
 from jaaql.mvc import model, jaaql_database_rights
 from jaaql.mvc.jaaql_database_rights import SecuringState, SharedFlag, jaaql_database_guard, ERR__jaaql_database_unsecured, \
     ERR__jaaql_database_closed, ERR__jaaql_database_refused, ERR__database_choice_refused, ERR__application_in_jaaql_database, \
-    JaaqlDatabaseUnsecured, Finding, HEADER__closed, NOTICE__seconds, REPORT__seconds, SECURE__opening_seconds
+    JaaqlDatabaseUnsecured, Finding, HEADER__closed, NOTICE__seconds, REPORT__seconds, SECURE__opening_seconds, Secured
+from jaaql.constants import VERSION
 from jaaql.mvc.model import JAAQLModel
 from jaaql.utilities import sentinel
 from jaaql.test.test_slow_queries import SlowQueryCase
@@ -60,6 +61,8 @@ def securing_model(secure, state=None):
         setattr(stub, method, getattr(JAAQLModel, method).__get__(stub))
     stub.reload_cache = mock.Mock()
     stub.apply_public_frames = mock.Mock()
+    stub.keep_closed_since = mock.Mock()
+    stub.first_start_on_version = SharedFlag(False)
     return stub
 
 
@@ -323,6 +326,88 @@ class TestFailingClosed(OutputCase):
         self.assertEqual(["install", "secure", "lookup", "keep"], calls)
 
 
+TAKEN = ["took away: registered may DELETE on account (granted by jaaql) [REVOKE DELETE ON TABLE account FROM registered CASCADE, as jaaql]",
+         "took away: registered may INSERT on application (granted by jaaql) [REVOKE INSERT ON TABLE application FROM registered CASCADE, as "
+         "jaaql]",
+         "took away: the anonymous account is a member of registered (granted by jaaql), and so has that role's rights [REVOKE registered "
+         "FROM \"0c7f\" CASCADE, as jaaql]"]
+REPLACED = "JAAQL's own create_account(text) could not be replaced in place (it returns text where JAAQL's returns postgres_role): dropped"
+
+
+def secured(*returned):
+    # Securing that succeeds at every call, the nth call returning returned[n] (the last one repeated)
+    calls = []
+
+    def secure(on_locked=None):
+        if on_locked is not None:
+            on_locked()
+        calls.append(1)
+        return returned[min(len(calls), len(returned)) - 1]
+    return secure
+
+
+class TestWhatAStartOfTheBoxKnowsOfTheOneBefore(OutputCase):
+    """
+    What securing keeps in database jaaql from one start to the next (jaaql/scripts/securing_state.sql): the JAAQL version that last secured
+    it, so that what the first start of a version takes away is told in one line, and since when the box has been closed
+    """
+
+    def test_the_first_start_of_a_version_tells_its_clean_up_in_one_line(self):
+        first = Secured([REPLACED] + TAKEN, first=True, taken_from={"registered": 2, "the anonymous account": 1})
+        after_migrations = Secured(TAKEN[:1], first=False, taken_from={"registered": 1})
+        stub = securing_model(secured(first, after_migrations))
+        self.assertTrue(JAAQLModel.try_to_secure_jaaql_database(stub, "boot"))
+        summary = ("Database jaaql (boot): the first start of JAAQL %s here took away 3 rights (registered 2, the anonymous account 1), the "
+                   "one-time clean-up expected after an install or an upgrade from a JAAQL older than 5.3.38; each is listed in gunicorn.log"
+                   % VERSION)
+        container = self.container_lines()
+        self.assertEqual(["Database jaaql (boot): " + REPLACED, summary], container[:2])
+        self.assertTrue(container[2].startswith("Database jaaql is secured"), container)
+        self.assertEqual(3, len(container), container)
+        self.assertEqual(["Database jaaql (boot): " + line for line in TAKEN], self.log_lines()[:3])
+        self.assertEqual(container, self.log_lines()[3:])
+        # The same start, after JAAQL's migrations (secured_by is this version by now): still the first start's clean-up
+        self.assertTrue(JAAQLModel.try_to_secure_jaaql_database(stub, "after JAAQL's migrations"))
+        self.assertEqual(1, len(self.container_lines("Database jaaql (after JAAQL's migrations): the first start of JAAQL")))
+        self.assertEqual([], self.container_lines("Database jaaql (after JAAQL's migrations): took away"))
+        self.assertEqual(4, len(self.log_lines("Database jaaql (boot): took away")) + len(self.log_lines(
+            "Database jaaql (after JAAQL's migrations): took away")))
+
+    def test_a_right_taken_at_a_later_start_keeps_its_own_line(self):
+        stub = securing_model(secured(Secured(TAKEN[:1], first=False, taken_from={"registered": 1})))
+        self.assertTrue(JAAQLModel.try_to_secure_jaaql_database(stub, "boot"))
+        for lines in [self.container_lines(), self.log_lines()]:
+            self.assertEqual("Database jaaql (boot): " + TAKEN[0], lines[0])
+            self.assertEqual([], [line for line in lines if "first start" in line])
+
+    def test_a_first_start_that_takes_nothing_says_nothing_of_it(self):
+        stub = securing_model(secured(Secured([], first=True)))
+        self.assertTrue(JAAQLModel.try_to_secure_jaaql_database(stub, "boot"))
+        self.assertEqual(1, len(self.container_lines()))
+        self.assertTrue(self.container_lines()[0].startswith("Database jaaql is secured"))
+
+    def test_a_box_that_closes_notes_since_when_once(self):
+        clock = Clock()
+        stub = securing_model(failing(3))
+        with mock.patch.object(jaaql_database_rights, "now", clock):
+            for _ in range(3):
+                self.assertFalse(JAAQLModel.try_to_secure_jaaql_database(stub, "retry by worker 7"))
+                clock.now += 60
+        stub.keep_closed_since.assert_called_once_with(1_800_000_000.0)
+
+    def test_a_box_started_again_while_it_was_closed_says_once_that_it_is_open_again(self):
+        # Closed in the start before this one (a docker restart, a reboot, a rebuild): this start's own state knows nothing of it
+        clock = Clock()
+        closed_at = clock.now - 2 * 3600
+        stub = securing_model(secured(Secured([], closed_since=closed_at), Secured([])))
+        with mock.patch.object(jaaql_database_rights, "now", clock):
+            self.assertTrue(JAAQLModel.try_to_secure_jaaql_database(stub, "boot"))
+            self.assertTrue(JAAQLModel.try_to_secure_jaaql_database(stub, "after JAAQL's migrations"))
+        for lines in [self.container_lines("JAAQL IS OPEN again"), self.log_lines("JAAQL IS OPEN again")]:
+            self.assertEqual(["JAAQL IS OPEN again: database jaaql was secured (boot, attempt 1) after being closed since %s (2 hours 0 minutes)"
+                              % jaaql_database_rights.moment(closed_at)], lines)
+
+
 class TestSentinelIsTold(SlowQueryCase):
     """
     Through the stub of Sentinel's ingest route the other reports of JAAQL's are tested against (test_slow_queries)
@@ -361,6 +446,16 @@ class TestSentinelIsTold(SlowQueryCase):
         self.assertTrue(bodies[3]["error_condensed"].startswith("JAAQL IS OPEN again: database jaaql was secured"), bodies[3]["error_condensed"])
         self.assertEqual(REPORT__seconds, 6 * 3600)
         self.assertEqual(NOTICE__seconds, 3600)
+
+    def test_a_box_started_again_while_it_was_closed_tells_sentinel_it_is_open_again(self):
+        stub = securing_model(secured(Secured([], closed_since=time.time() - 600)))
+        self.assertTrue(JAAQLModel.try_to_secure_jaaql_database(stub, "boot"))
+        self.assertTrue(self.stub.wait_for(1))
+        time.sleep(0.2)
+        bodies = self.stub.bodies()
+        self.assertEqual(["jaaql-opened@"], [body["source_file"].split("@")[0] + "@" for body in bodies])
+        self.assertTrue(bodies[0]["error_condensed"].startswith("JAAQL IS OPEN again: database jaaql was secured (boot, attempt 1) after being "
+                                                                "closed since "), bodies[0]["error_condensed"])
 
     def test_nothing_is_sent_where_the_box_reports_to_no_sentinel(self):
         sentinel.configure(None, None)

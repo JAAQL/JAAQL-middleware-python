@@ -18,7 +18,8 @@ import unittest
 from unittest import mock
 
 from jaaql.db.db_utils import create_interface
-from jaaql.mvc.jaaql_database_rights import FUNCTIONS__created, QUERY__function_shape, JaaqlDatabaseUnsecured, \
+from jaaql.constants import VERSION
+from jaaql.mvc.jaaql_database_rights import FUNCTIONS__created, QUERY__function_shape, JaaqlDatabaseUnsecured, QUERY__keep_closed_since, \
     read_rule, findings, take_away, jaaql_database_guard, ERR__application_in_jaaql_database, ERR__jaaql_database_refused
 from jaaql.exceptions.jaaql_interpretable_handled_errors import RequestForbidden
 from jaaql.test.test_anonymous_rights_postgres import JaaqlDatabaseCase, CONFIG, JAAQL_PASSWORD, SCRIPTS, OWNED_DATABASE
@@ -66,6 +67,26 @@ class TestStatesSecuringPutsRight(JaaqlDatabaseCase):
     def left(self):
         with self.connect() as db:
             return findings(db.cursor(), self.rule())
+
+    def test_securing_keeps_which_version_secured_last_and_since_when_the_box_is_closed(self):
+        # setUp secured the database: by this version, and nothing was closed
+        again = self.secure()
+        self.assertEqual((False, None), (again.first, again.closed_since))
+        # As the first start of a new version finds it, after an earlier start noted that the box closed (JAAQLModel.keep_closed_since), twice
+        with self.connect() as db:
+            db.execute("UPDATE securing_state SET secured_by = '5.3.30'")
+            db.execute(QUERY__keep_closed_since, {"since": 1_800_000_000.0})
+            db.execute(QUERY__keep_closed_since, {"since": 1_800_003_600.0})
+        upgraded = self.secure()
+        self.assertEqual((True, 1_800_000_000.0), (upgraded.first, upgraded.closed_since))
+        after = self.secure()
+        self.assertEqual((False, None), (after.first, after.closed_since))
+        with self.connect() as db:
+            self.assertEqual((VERSION, None), db.execute("SELECT secured_by, closed_since FROM securing_state").fetchone())
+            self.assertEqual("jaaql", db.execute("SELECT relowner::regrole::text FROM pg_class WHERE oid = 'securing_state'::regclass").fetchone()[0])
+        for role in ["registered", "unconfirmed", self.person, self.anonymous]:
+            for right in ["SELECT", "UPDATE"]:
+                self.assertFalse(self.holds("has_table_privilege", role, "securing_state", right), (role, right))
 
     # (1) and (2) of the review: rights that reach registered through another role
 

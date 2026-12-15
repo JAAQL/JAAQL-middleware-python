@@ -357,7 +357,11 @@ mv -f /etc/jaaql_cron.new "$CRON_FILE"
 
 # We expect a backup here
 if [ -z "${IS_RESTORING}" ]; then
-  echo "Creating JAAQL from scratch"
+  if [ "$WAS_EMPTY" = "true" ]; then
+    echo "Creating JAAQL from scratch"
+  else
+    echo "Starting JAAQL on its existing database"
+  fi
 else
   echo "Waiting for restore"
   while [ ! -f $INSTALL_PATH/vault/vault ]

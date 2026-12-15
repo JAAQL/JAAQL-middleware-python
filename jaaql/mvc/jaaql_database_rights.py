@@ -96,6 +96,10 @@ LINE__closed = ("JAAQL IS CLOSED to everyone but the box's own tools, since %s (
                 "the box opens by itself within a minute of this being put right; this report is repeated every hour while it stays closed")
 LINE__closed_finding = "JAAQL IS CLOSED: %s. %s"
 LINE__opened = "JAAQL IS OPEN again: database jaaql was secured (%s, attempt %d) after being closed since %s (%s)"
+LINE__taken_first = ("Database jaaql (%s): the first start of JAAQL %s here took away %d %s (%s), the one-time clean-up expected after an "
+                     "install or an upgrade from a JAAQL older than 5.3.38; %s")
+LINE__taken_listed = {True: "each is listed above", False: "each is listed in gunicorn.log"}
+LINE__closed_not_kept = "Could not note in database jaaql since when the box is closed, so a restart before it opens will not say it opened: %s"
 ERR__still_open = "securing ran, but %d %s in database jaaql %s left that it does not take away by itself"
 ERR__failed_while = "securing database jaaql failed while %s: %s"
 FIX__run_as = "Run as a superuser in database jaaql: %s"
@@ -106,6 +110,38 @@ SENTINEL__closed_source = "jaaql-closed@"
 SENTINEL__opened_source = "jaaql-opened@"
 
 Finding = namedtuple("Finding", "kind who role via object privilege grantor statement automatic sort")
+
+FILE__securing_state = "securing_state.sql"
+QUERY__securing_state = "SELECT secured_by, extract(epoch FROM closed_since)::float8 FROM public.securing_state"
+QUERY__securing_done = "UPDATE public.securing_state SET secured_by = %(version)s, closed_since = NULL"
+QUERY__keep_closed_since = "UPDATE public.securing_state SET closed_since = to_timestamp(%(since)s) WHERE closed_since IS NULL"
+
+
+class Secured(list):
+    """
+    What a securing that succeeded returns: the lines of what it changed, and what it read of securing_state (jaaql/scripts/securing_state.sql)
+    before it wrote its own: whether this database was last secured by another JAAQL version, or never (first), how many rights it took from
+    whom (taken_from), and since when the box had been closed, when a start before this one noted it (closed_since, epoch seconds)
+    """
+
+    def __init__(self, lines, first: bool = False, taken_from: dict = None, closed_since: float = None):
+        super().__init__(lines)
+        self.first = first
+        self.taken_from = taken_from or {}
+        self.closed_since = closed_since
+
+
+def taken_from(taken: list) -> dict:
+    counts = {}
+    for finding in taken:
+        counts[finding.who] = counts.get(finding.who, 0) + 1
+    return counts
+
+
+def taken_summary(when: str, version: str, counts: dict, listed_above: bool) -> str:
+    total = sum(counts.values())
+    return LINE__taken_first % (when, version, total, "right" if total == 1 else "rights",
+                                ", ".join("%s %d" % (who, count) for who, count in counts.items()), LINE__taken_listed[listed_above])
 
 # The functions the securing's scripts create or replace in database jaaql, with the shape they give each (pg_get_function_arguments and
 # pg_get_function_result as PostgreSQL prints them; test_jaaql_database_securing_postgres checks these against what the scripts create).
