@@ -64,7 +64,7 @@ from jaaql.mvc.public_frames import PublicFrames, anonymous_refused, grant_publi
     ERR__anonymous_route_refused, ERR__anonymous_sql_refused, ERR__anonymous_procedure_refused, SECURITY_EVENT__anonymous_type
 from jaaql.mvc import ended_sessions
 from jaaql.mvc import jaaql_database_rights
-from jaaql.mvc.application_functions import called_name, application_function_guard
+from jaaql.mvc.application_functions import called_name, application_function_guard, refused_at_the_call, unknown_procedure
 from jaaql.mvc.jaaql_database_rights import keeps_every_right
 from jaaql.mvc.jaaql_database_rights import SecuringState, jaaql_database_guard, LOCK__secure_jaaql_database, SECURE__lock_timeout, \
     SECURE__retry_seconds, SECURE__opening_seconds, LINE__secured, LINE__changed, LINE__closed, LINE__opened, ERR__jaaql_database_unsecured, \
@@ -3896,9 +3896,16 @@ WHERE
         guard = jaaql_database_guard(self.jaaql_lookup_connection, account_id, inputs.get(KEY__database), inputs.get(KEY__application))
         if not every_right:
             guard = self._application_function_guard(guard, query_name, is_the_anonymous_user)
-        return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
-                      self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, db_cache=None,
-                      slow_query_label=slow_queries.Label("call-proc", query_name), client_sql=True, database_guard=guard)
+        try:
+            return submit(self.vault, self.config, self.get_db_crypt_key(), self.jaaql_lookup_connection, inputs, account_id, verification_hook,
+                          self.cached_canned_query_service, as_objects=as_objects, singleton=singleton, db_cache=None,
+                          slow_query_label=slow_queries.Label("call-proc", query_name), client_sql=True, database_guard=guard)
+        except UnhandledProcedureError as ex:
+            # A call PostgreSQL refuses itself (arguments no such function takes, a function the role may not execute) said which function
+            # exists and what it takes: answered as an unknown procedure, but on a local build, whose developer needs PostgreSQL's message
+            if not every_right and self.prevent_arbitrary_queries and refused_at_the_call(ex):
+                raise unknown_procedure(query_name, _describe_rejected_value(query_name)) from None
+            raise
 
     def _application_function_guard(self, guard, name: str, is_the_anonymous_user: bool):
         # For /call-proc by an account that does not keep every right, in the database the call resolves to: only a function of schema public

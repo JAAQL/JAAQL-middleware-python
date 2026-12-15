@@ -550,6 +550,7 @@ class TestUpgradeOfJaaqlDatabase(JaaqlDatabaseCase):
             elif account == USERNAME__jaaql:
                 headers = {HEADER__security_bypass_jaaql: stub.local_jaaql_access_key}
             return client.post(route, json=body, headers=headers)
+        send.model = stub
         return send
 
     def counts(self):
@@ -706,6 +707,54 @@ class TestUpgradeOfJaaqlDatabase(JaaqlDatabaseCase):
                 self.assertEqual((200, "the application's own digest"), (status, body["_jaaql_procedure"]["rows"][0][0]))
                 status, body = call(account, "note.add", {"title": "four"})
                 self.assertEqual((200, 4), (status, body["_jaaql_procedure"]["rows"][0][0]))
+
+    def test_a_call_postgresql_refuses_itself_is_answered_as_an_unknown_procedure_on_a_box(self):
+        # On a box (PREVENT_ARBITRARY_QUERIES true) a person's call of an application function with arguments it does not take (42883, which
+        # named the function and the arguments tried) or of one the person may not execute (42501, "permission denied for function ...")
+        # said, up to 5.3.40, that the function exists. Now answered as a name nothing has; a function's own refusal is untouched, and a
+        # local build and dba keep PostgreSQL's message
+        send = self.routes()
+        with psycopg.connect(self.admin_uri.rsplit("/", 1)[0] + "/" + HTTP_SITE_DATABASE, autocommit=True) as db:
+            db.execute("SET ROLE dba")
+            db.execute("""
+                CREATE FUNCTION "note.add"(title text) RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN length(title); END $$;
+                CREATE FUNCTION "note.secret"() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+                REVOKE EXECUTE ON FUNCTION "note.secret"() FROM PUBLIC;
+                CREATE FUNCTION "note.refuse"() RETURNS int LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'You may not archive this note' USING ERRCODE = '42501'; END $$;
+                CREATE TABLE kept_away (id int);
+                REVOKE ALL ON kept_away FROM PUBLIC;
+                CREATE FUNCTION "note.count"() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM kept_away); END $$;
+            """)
+
+        def call(account, name, parameters=None):
+            answer = send(account, "/call-proc", {"application": "httpsite", "query": name, "parameters": parameters or {}})
+            return answer.status_code, answer.get_json()
+
+        def as_unknown(body, name):
+            return json.dumps(body, sort_keys=True).replace(repr(name), "<name>")
+
+        send.model.prevent_arbitrary_queries = True
+        unknown = as_unknown(call("person", "no.such.procedure", {"nope": "x"})[1], "no.such.procedure")
+        for name, parameters in [("note.add", {"nope": "x"}), ("note.add", {"title": "x", "nope": "x"}), ("note.secret", {})]:
+            with self.subTest(name=name, parameters=parameters):
+                status, body = call("person", name, parameters)
+                self.assertEqual((422, unknown), (status, as_unknown(body, name)))
+        # Its own refusal, and what the function ran refusing, as before: with the function's context
+        status, body = call("person", "note.refuse")
+        self.assertEqual((422, "42501", "You may not archive this note"), (status, body["descriptor"]["sqlstate"], body["descriptor"]["message_primary"]))
+        status, body = call("person", "note.count")
+        self.assertEqual((422, "permission denied for table kept_away"), (status, body["descriptor"]["message_primary"]))
+        self.assertEqual((200, 1), (call("person", "note.add", {"title": "x"})[0], call("person", "note.add", {"title": "x"})[1]["_jaaql_procedure"]["rows"][0][0]))
+        # dba anywhere, and a person on a local build: PostgreSQL's own message
+        status, body = call("dba", "note.add", {"nope": "x"})
+        self.assertEqual((422, "42883"), (status, body["descriptor"]["sqlstate"]))
+        self.assertIn("note.add(nope => ", body["descriptor"]["message_primary"])
+        send.model.prevent_arbitrary_queries = False
+        status, body = call("person", "note.add", {"nope": "x"})
+        self.assertTrue(body["descriptor"]["message_primary"].startswith("function public.note.add(nope => "), body)
+        status, body = call("person", "note.secret")
+        self.assertEqual((422, "permission denied for function note.secret"), (status, body["descriptor"]["message_primary"]))
 
     def test_database_jaaql_runs_queries_only_for_jaaql_a_superuser_and_dba(self):
         interface = create_interface(CONFIG, self.address, self.port, "jaaql", "jaaql", JAAQL_PASSWORD)

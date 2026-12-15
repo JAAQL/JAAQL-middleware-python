@@ -24,7 +24,11 @@ account, a signed-in person and the anonymous account alike, calls only a functi
   extension brings, which PostgreSQL could otherwise pick by the arguments (application_function_guard);
 - every other name is answered as a procedure that does not exist (unknown_procedure), the same whether the name is unknown, PostgreSQL's own,
   an extension's or another schema's: the answer says nothing of which functions exist, and BATON's pages show it as they show an unknown
-  procedure. A call of a function that is there with arguments it does not take is PostgreSQL's to answer, as before.
+  procedure. So is a call PostgreSQL refuses itself, before the function runs (refused_at_the_call): one with arguments no such function
+  takes (42883, which names the function and the arguments tried) or of a function the role may not execute (42501), on a box that keeps
+  its queries to itself (PREVENT_ARBITRARY_QUERIES): a local build still shows PostgreSQL's own message to the developer, as it does to
+  jaaql, a superuser and dba everywhere. A function's own refusal (its RAISE, or what it ran raising) has the function's context and is
+  answered as before.
 The anonymous account is held to the procedures its public frames call besides (jaaql/mvc/public_frames.py), and is refused such a name that
 has more than one function, as PostgreSQL would pick among them by the arguments it sends.
 
@@ -40,6 +44,7 @@ SCHEMA__application = "public"
 
 ERR__procedure_unknown = "The application has no procedure %s"
 SQLSTATE__undefined_function = "42883"
+SQLSTATE__insufficient_privilege = "42501"
 LINE__anonymous_overloaded = ("Public frames: the anonymous account may not call %s, which has %d functions of that name in database %s: a "
                               "public procedure must have one")
 
@@ -67,6 +72,16 @@ def unknown_procedure(name: str, described: str):
         "class": SQLSTATE__undefined_function[0:2], "constraint_name": None, "context": None, "datatype_name": None, "message_detail": None,
         "message_primary": message, "message_hint": None, "schema_name": None, "severity": "ERROR", "sqlstate": SQLSTATE__undefined_function
     }))
+
+
+def refused_at_the_call(ex) -> bool:
+    """
+    Whether PostgreSQL refused a /call-proc's call itself: no function of the name takes the arguments sent (42883), or the role may not
+    execute it (42501), raised where the call is made and so with no context of a function that ran, which a function's own refusal has
+    """
+    descriptor = getattr(ex, "descriptor", None)
+    return isinstance(descriptor, dict) and descriptor.get("context") is None and \
+        descriptor.get("sqlstate") in (SQLSTATE__undefined_function, SQLSTATE__insufficient_privilege)
 
 
 def application_function_guard(guard, super_interface, name: str, described: str, anonymous: bool):
