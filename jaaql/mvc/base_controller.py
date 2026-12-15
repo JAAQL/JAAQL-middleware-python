@@ -131,6 +131,11 @@ def json_serial(obj):
     if hasattr(obj, "__html__"):
         return str(obj.__html__())
 
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        # A bytea value as psql shows it, \x and its bytes in hex, which PostgreSQL reads back as the same bytes wherever the text is given
+        # for a bytea (a generated form's save sends it so). Up to 5.3.40 it raised, and every page of a table with a filled blob answered 500
+        return "\\x" + bytes(obj).hex()
+
     print(f"Object of type {type(obj).__name__} is not JSON serializable")
 
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
