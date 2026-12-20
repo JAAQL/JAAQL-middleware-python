@@ -47,7 +47,11 @@ ARG CHROMEDRIVER_SHA256="2a5024610c53f340a1aaa5d9a3e2a4fa448be7d71cca5238bd8c3c7
 ARG PYTHON_MAJOR_VERSION="3.14"
 ARG PYTHON_VERSION="${PYTHON_MAJOR_VERSION}.9"
 ARG PYTHON_SHA256="e02d9ac21cebda6e46435369744a92c65cc7cd8669697694122cf97ffacd1e53"
-ARG NGINX_VERSION="1.31.8"
+ARG NGINX_VERSION="1.31.11"
+# nginx.org's nginx and the Python below take their TLS from the base's libssl3t64. 3.5.10-1~deb13u1 is
+# trixie-security's build of OpenSSL 3.5.10 (2026-12-01); the base above was cut before it, so the upgrade
+# below must bring it in, and the build fails on anything older
+ARG OPENSSL_MIN_PACKAGE="3.5.10-1~deb13u1"
 # The primary keys nginx.org's nginx_signing.key must hold, by fingerprint. nginx.org's install guide
 # for Debian (https://nginx.org/en/linux_packages.html) publishes 573BFD6B...BF62 ("nginx signing key",
 # rsa2048 of 2011, expires 2027-05-24) and says the file can hold other keys that sign the packages: the
@@ -123,6 +127,10 @@ RUN apt-get update && apt-get -y upgrade && \
     nginx -v 2>&1 | grep -qx "nginx version: nginx/${NGINX_VERSION}" && \
     nginx -V 2>&1 | grep -q -- "--with-http_v3_module" && \
     nginx -V && \
+    LIBSSL_PKG="$(dpkg-query -W -f='${Version}' libssl3t64)" && \
+    echo "libssl3t64 $LIBSSL_PKG" && \
+    if ! dpkg --compare-versions "$LIBSSL_PKG" ge "${OPENSSL_MIN_PACKAGE}"; then \
+      echo "expected libssl3t64 >= ${OPENSSL_MIN_PACKAGE}" >&2; exit 1; fi && \
 
     ## clang 19 + llvm tooling (PGO/LTO) for the CPython build, from Debian main; purged after use.
     ## libclang-rt-19-dev supplies libclang_rt.profile.a, required by PGO instrumentation
@@ -169,7 +177,7 @@ RUN apt-get update && apt-get -y upgrade && \
     rm -rf /Python-${PYTHON_VERSION} && \
     $PY_PATH -m ensurepip --default-pip && \
     $PY_PATH -mpip install -U pip wheel && \
-    $PY_PATH -mpip install certbot==5.8.0 certbot-nginx==5.8.0 acme==5.8.0 cryptography==50.0.2 pyOpenSSL==26.4.0 && \
+    $PY_PATH -mpip install certbot==5.12.1 certbot-nginx==5.12.1 acme==5.12.1 cryptography==50.0.2 pyOpenSSL==26.4.0 && \
     apt-get install unzip && \
     wget --no-verbose -O /tmp/chrome.zip https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip && \
     echo "${CHROME_SHA256}  /tmp/chrome.zip" | sha256sum -c - && \
