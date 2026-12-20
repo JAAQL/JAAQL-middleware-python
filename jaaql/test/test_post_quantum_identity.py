@@ -61,8 +61,8 @@ def make_certificates(folder):
         openssl(folder, "genpkey", "-algorithm", algorithm, *(["-pkeyopt", "ec_paramgen_curve:P-384"] if algorithm == "EC" else []),
                 "-out", name + ".key")
 
-    def root(name):
-        key(name, "ML-DSA-87")
+    def root(name, algorithm="ML-DSA-87"):
+        key(name, algorithm)
         openssl(folder, "req", "-new", "-x509", "-key", name + ".key", "-subj", "/CN=" + name, "-days", "30", "-out", name + ".pem",
                 "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
 
@@ -79,6 +79,7 @@ def make_certificates(folder):
     client = ["extendedKeyUsage=clientAuth", "keyUsage=critical,digitalSignature"]
     root("root")
     root("other-root")
+    root("classical-root", "EC")
     issued("server-ca", "server-ca", "root", authority)
     issued("client-ca", "client-ca", "root", authority)
     issued("identity", "localhost", "server-ca", server)
@@ -293,6 +294,30 @@ class TestTheWay(PostQuantum):
         for not_ours in (self.thumbprint("another"), "", None, 5):
             self.assertFalse(way.is_ours(not_ours))
 
+    def test_a_classical_root_beside_ours_makes_no_call(self):
+        self.put(way.FILE__identity_ca, read(self.certificates, "root.pem", "classical-root.pem"))
+        with self.assertRaises(identity_provider.Unreachable) as refused:
+            self.get()
+        self.assertIn("is not post-quantum", str(refused.exception))
+        self.assertEqual([], self.identity.requests)
+
+    def test_a_renewal_that_brings_a_classical_root_is_not_used(self):
+        self.get()
+        self.put(way.FILE__identity_ca, read(self.certificates, "root.pem", "classical-root.pem"))
+        with self.quiet() as said:
+            for _ in range(2):
+                identity_provider.sent(requests.get, "https://localhost" + DISCOVERY)
+        self.assertEqual(1, said.getvalue().count("stays in use"), "said once, not at every call")
+        self.assertEqual({self.thumbprint("box")}, {request.thumbprint for request in self.identity.requests})
+
+    def test_a_call_of_a_request_that_decided_the_other_way_is_not_made(self):
+        for decided, mode in ((True, way.MODE__classical), (False, way.MODE__post_quantum)):
+            self.mode(mode)
+            with self.assertRaises(identity_provider.Unreachable) as refused, self.quiet():
+                identity_provider.sent(requests.get, "https://localhost" + DISCOVERY, post_quantum=decided)
+            self.assertIn("switched", str(refused.exception))
+        self.assertEqual([], self.identity.requests)
+
     def test_an_absent_thumbprint_is_not_ours(self):
         self.assertFalse(way.is_ours(None))
 
@@ -356,9 +381,9 @@ class TestTheSignIn(PostQuantum):
                             ("database_user_registry__select", {"client_id": CLIENT, "federation_procedure": "f"}),
                             ("fetch_parameters_for_federation_procedure", [])):
             self.patched(mock.patch.object(model, name, return_value=value))
-        self.reported = []
+        self.reported, self.descriptions = [], []
         self.patched(mock.patch.object(model.server_errors, "authorization_response_failed",
-                                       side_effect=lambda *args: self.reported.append(args[0])))
+                                       side_effect=lambda *args: self.reported.append(args[0]) or self.descriptions.append(args[1])))
         self.identity.answers[REALM + "/ext/par/request"] = (201, {"request_uri": "urn:request:1", "expires_in": 60})
 
     def start(self):
@@ -431,9 +456,10 @@ class TestTheSignIn(PostQuantum):
         self.tokens(request)
         older = {model.COOKIE_OIDC: self.cookies(started)[model.COOKIE_OIDC_LOGIN + request.form["state"]]}
         for state in ("another", None):
-            with self.assertRaises(model.UserUnauthorized), self.quiet():
-                self.model.exchange_auth_code({"code": "c", "state": state, "iss": ISSUER}, older, "127.0.0.1", JAAQLResponse())
-        self.assertEqual([], self.asked_for_tokens())
+            for answer in ({"code": "c"}, {"error": "server_error"}):
+                with self.assertRaises(model.UserUnauthorized), self.quiet():
+                    self.model.exchange_auth_code({**answer, "state": state, "iss": ISSUER}, older, "127.0.0.1", JAAQLResponse())
+        self.assertEqual(([], []), (self.asked_for_tokens(), self.reported))
 
     def test_the_classical_answer_is_not_taken(self):
         started, request = self.start()
@@ -445,8 +471,13 @@ class TestTheSignIn(PostQuantum):
         response = self.finish(started, request, error="access_denied", error_description="no\nforged line", code=None)
         self.assertEqual(APP + "/page.html", response.raw_headers["Location"])
         self.assertEqual((["access_denied"], []), (self.reported, self.federated))
+        self.assertEqual([None], self.descriptions, "the description is not reported: anyone signing in can write it")
+        self.assert_refused(started, request, error="a failure of Keycloak's, I promise", code=None)
+        self.assertEqual(["access_denied"], self.reported, "an error code OAuth does not have is not reported")
         self.assert_refused(started, request, error="access_denied", iss="https://evil.example", code=None)
         self.assertEqual(["access_denied"], self.reported, "an error another server sends is not reported")
+        self.assert_refused(started, request, error="server_error", state="guessed", code=None)
+        self.assertEqual(["access_denied"], self.reported, "an error without this sign-in's state is not reported")
 
     def test_tokens_that_are_refused(self):
         for what in ({"algorithm": "HS256"}, {"identity": {"nonce": "another"}}, {"identity": {"aud": "another"}},
@@ -470,6 +501,19 @@ class TestTheSignIn(PostQuantum):
             self.model.exchange_auth_code({"code": "c", "state": request.form["state"], "iss": ISSUER},
                                           {model.COOKIE_OIDC_LOGIN + request.form["state"]: cookie}, "127.0.0.1", JAAQLResponse())
         self.assertEqual([], self.asked_for_tokens())
+
+    def test_a_switch_during_the_code_exchange_ends_it(self):
+        started, request = self.start()
+        self.tokens(request)
+        real = identity_provider.sent
+
+        def switched_before_the_token_request(send, url, *args, **kwargs):
+            if url.endswith("/token"):
+                self.mode(way.MODE__classical)
+            return real(send, url, *args, **kwargs)
+        with mock.patch.object(identity_provider, "sent", switched_before_the_token_request), self.assertRaises(identity_provider.Unreachable):
+            self.finish(started, request)
+        self.assertEqual(([], []), (self.asked_for_tokens(), self.federated))
 
     def test_the_discovery_document_of_the_classical_way_is_not_used(self):
         self.model.DISCOVERY_CACHE["db:keycloak:default"] = {"issuer": "https://evil.example"}
@@ -514,6 +558,21 @@ class TestTheProxy(unittest.TestCase):
         self.assertEqual(switched, way.proxied(switched, "https://localhost", True))
         self.assertEqual(SITE, way.proxied(switched, "https://localhost", False))
         self.assertEqual(SITE, way.proxied(SITE, "https://localhost", False))
+
+    def test_what_the_switch_must_leave(self):
+        switched = way.proxied(SITE, "https://localhost", True)
+        self.assertIsNone(way.proxy_problem(switched, "https://localhost"))
+        self.assertIn("proxy_ssl_conf_command Groups X25519MLKEM768:MLKEM1024;", switched)
+        old_baton = "location ^~ /realms/ {\n    proxy_pass https://localhost;\n}\n"
+        self.assertIn("does not verify", way.proxy_problem(way.proxied(old_baton, "https://localhost", True), "https://localhost"))
+        unverified = switched.replace("proxy_ssl_verify on;", "proxy_ssl_verify off;")
+        self.assertIn("does not verify", way.proxy_problem(unverified, "https://localhost"))
+        both = switched.replace("proxy_ssl_verify on;", "proxy_ssl_verify on; proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;")
+        self.assertIn("does not verify", way.proxy_problem(both, "https://localhost"))
+        self.assertIn("does not go to port", way.proxy_problem(SITE, "https://localhost"))
+        self.assertIn("does not go to port", way.proxy_problem(switched + "location /x { proxy_pass https://localhost:443/; }", "https://localhost"))
+        self.assertIn("no proxy", way.proxy_problem(SITE, "https://another"))
+        self.assertIsNone(way.proxy_problem(SITE, "https://another", without_one=False))
 
     def test_a_site_without_that_proxy_stays_as_it_is(self):
         for server in ("", None, "https://another"):
@@ -589,8 +648,35 @@ class TestTheSwitch(PostQuantum):
         self.assert_not_switched("nginx refuses the configuration")
 
     def test_not_without_the_fapi_flow(self):
-        with mock.patch.dict(os.environ, {"USE_FAPI_ADVANCED": "false"}):
-            self.assert_not_switched("USE_FAPI_ADVANCED")
+        for changed in ({"USE_FAPI_ADVANCED": "false"}, {"USE_OIDC_BASIC": "true"}):
+            with mock.patch.dict(os.environ, changed):
+                self.assert_not_switched("USE_FAPI_ADVANCED")
+
+    def test_not_when_nginx_would_still_pass_the_pages_on_the_classical_way(self):
+        with open(self.configuration, "w") as f:
+            f.write("location ^~ /realms/ {\n    proxy_pass https://localhost;\n}\n")
+        code, _, wrong = self.run_it(way.MODE__post_quantum)
+        self.assertEqual(1, code)
+        self.assertIn("does not verify", wrong)
+        self.assertFalse(way.is_on())
+        with open(self.configuration, "w") as f:
+            f.write("location /api/ { proxy_pass http://unix:/x/jaaql.sock:/; }\n")
+        self.assertIn("no proxy", self.run_it(way.MODE__post_quantum)[2])
+        self.assertEqual([], self.identity.requests)
+
+    def test_a_reload_that_fails_puts_both_back(self):
+        def nginx(*arguments):
+            self.nginx.append(arguments)
+            return SimpleNamespace(returncode=1 if arguments == ("-s", "reload") else 0, stderr="no")
+        with mock.patch.object(identity_mode, "nginx", nginx):
+            self.assert_not_switched("could not be reloaded")
+        with open(way.path_of(way.FILE__mode)) as f:
+            self.assertEqual(way.MODE__classical + "\n", f.read())
+
+    def test_a_certificate_file_that_is_no_certificate_says_so(self):
+        self.put(way.FILE__client, "nonsense")
+        code, _, wrong = self.run_it()
+        self.assertEqual((1, True), (code, "identity-mode:" in wrong and "Traceback" not in wrong))
 
     def test_the_usage(self):
         self.assertEqual(2, self.run_it("pq")[0])

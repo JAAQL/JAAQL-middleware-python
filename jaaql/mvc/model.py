@@ -112,6 +112,7 @@ ERR__reset_code_expired = "Reset code expired. Please use the link within the em
 ERR__incorrect_reset_code = "Incorrect reset code"
 ERR__document_not_rendered = "Document could not be rendered"
 ERR__anonymous_document = "render a document, which is given only to the account that asked for it"
+ERR__web_config_not_post_quantum = "The box goes the post-quantum way to its identity server, and the site's nginx config would not: %s. Nothing was changed"
 ERR__web_config_refused = "nginx -t refused the merged web config, so %s was put back as it was and nginx was not reloaded:\n%s"
 ERR__web_config_not_reloaded = "nginx -t accepted the merged web config, now in %s, but nginx -s reload failed:\n%s"
 ERR__webhook_busy = "Too many webhooks are running. Try again later"
@@ -128,6 +129,11 @@ ANSWER__back_in_the_application = "You are being redirected back to your place i
 REGEX__oidc_state = re.compile(r"[A-Za-z0-9_-]{16,64}")
 KEY__started = "started"
 KEY__identity_mode = "identity_mode"
+# The error codes of an authorization response (RFC 6749 4.1.2.1, OpenID Connect Core 3.1.2.6, RFC 9126, RFC 9101)
+OIDC__authorization_errors = {"invalid_request", "unauthorized_client", "access_denied", "unsupported_response_type", "invalid_scope", "server_error",
+                              "temporarily_unavailable", "interaction_required", "login_required", "account_selection_required", "consent_required",
+                              "invalid_request_uri", "invalid_request_object", "request_not_supported", "request_uri_not_supported",
+                              "registration_not_supported", "invalid_client"}
 OIDC__open_sign_ins = 3
 
 ERR__call_proc_parameters_malformed = "Expected 'parameters' to be an object of the procedure's arguments by name, not %s"
@@ -360,6 +366,15 @@ def _rewrite_endpoint_to_origin(endpoint_url: str, target_origin_url: str) -> st
         parsed_endpoint.query,
         parsed_endpoint.fragment,
     ))
+
+
+def _post_quantum() -> bool:
+    # Whether this box signs in the post-quantum way (jaaql/utilities/post_quantum_identity.py). One that should and cannot is an identity
+    # server that cannot be used: a sign-in is answered 503, as when it is down, never made the classical way
+    try:
+        return post_quantum_identity.is_on()
+    except post_quantum_identity.Unusable as ex:
+        raise identity_provider.Unreachable(str(ex)) from ex
 
 
 def _keycloak_backchannel_origin(discovery_url: str) -> str:
@@ -1471,14 +1486,16 @@ WHERE
             ]
         }
 
-    def fetch_discovery_content(self, database: str, provider: str, tenant: str, discovery_url: str = None):
+    def fetch_discovery_content(self, database: str, provider: str, tenant: str, discovery_url: str = None, post_quantum: bool = None):
         # Kept in each worker once fetched. A discovery document that cannot be had (the identity server down, hanging or busy in this worker,
         # an error answer, something that is no JSON) is identity_provider.Unreachable: a sign-in cannot start without it, and a sign-out
         # ends the application's session without it (begin_oidc_logout)
-        lookup = database + ":" + provider + ":" + tenant + (":" + post_quantum_identity.MODE__post_quantum if self.post_quantum() else "")
+        # The way the request decided on (post_quantum), or the box's at this moment: a document fetched one way is never used for the other
+        post_quantum = _post_quantum() if post_quantum is None else post_quantum
+        lookup = database + ":" + provider + ":" + tenant + (":" + post_quantum_identity.MODE__post_quantum if post_quantum else "")
         discovery = self.DISCOVERY_CACHE.get(lookup)
         if not discovery:
-            res = identity_provider.sent(requests.get, discovery_url)
+            res = identity_provider.sent(requests.get, discovery_url, post_quantum=post_quantum)
             what = identity_provider.what_of(discovery_url)
             if res.status_code != 200:
                 if res.status_code < 500:
@@ -1529,18 +1546,9 @@ WHERE
         challenge = base64.urlsafe_b64encode(digest).decode('ascii').rstrip('=')
         return challenge
 
-    @staticmethod
-    def post_quantum() -> bool:
-        # Whether this box signs in the post-quantum way (jaaql/utilities/post_quantum_identity.py). One that should and cannot is an identity
-        # server that cannot be used: a sign-in is answered 503, as when it is down, never made the classical way
-        try:
-            return post_quantum_identity.is_on()
-        except post_quantum_identity.Unusable as ex:
-            raise identity_provider.Unreachable(str(ex)) from ex
-
     def fetch_jwks(self):
         # The post-quantum way signs nothing with these keys and decrypts nothing with them
-        return {"keys": []} if self.post_quantum() else self.jwks
+        return {"keys": []} if _post_quantum() else self.jwks
 
     def get_cert_thumbprint(self) -> str:
         fingerprint = self.fapi_cert.fingerprint(hashes.SHA256())
@@ -1549,7 +1557,7 @@ WHERE
     def _state_the_identity_provider_returned(self, inputs: dict) -> str | None:
         # The state of the sign-in coming back, read only to find its login cookie: the authorization response is verified below, and its
         # state must still be the cookie's
-        if self.use_oidc_basic or self.post_quantum():
+        if self.use_oidc_basic or _post_quantum():
             state = inputs.get(KEY__state)
         else:
             try:
@@ -1585,7 +1593,7 @@ WHERE
         if not isinstance(oidc_state, dict):
             raise UserUnauthorized()
 
-        post_quantum = self.post_quantum()
+        post_quantum = _post_quantum()
         if (oidc_state.get(KEY__identity_mode) == post_quantum_identity.MODE__post_quantum) != post_quantum:
             # Begun before the box was switched, one way or the other: the person signs in again
             raise UserUnauthorized()
@@ -1600,7 +1608,7 @@ WHERE
         user_registry = user_registry__select(self.jaaql_lookup_connection, provider, tenant)
         database_user_registry = database_user_registry__select(self.jaaql_lookup_connection, self.get_db_crypt_key(), provider, tenant, database)
 
-        discovery = self.fetch_discovery_content(database, provider, tenant, user_registry[KG__user_registry__discovery_url])
+        discovery = self.fetch_discovery_content(database, provider, tenant, user_registry[KG__user_registry__discovery_url], post_quantum=post_quantum)
         jwk_client = None if post_quantum else self.fetch_jwks_client(database, provider, tenant, discovery)
 
         oidc_issuer_override = os.environ.get("OIDC_ISSUER", "").strip()
@@ -1638,19 +1646,19 @@ WHERE
             if inputs.get(KEY__state) != oidc_state.get(KEY__state):
                 raise UserUnauthorized()
         elif post_quantum:
-            # Keycloak names itself in the answer (RFC 9207), which another identity server's answer, brought here by a page that mixes the two
-            # up, does not
+            # The answer is the address's code, state and iss, unsigned: it is this sign-in's only with its state, and Keycloak's only with
+            # Keycloak's name in it (RFC 9207), which the answer of another identity server, brought here by a page that mixes the two up, does
+            # not have. Both before anything else, the error included: anyone can send an error, and a report should come from Keycloak only
             if inputs.get(KEY__state) != oidc_state.get(KEY__state) or inputs.get("iss") != expected_issuer:
                 raise UserUnauthorized()
-            if inputs.get("error"):
-                print(f"OIDC error response: {loggable(str(inputs.get('error')))} - {loggable(str(inputs.get('error_description')))}")
-                # Reported unless the user caused it, as below
-                server_errors.authorization_response_failed(inputs.get("error"), inputs.get("error_description"), self.has_installed)
-                response.response_code = HTTPStatus.FOUND
-                response.raw_headers["Location"] = oidc_state[KEY__redirect_uri]
-                return
-            auth_code = inputs.get(KEY__code)
-            if not auth_code:
+            jarms_payload = {KEY__state: inputs.get(KEY__state), KEY__code: inputs.get(KEY__code)}
+            if inputs.get("error") is not None:
+                # Only the error codes of OAuth and OpenID Connect, and never the description: the person signing in can send this answer
+                # for their own sign-in with any text, which is no failure of Keycloak's to report
+                if inputs.get("error") not in OIDC__authorization_errors:
+                    raise UserUnauthorized()
+                jarms_payload["error"] = inputs.get("error")
+            elif not jarms_payload.get(KEY__code):
                 raise UserUnauthorized()
         else:
             jarms_response = inputs["response"]
@@ -1694,6 +1702,8 @@ WHERE
                 response.raw_headers["Location"] = oidc_state[KEY__redirect_uri]
                 return
 
+        if not self.use_oidc_basic:
+            # The authorization response, verified above either way
             if jarms_payload.get("error"):
                 print(f"OIDC error response: {jarms_payload.get('error')} - {jarms_payload.get('error_description')}")
                 # Reported unless the user caused it (consent refused, a login page left open until it expired)
@@ -1742,6 +1752,7 @@ WHERE
             self.idp_session.post,
             token_endpoint,
             data=token_request_payload,
+            post_quantum=post_quantum,
             **kwargs
         )
         if identity_provider.is_server_error(token_response):
@@ -2217,8 +2228,9 @@ WHERE
         database_user_registry = database_user_registry__select(self.jaaql_lookup_connection, self.get_db_crypt_key(), inputs[KG__user_registry__provider],
                                                                 inputs[KG__user_registry__tenant], database[KG__application_schema__database])
 
+        post_quantum = _post_quantum()
         discovery = self.fetch_discovery_content(database[KG__application_schema__database], inputs[
-            KG__user_registry__provider], inputs[KG__user_registry__tenant], user_registry[KG__user_registry__discovery_url])
+            KG__user_registry__provider], inputs[KG__user_registry__tenant], user_registry[KG__user_registry__discovery_url], post_quantum=post_quantum)
 
         auth_endpoint = discovery.get("authorization_endpoint")
         if not auth_endpoint:
@@ -2245,7 +2257,6 @@ WHERE
         real_redirect_uri = application[KG__application__base_url] + "/" + inputs[KEY__redirect_uri]
         oidc_redirect_uri = application[KG__application__base_url] + "/api" + ENDPOINT__oidc_get_token
 
-        post_quantum = self.post_quantum()
         oidc_session = crypt_utils.jwt_encode(self.vault.get_obj(VAULT_KEY__jwt_crypt_key), {
             "redirect_uri": real_redirect_uri,
             "code_verifier": jaaql__encrypt(code_verifier, self.get_db_crypt_key()),
@@ -2352,6 +2363,7 @@ WHERE
                 self.idp_session.post,
                 par_endpoint,
                 data=par_payload,
+                post_quantum=post_quantum,
                 **kwargs
             )
             if identity_provider.is_server_error(par_response):
@@ -2395,7 +2407,13 @@ WHERE
             with open(config_path, "r") as config_file:
                 new_data = config_file.read()
             new_data = new_data.replace("{{JAAQL_INSTALL_LOCATION}}", os.environ.get("INSTALL_PATH"))
-            new_data = post_quantum_identity.proxied(new_data, os.environ.get("KEYCLOAK_URL", ""), self.post_quantum())
+            post_quantum = _post_quantum()
+            new_data = post_quantum_identity.proxied(new_data, os.environ.get("KEYCLOAK_URL", ""), post_quantum)
+            # A box switched to the post-quantum way never has its browsers' sign-in pages passed on the classical way. A site without a proxy
+            # to the identity server has none to pass on
+            problem = post_quantum_identity.proxy_problem(new_data, os.environ.get("KEYCLOAK_URL", ""), without_one=False) if post_quantum else None
+            if problem:
+                raise HttpStatusException(ERR__web_config_not_post_quantum % problem, HTTPStatus.INTERNAL_SERVER_ERROR)
 
             # Read the file content, and keep its bytes to put back should nginx refuse what replaces it
             with open(file_path, 'rb') as file:

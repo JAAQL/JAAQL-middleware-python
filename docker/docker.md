@@ -181,6 +181,25 @@ If you wish to use https please adjust the 'docker run' command to have the foll
 
 If you take a container that has been ran using IS_HTTPS=TRUE and run it with IS_HTTPS=FALSE you will lose the certificates and need to reconfigure. It is recommended that you backup your certificate
 
+## The post-quantum way to the identity server
+A box that signs in through Keycloak with the FAPI flow (USE_FAPI_ADVANCED=TRUE) can do so with nothing that rests on RSA or an elliptic curve: from JAAQL 5.3.43, in the container, as root,
+
+    identity-mode                  which way the box goes now (classical until it is switched), and its certificate
+    identity-mode post-quantum     switch it
+    identity-mode classical        switch it back
+
+Switched, every call to the identity server goes to port 8443 of its host (KEYCLOAK_URL's) over TLS 1.3 with the box's own certificate, ML-DSA, from our certificate authority, and only an identity server whose certificate chains to our root is believed: the sign-in's request (unsigned: the certificate says who sends it), the code exchange, the end of a session, the admin calls and a refresh's session check. The browser brings back code, state and iss instead of JARM. The ID and access tokens are HS512, taken because they come straight from the token endpoint over that connection; their claims are checked as before and the access token must be bound to the box's certificate. /api/.well-known/jwks answers no keys. nginx's proxy of Keycloak's pages (/realms/, /resources/) goes to port 8444 and believes only our root: the switch rewrites the running configuration and every deploy (set-web-config) writes it so. Should the box be unable to use its certificate or read its mode, a sign-in answers 503 (error_code 1034) as when the identity server is down, and the log says why: it never goes the classical way instead.
+
+The files, on the box's data beside Certbot's, root's and 0600:
+
+    /etc/letsencrypt/relay-identity/client.pem        the box's private key, its certificate (CN = SERVER_ADDRESS) and the certificate of the authority that issued it, in one file
+    /etc/letsencrypt/relay-identity/identity-ca.pem   our root
+    /etc/letsencrypt/relay-identity/mode              written by identity-mode
+
+A renewal replaces client.pem in one rename; JAAQL uses it from the next call, and takes tokens bound to the certificate before it for as long as they live. identity-mode post-quantum first checks that both certificates are ML-DSA, that the box's names this box and is valid, and that the identity server answers the realm (KEYCLOAK_REALM) on 8443 with the certificate and on 8444 without one; it switches nothing when one of them fails, nor when nginx refuses the configuration.
+
+The box's realm must ask for the same, in the same few seconds: client authentication client-x509 with x509.subjectdn CN=<SERVER_ADDRESS> and x509.casubjectdn our root's name, PAR required, tokens HS512, no RSA or EC key enabled in the realm, and the identity server's port 443 no longer passing a client certificate on for that realm. A sign-in begun before the switch, either way, begins again; nobody's session ends.
+
 ## Extending JAAQL
 For those who wish to use JAAQL as a package, there is an example Dockerfile (Dockerfile-extend) that when built will run your app in the same way as JAAQL is ran (gunicorn, nginx, pypy, https etc.). Please make sure there is a wsgi.py in your project base which has a build_app function that returns a flask object. For example  
   

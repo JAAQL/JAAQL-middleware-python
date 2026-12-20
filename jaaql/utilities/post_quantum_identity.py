@@ -27,6 +27,7 @@ import os
 import re
 import ssl
 import threading
+import time
 import urllib.parse
 
 import jwt
@@ -48,9 +49,17 @@ ALGORITHM = "HS512"
 ERR__mode = "%s holds neither \"" + MODE__post_quantum + "\" nor \"" + MODE__classical + "\""
 ERR__not_https = "the identity server's address is not https"
 ERR__certificate = "the box's post-quantum certificate cannot be used: %s"
+ERR__switched = "the box was switched to the other way while this request was under way"
+ERR__classical_certificate = "the certificate of %s in %s is not post-quantum"
+ERR__proxy_to = "nginx's proxy to the identity server does not go to port %d: %s"
+ERR__proxy_trust = "nginx's proxy to the identity server on port %d does not verify the identity server against our root alone (a site built by a BATON of before 2026-10-23: deploy it again)"
+ERR__no_proxy = "nginx has no proxy to the identity server %s to switch"
+SIGNATURES = {"2.16.840.1.101.3.4.3.17": "ML-DSA-44", "2.16.840.1.101.3.4.3.18": "ML-DSA-65", "2.16.840.1.101.3.4.3.19": "ML-DSA-87"}
+SECONDS__between_lines = 60
 
 _lock = threading.Lock()
 _connection = [None]
+_said = {}
 
 
 class Unusable(Exception):
@@ -72,6 +81,21 @@ def path_of(file: str) -> str:
     return os.path.join(FOLDER, file)
 
 
+def algorithm_of(certificate: x509.Certificate) -> str:
+    """The ML-DSA of a certificate's key, or "" for any other key"""
+    return SIGNATURES.get(certificate.public_key_algorithm_oid.dotted_string, "")
+
+
+def post_quantum_certificates(file: str) -> list:
+    """Every certificate in a file of FOLDER, or Unusable when one of them has a key that is not post-quantum (or there is none)"""
+    with open(path_of(file), "rb") as f:
+        certificates = x509.load_pem_x509_certificates(f.read())
+    for certificate in certificates:
+        if not algorithm_of(certificate):
+            raise Unusable(ERR__classical_certificate % (certificate.subject.rfc4514_string(), path_of(file)))
+    return certificates
+
+
 def thumbprint(certificate: x509.Certificate) -> str:
     """The x5t#S256 of RFC 8705, as Keycloak writes it in an access token bound to a certificate"""
     return base64.urlsafe_b64encode(certificate.fingerprint(hashes.SHA256())).rstrip(b"=").decode("ascii")
@@ -90,10 +114,12 @@ class Connection:
     def __init__(self, before: "Connection" = None):
         self.files = self.files_now()
         client, ca = path_of(FILE__client), path_of(FILE__identity_ca)
+        # Unsigned tokens are taken from the identity server only because nothing classical can stand in for it or for the box: so every
+        # certificate is checked at every load, a renewal and a new root too, not only when the box was switched
+        self.certificate = post_quantum_certificates(FILE__client)[0]
+        post_quantum_certificates(FILE__identity_ca)
         context = trusting_our_authority(ca)
         context.load_cert_chain(client)
-        with open(client, "rb") as f:
-            self.certificate = x509.load_pem_x509_certificate(f.read())
         self.thumbprint = thumbprint(self.certificate)
         # A token asked for with the certificate before a renewal names that one
         self.thumbprint_before = before.thumbprint if before else None
@@ -109,12 +135,17 @@ class Connection:
         return tuple((stat.st_mtime_ns, stat.st_ino, stat.st_size) for stat in stats)
 
 
+def can_be_on() -> bool:
+    """Only a box that signs in with the FAPI flow can go the post-quantum way: USE_FAPI_ADVANCED, and not USE_OIDC_BASIC"""
+    return os.environ.get("USE_FAPI_ADVANCED", "").lower() == "true" and os.environ.get("USE_OIDC_BASIC", "").lower() != "true"
+
+
 def is_on() -> bool:
     """
-    Whether this box uses the post-quantum way. Read at every call, so a switch takes effect at once in every worker. Only a box that signs in
-    with the FAPI flow can (USE_FAPI_ADVANCED)
+    Whether this box uses the post-quantum way. Read at every call, so a switch takes effect at once in every worker. A request decides once
+    and holds every call to that (identity_provider.sent's post_quantum)
     """
-    if os.environ.get("USE_FAPI_ADVANCED", "").lower() != "true" or os.environ.get("USE_OIDC_BASIC", "").lower() == "true":
+    if not can_be_on():
         return False
     try:
         with open(path_of(FILE__mode)) as f:
@@ -142,7 +173,10 @@ def connection() -> Connection:
             problem = ERR__certificate % (type(ex).__name__ + ": " + str(ex))
             if current is None:
                 raise Unusable(problem) from ex
-            print("Identity server: " + problem + ". The one before it stays in use", flush=True)
+            # At most once a minute in a worker: every call comes here while the renewal cannot be used
+            if _said.get(problem, float("-inf")) + SECONDS__between_lines <= time.monotonic():
+                _said[problem] = time.monotonic()
+                print("Identity server: " + problem + ". The one before it stays in use", flush=True)
         return _connection[0]
 
 
@@ -189,7 +223,44 @@ def proxied(config: str, identity_server: str, on: bool) -> str:
     passes = re.compile(r"(\bproxy_pass\s+https://" + re.escape(host) + r")(?::%d)?(?=[;/])" % PORT__browser)
     if not passes.search(config):
         return config
-    ours = "proxy_ssl_trusted_certificate " + path_of(FILE__identity_ca) + "; proxy_ssl_protocols TLSv1.3;"
+    ours = ("proxy_ssl_trusted_certificate " + path_of(FILE__identity_ca) + "; proxy_ssl_protocols TLSv1.3; "
+            "proxy_ssl_conf_command Groups X25519MLKEM768:MLKEM1024;")
     systems = "proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;"
     config = passes.sub(r"\g<1>" + (":%d" % PORT__browser if on else ""), config)
     return config.replace(systems, ours) if on else config.replace(ours, systems)
+
+
+def _blocks(config: str) -> list:
+    """The spans (start, end) of the location blocks of an nginx configuration, nested ones too"""
+    spans, opened = [], []
+    for match in re.finditer(r"\blocation\b[^{;]*\{|[{}]", config):
+        if match.group(0) == "}":
+            if opened:
+                start = opened.pop()
+                if start is not None:
+                    spans.append((start, match.end()))
+        else:
+            opened.append(match.start() if match.group(0) != "{" else None)
+    return spans
+
+
+def proxy_problem(config: str, identity_server: str, without_one: bool = True) -> str | None:
+    """
+    For a configuration switched on (proxied): why its proxies to the identity server do not all go the post-quantum way, or None when they do.
+    Every proxy_pass to its host goes to PORT__browser, and the outermost location around it verifies the identity server against our root
+    alone. A configuration with no such proxy is a problem too unless without_one is False: there would be nothing to switch
+    """
+    host = urllib.parse.urlsplit(identity_server or "").hostname
+    passes = list(re.finditer(r"\bproxy_pass\s+https://" + re.escape(host or "") + r"(:\d+)?(?=[;/])", config)) if host else []
+    if not passes:
+        return ERR__no_proxy % (host or identity_server) if without_one else None
+    spans = _blocks(config)
+    ours = "proxy_ssl_trusted_certificate " + path_of(FILE__identity_ca) + ";"
+    for found in passes:
+        if found.group(1) != ":%d" % PORT__browser:
+            return ERR__proxy_to % (PORT__browser, found.group(0))
+        around = [span for span in spans if span[0] <= found.start() < span[1]]
+        outer = config[min(around)[0]:min(around)[1]] if around else ""
+        if ours not in outer or not re.search(r"\bproxy_ssl_verify\s+on\s*;", outer) or "/etc/ssl/certs/ca-certificates.crt" in outer:
+            return ERR__proxy_trust % PORT__browser
+    return None

@@ -10,6 +10,7 @@ relay-edge/README.md). It takes effect at once in every worker, keeps everybody'
 people sign in again. nginx's proxy to Keycloak goes the same way, so its configuration is changed and reloaded; should nginx refuse it,
 nothing is switched
 """
+import contextlib
 import os
 import subprocess
 import sys
@@ -21,15 +22,10 @@ from cryptography import x509
 from jaaql.utilities import post_quantum_identity as way
 
 FILE__nginx = "/etc/nginx/conf.d/jaaql.conf"
-SIGNATURES = {"2.16.840.1.101.3.4.3.17": "ML-DSA-44", "2.16.840.1.101.3.4.3.18": "ML-DSA-65", "2.16.840.1.101.3.4.3.19": "ML-DSA-87"}
 
 
 class Refused(Exception):
     pass
-
-
-def algorithm_of(certificate: x509.Certificate) -> str:
-    return SIGNATURES.get(certificate.public_key_algorithm_oid.dotted_string, "")
 
 
 def certificates_of(file: str) -> list:
@@ -40,13 +36,12 @@ def certificates_of(file: str) -> list:
 def checked_connection() -> way.Connection:
     """The connection the box would use, its certificates post-quantum, of this box and not about to expire; or Refused"""
     try:
-        chain, roots = certificates_of(way.FILE__client), certificates_of(way.FILE__identity_ca)
+        chain = certificates_of(way.FILE__client)
         made = way.Connection()
+    except way.Unusable as ex:
+        raise Refused(str(ex))
     except Exception as ex:
         raise Refused("%s and %s cannot be used: %s" % (way.path_of(way.FILE__client), way.path_of(way.FILE__identity_ca), ex))
-    for certificate in chain + roots:
-        if not algorithm_of(certificate):
-            raise Refused("the certificate of %s is not post-quantum" % certificate.subject.rfc4514_string())
     expected, names = "CN=" + os.environ.get("SERVER_ADDRESS", ""), chain[0].subject.rfc4514_string()
     if names != expected:
         raise Refused("the box's certificate is %s, and Keycloak expects %s" % (names, expected))
@@ -89,32 +84,49 @@ def nginx(*arguments):
 
 
 def switch(on: bool):
-    if on:
-        if os.environ.get("USE_FAPI_ADVANCED", "").lower() != "true":
-            raise Refused("this box does not sign in with the FAPI flow (USE_FAPI_ADVANCED)")
-        ask(checked_connection())
+    server = os.environ.get("KEYCLOAK_URL", "")
     with open(FILE__nginx) as f:
         before = f.read()
-    after = way.proxied(before, os.environ.get("KEYCLOAK_URL", ""), on)
-    if after != before:
-        write(FILE__nginx, after)
-        tested = nginx("-t")
-        if tested.returncode != 0:
-            write(FILE__nginx, before)
-            raise Refused("nginx refuses the configuration: " + tested.stderr.strip())
-    os.makedirs(way.FOLDER, mode=0o700, exist_ok=True)
-    write(way.path_of(way.FILE__mode), (way.MODE__post_quantum if on else way.MODE__classical) + "\n")
-    if after != before:
-        reloaded = nginx("-s", "reload")
-        if reloaded.returncode != 0:
-            raise Refused("switched, but nginx could not be reloaded: " + reloaded.stderr.strip())
+    after = way.proxied(before, server, on)
+    if on:
+        if not way.can_be_on():
+            raise Refused("this box does not sign in with the FAPI flow (USE_FAPI_ADVANCED, without USE_OIDC_BASIC)")
+        problem = way.proxy_problem(after, server)
+        if problem:
+            raise Refused(problem)
+        ask(checked_connection())
+    mode_before = None
+    if os.path.exists(way.path_of(way.FILE__mode)):
+        with open(way.path_of(way.FILE__mode)) as f:
+            mode_before = f.read()
+    try:
+        if after != before:
+            write(FILE__nginx, after)
+            tested = nginx("-t")
+            if tested.returncode != 0:
+                raise Refused("nginx refuses the configuration: " + tested.stderr.strip())
+        os.makedirs(way.FOLDER, mode=0o700, exist_ok=True)
+        write(way.path_of(way.FILE__mode), (way.MODE__post_quantum if on else way.MODE__classical) + "\n")
+        if after != before:
+            reloaded = nginx("-s", "reload")
+            if reloaded.returncode != 0:
+                raise Refused("nginx could not be reloaded: " + reloaded.stderr.strip())
+    except BaseException:
+        # Nothing half: the configuration and the mode as they were, so that the next reload does not take nginx the other way
+        write(FILE__nginx, before)
+        if mode_before is None:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(way.path_of(way.FILE__mode))
+        else:
+            write(way.path_of(way.FILE__mode), mode_before)
+        raise
 
 
 def show():
     print(way.MODE__post_quantum if way.is_on() else way.MODE__classical)
     if os.path.exists(way.path_of(way.FILE__client)):
         leaf = certificates_of(way.FILE__client)[0]
-        print("certificate %s, %s, until %s (%d days)" % (leaf.subject.rfc4514_string(), algorithm_of(leaf) or "not post-quantum",
+        print("certificate %s, %s, until %s (%d days)" % (leaf.subject.rfc4514_string(), way.algorithm_of(leaf) or "not post-quantum",
               leaf.not_valid_after_utc.strftime("%Y-%m-%d"), (leaf.not_valid_after_utc - datetime.now(timezone.utc)).days))
 
 
@@ -127,7 +139,7 @@ def main(arguments: list) -> int:
             return 2
         show()
         return 0
-    except (Refused, way.Unusable, OSError) as ex:
+    except (Refused, way.Unusable, OSError, ValueError) as ex:
         print("identity-mode: " + str(ex), file=sys.stderr)
         return 1
 

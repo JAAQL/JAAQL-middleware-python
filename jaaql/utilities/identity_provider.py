@@ -319,19 +319,24 @@ def answered_with_server_error(answer) -> Unreachable:
     return Unreachable(KIND__answered % answer.status_code)
 
 
-def sent(send, url: str, *args, what: str = None, **kwargs):
+def sent(send, url: str, *args, what: str = None, post_quantum: bool = None, **kwargs):
     """
     A call to the identity provider: send is requests' get, post, put or delete, or that of JAAQL's requests session to it
     (JAAQLModel.idp_session), called with the url and the call's own arguments, as before. The call waits for a place (waiting), has a timeout
     (TIMEOUT__default unless it gives one), and is printed as one line when it fails, raising Unreachable, or is answered with a server error
-    (5xx), whose answer it returns. what names what is asked, for that line; without it the path says
+    (5xx), whose answer it returns. what names what is asked, for that line; without it the path says. post_quantum is the way the request
+    decided on (JAAQLModel's sign-in and code exchange): a call that finds the box switched since is not made, so one request never mixes the
+    two; without it the way is the box's at this moment
     """
     what = what or what_of(url)
     if kwargs.get("timeout") is None:
         kwargs["timeout"] = TIMEOUT__default
     method = getattr(send, "__name__", "").upper() if getattr(send, "__name__", "") in ("get", "post", "put", "delete") else "CALL"
     try:
-        if post_quantum_identity.is_on():
+        now = post_quantum_identity.is_on()
+        if post_quantum is not None and post_quantum != now:
+            raise post_quantum_identity.Unusable(post_quantum_identity.ERR__switched)
+        if now:
             # The box's certificate and our authority are the connection's own; those of the classical way the caller names are not used
             kwargs.pop("cert", None)
             kwargs.pop("verify", None)
