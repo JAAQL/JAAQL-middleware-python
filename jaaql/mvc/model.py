@@ -1486,12 +1486,13 @@ WHERE
             ]
         }
 
-    def fetch_discovery_content(self, database: str, provider: str, tenant: str, discovery_url: str = None, post_quantum: bool = None):
+    def fetch_discovery_content(self, database: str, provider: str, tenant: str, discovery_url: str = None):
         # Kept in each worker once fetched. A discovery document that cannot be had (the identity server down, hanging or busy in this worker,
         # an error answer, something that is no JSON) is identity_provider.Unreachable: a sign-in cannot start without it, and a sign-out
         # ends the application's session without it (begin_oidc_logout)
-        # The way the request decided on (post_quantum), or the box's at this moment: a document fetched one way is never used for the other
-        post_quantum = _post_quantum() if post_quantum is None else post_quantum
+        # Decided once here: the document is fetched and cached the same way, and never used for the other. A call the sign-in makes after it
+        # holds to the sign-in's own decision (identity_provider.sent's post_quantum), so a switch in between ends the sign-in
+        post_quantum = _post_quantum()
         lookup = database + ":" + provider + ":" + tenant + (":" + post_quantum_identity.MODE__post_quantum if post_quantum else "")
         discovery = self.DISCOVERY_CACHE.get(lookup)
         if not discovery:
@@ -1608,7 +1609,7 @@ WHERE
         user_registry = user_registry__select(self.jaaql_lookup_connection, provider, tenant)
         database_user_registry = database_user_registry__select(self.jaaql_lookup_connection, self.get_db_crypt_key(), provider, tenant, database)
 
-        discovery = self.fetch_discovery_content(database, provider, tenant, user_registry[KG__user_registry__discovery_url], post_quantum=post_quantum)
+        discovery = self.fetch_discovery_content(database, provider, tenant, user_registry[KG__user_registry__discovery_url])
         jwk_client = None if post_quantum else self.fetch_jwks_client(database, provider, tenant, discovery)
 
         oidc_issuer_override = os.environ.get("OIDC_ISSUER", "").strip()
@@ -2230,7 +2231,7 @@ WHERE
 
         post_quantum = _post_quantum()
         discovery = self.fetch_discovery_content(database[KG__application_schema__database], inputs[
-            KG__user_registry__provider], inputs[KG__user_registry__tenant], user_registry[KG__user_registry__discovery_url], post_quantum=post_quantum)
+            KG__user_registry__provider], inputs[KG__user_registry__tenant], user_registry[KG__user_registry__discovery_url])
 
         auth_endpoint = discovery.get("authorization_endpoint")
         if not auth_endpoint:
