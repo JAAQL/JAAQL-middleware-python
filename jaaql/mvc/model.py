@@ -45,7 +45,7 @@ from jaaql.utilities.utils import get_jaaql_root, get_base_url
 from jaaql.db.db_utils import create_interface, jaaql__encrypt, create_interface_for_db, jaaql__decrypt, requested_database, \
     execute_supplied_statements_together
 from jaaql.db.db_utils_no_circ import submit, get_required_db, objectify, _describe_rejected_value
-from jaaql.utilities import crypt_utils, slow_queries, server_errors, verify_email_resends, process_slots, identity_provider
+from jaaql.utilities import crypt_utils, slow_queries, server_errors, verify_email_resends, process_slots, identity_provider, post_quantum_identity
 from jaaql.utilities.utils_no_project_imports import get_cookie_attrs, COOKIE_JAAQL_AUTH, COOKIE_OIDC, COOKIE_OIDC_LOGIN, COOKIE_OIDC_RETURN, \
     COOKIE_LOGIN_MARKER, get_sloppy_cookie_attrs, COOKIE_ATTR_MAX_AGE, COOKIE_ATTR_PATH, COOKIE_OIDC_ID_TOKEN, COOKIE_ATTR_SAME_SITE, \
     COOKIE_VAL_STRICT, COOKIE_OIDC_LOGOUT, COOKIE_IDENTITY_SERVER_UNREACHABLE, COOKIE_VAL_LAX, COOKIE_ATTR_EXPIRES, format_cookie
@@ -127,6 +127,7 @@ ANSWER__back_in_the_application = "You are being redirected back to your place i
 # the cookie; and how many a browser keeps at most (JAAQLModel._start_sign_in)
 REGEX__oidc_state = re.compile(r"[A-Za-z0-9_-]{16,64}")
 KEY__started = "started"
+KEY__identity_mode = "identity_mode"
 OIDC__open_sign_ins = 3
 
 ERR__call_proc_parameters_malformed = "Expected 'parameters' to be an object of the procedure's arguments by name, not %s"
@@ -1474,7 +1475,7 @@ WHERE
         # Kept in each worker once fetched. A discovery document that cannot be had (the identity server down, hanging or busy in this worker,
         # an error answer, something that is no JSON) is identity_provider.Unreachable: a sign-in cannot start without it, and a sign-out
         # ends the application's session without it (begin_oidc_logout)
-        lookup = database + ":" + provider + ":" + tenant
+        lookup = database + ":" + provider + ":" + tenant + (":" + post_quantum_identity.MODE__post_quantum if self.post_quantum() else "")
         discovery = self.DISCOVERY_CACHE.get(lookup)
         if not discovery:
             res = identity_provider.sent(requests.get, discovery_url)
@@ -1528,8 +1529,18 @@ WHERE
         challenge = base64.urlsafe_b64encode(digest).decode('ascii').rstrip('=')
         return challenge
 
+    @staticmethod
+    def post_quantum() -> bool:
+        # Whether this box signs in the post-quantum way (jaaql/utilities/post_quantum_identity.py). One that should and cannot is an identity
+        # server that cannot be used: a sign-in is answered 503, as when it is down, never made the classical way
+        try:
+            return post_quantum_identity.is_on()
+        except post_quantum_identity.Unusable as ex:
+            raise identity_provider.Unreachable(str(ex)) from ex
+
     def fetch_jwks(self):
-        return self.jwks
+        # The post-quantum way signs nothing with these keys and decrypts nothing with them
+        return {"keys": []} if self.post_quantum() else self.jwks
 
     def get_cert_thumbprint(self) -> str:
         fingerprint = self.fapi_cert.fingerprint(hashes.SHA256())
@@ -1538,7 +1549,7 @@ WHERE
     def _state_the_identity_provider_returned(self, inputs: dict) -> str | None:
         # The state of the sign-in coming back, read only to find its login cookie: the authorization response is verified below, and its
         # state must still be the cookie's
-        if self.use_oidc_basic:
+        if self.use_oidc_basic or self.post_quantum():
             state = inputs.get(KEY__state)
         else:
             try:
@@ -1574,6 +1585,11 @@ WHERE
         if not isinstance(oidc_state, dict):
             raise UserUnauthorized()
 
+        post_quantum = self.post_quantum()
+        if (oidc_state.get(KEY__identity_mode) == post_quantum_identity.MODE__post_quantum) != post_quantum:
+            # Begun before the box was switched, one way or the other: the person signs in again
+            raise UserUnauthorized()
+
         application = oidc_state[KEY__application]
         application_tuple = application__select(self.jaaql_lookup_connection, application)
         provider = oidc_state[KG__user_registry__provider]
@@ -1585,7 +1601,7 @@ WHERE
         database_user_registry = database_user_registry__select(self.jaaql_lookup_connection, self.get_db_crypt_key(), provider, tenant, database)
 
         discovery = self.fetch_discovery_content(database, provider, tenant, user_registry[KG__user_registry__discovery_url])
-        jwk_client = self.fetch_jwks_client(database, provider, tenant, discovery)
+        jwk_client = None if post_quantum else self.fetch_jwks_client(database, provider, tenant, discovery)
 
         oidc_issuer_override = os.environ.get("OIDC_ISSUER", "").strip()
         if oidc_issuer_override:
@@ -1620,6 +1636,21 @@ WHERE
             if not auth_code:
                 raise UserUnauthorized()
             if inputs.get(KEY__state) != oidc_state.get(KEY__state):
+                raise UserUnauthorized()
+        elif post_quantum:
+            # Keycloak names itself in the answer (RFC 9207), which another identity server's answer, brought here by a page that mixes the two
+            # up, does not
+            if inputs.get(KEY__state) != oidc_state.get(KEY__state) or inputs.get("iss") != expected_issuer:
+                raise UserUnauthorized()
+            if inputs.get("error"):
+                print(f"OIDC error response: {loggable(str(inputs.get('error')))} - {loggable(str(inputs.get('error_description')))}")
+                # Reported unless the user caused it, as below
+                server_errors.authorization_response_failed(inputs.get("error"), inputs.get("error_description"), self.has_installed)
+                response.response_code = HTTPStatus.FOUND
+                response.raw_headers["Location"] = oidc_state[KEY__redirect_uri]
+                return
+            auth_code = inputs.get(KEY__code)
+            if not auth_code:
                 raise UserUnauthorized()
         else:
             jarms_response = inputs["response"]
@@ -1688,6 +1719,8 @@ WHERE
             client_secret = database_user_registry.get(KG__database_user_registry__client_secret)
             if client_secret is not None and len(str(client_secret).strip()) != 0:
                 token_request_payload["client_secret"] = client_secret
+        elif post_quantum:
+            pass  # The certificate of the connection says who asks
         elif self.use_fapi_advanced:
             kwargs["verify"] = True
             kwargs["cert"] = (f"/etc/letsencrypt/live/{self.application_url}/fullchain.pem", f"/etc/letsencrypt/live/{self.application_url}/privkey.pem")
@@ -1733,21 +1766,30 @@ WHERE
         id_token = token_data.get('id_token')
         access_token = token_data.get('access_token')
 
-        signing_key = jwk_client.get_signing_key_from_jwt(id_token)
-        id_payload = jwt.decode(
-            id_token,
-            signing_key.key,
-            algorithms=allowed_algs,
-            audience=database_user_registry[KG__database_user_registry__client_id],
-            issuer=expected_issuer
-        )
+        client_id = database_user_registry[KG__database_user_registry__client_id]
+        if post_quantum:
+            id_payload = post_quantum_identity.claims_of(id_token, client_id, expected_issuer, audience=client_id)
+        else:
+            signing_key = jwk_client.get_signing_key_from_jwt(id_token)
+            id_payload = jwt.decode(
+                id_token,
+                signing_key.key,
+                algorithms=allowed_algs,
+                audience=client_id,
+                issuer=expected_issuer
+            )
 
         if id_payload.get("nonce") != oidc_state["nonce"]:
             # Whether the ID token has a nonce at all, never the values: they are claims of the login
             print("Nonce mismatch: the ID token's nonce is " + ("missing" if id_payload.get("nonce") is None else "not the login's"))
             raise UserUnauthorized()
 
-        if self.use_fapi_advanced:
+        if post_quantum:
+            bound_to = post_quantum_identity.claims_of(access_token, client_id, expected_issuer).get("cnf") or {}
+            if not post_quantum_identity.is_ours(bound_to.get("x5t#S256")):
+                print("The access token is not bound to this box's certificate")
+                raise UserUnauthorized()
+        elif self.use_fapi_advanced:
             access_signing_key = jwk_client.get_signing_key_from_jwt(access_token)
             access_payload = jwt.decode(
                 access_token,
@@ -2203,6 +2245,7 @@ WHERE
         real_redirect_uri = application[KG__application__base_url] + "/" + inputs[KEY__redirect_uri]
         oidc_redirect_uri = application[KG__application__base_url] + "/api" + ENDPOINT__oidc_get_token
 
+        post_quantum = self.post_quantum()
         oidc_session = crypt_utils.jwt_encode(self.vault.get_obj(VAULT_KEY__jwt_crypt_key), {
             "redirect_uri": real_redirect_uri,
             "code_verifier": jaaql__encrypt(code_verifier, self.get_db_crypt_key()),
@@ -2213,6 +2256,7 @@ WHERE
             "application": inputs[KEY__application],
             "schema": schema,
             "database": jaaql__encrypt(database[KG__application_schema__database], self.get_db_crypt_key()),
+            KEY__identity_mode: post_quantum_identity.MODE__post_quantum if post_quantum else post_quantum_identity.MODE__classical,
             KEY__started: time.time()
         }, JWT_PURPOSE__oidc, expiry_ms=self.oidc_login_expiry_ms)
 
@@ -2267,7 +2311,9 @@ WHERE
             }
 
             kwargs = {}
-            if self.use_fapi_advanced:
+            if post_quantum:
+                pass  # Unsigned: only this box can send it, over the connection that shows its certificate, and the answer comes as the code itself
+            elif self.use_fapi_advanced:
                 current_time = int(time.time())
                 payload = {
                     **par_payload,
@@ -2349,6 +2395,7 @@ WHERE
             with open(config_path, "r") as config_file:
                 new_data = config_file.read()
             new_data = new_data.replace("{{JAAQL_INSTALL_LOCATION}}", os.environ.get("INSTALL_PATH"))
+            new_data = post_quantum_identity.proxied(new_data, os.environ.get("KEYCLOAK_URL", ""), self.post_quantum())
 
             # Read the file content, and keep its bytes to put back should nginx refuse what replaces it
             with open(file_path, 'rb') as file:

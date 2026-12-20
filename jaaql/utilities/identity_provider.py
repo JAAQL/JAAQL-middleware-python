@@ -22,6 +22,9 @@ the session check at a refresh and its admin API (verification mail, security ev
   certificate that failed verification, an error answer, busy), never a token, a cookie or a person's address. The same failure is printed at
   most once a minute in each worker, the next line counting the repeats.
 
+On a box switched to the post-quantum way (jaaql/utilities/post_quantum_identity.py) sent makes every call that way, whatever way the caller
+would have taken: the one place that decides it, so none is forgotten.
+
 Unreachable is a requests ConnectionError, so whoever caught requests' own failures catches it too; the routes that cannot go on without the
 identity provider answer it with IdentityServerUnreachable (503, error_code 1034), a sign-out ends the application's session all the same
 (JAAQLModel.begin_oidc_logout) and a refresh goes on (ended_sessions.identity_provider_verdict)
@@ -36,6 +39,8 @@ import urllib.parse
 import jwt
 import requests
 from jwt import PyJWKClient
+
+from jaaql.utilities import post_quantum_identity
 
 TIMEOUT__connect = 3.05
 TIMEOUT__answer = 5
@@ -325,6 +330,16 @@ def sent(send, url: str, *args, what: str = None, **kwargs):
     if kwargs.get("timeout") is None:
         kwargs["timeout"] = TIMEOUT__default
     method = getattr(send, "__name__", "").upper() if getattr(send, "__name__", "") in ("get", "post", "put", "delete") else "CALL"
+    try:
+        if post_quantum_identity.is_on():
+            # The box's certificate and our authority are the connection's own; those of the classical way the caller names are not used
+            kwargs.pop("cert", None)
+            kwargs.pop("verify", None)
+            url = post_quantum_identity.address(url)
+            send = getattr(post_quantum_identity.connection().session, method.lower())
+    except post_quantum_identity.Unusable as ex:
+        say(method, url, what, str(ex))
+        raise Unreachable(str(ex)) from ex
     with waiting(method, url, what):
         try:
             answer = send(url, *args, **kwargs)

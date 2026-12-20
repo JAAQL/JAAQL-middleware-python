@@ -465,19 +465,43 @@ DOCUMENTATION__oidc_exchange_code = SwaggerDocumentation(
             ),
             SwaggerArgumentResponse(
                 name="code",
-                description="The authorization code (basic OIDC mode)",
+                description="The authorization code (basic OIDC mode, and a box switched to the post-quantum way to its identity server)",
                 arg_type=str,
                 required=False,
-                condition="When USE_OIDC_BASIC is enabled",
+                condition="When USE_OIDC_BASIC is enabled, or identity-mode is post-quantum",
                 example=["abc123"]
             ),
             SwaggerArgumentResponse(
                 name="state",
-                description="The state parameter (basic OIDC mode)",
+                description="The state parameter (basic OIDC mode, and the post-quantum way)",
                 arg_type=str,
                 required=False,
-                condition="When USE_OIDC_BASIC is enabled",
+                condition="When USE_OIDC_BASIC is enabled, or identity-mode is post-quantum",
                 example=["xyz789"]
+            ),
+            SwaggerArgumentResponse(
+                name="iss",
+                description="The identity server that answers (RFC 9207). On a box switched to the post-quantum way it must be the realm's issuer",
+                arg_type=str,
+                required=False,
+                condition="When the identity provider names itself in its answer",
+                example=["https://app.example.com/realms/App"]
+            ),
+            SwaggerArgumentResponse(
+                name="error",
+                description="Why the identity provider gave no code (post-quantum way)",
+                arg_type=str,
+                required=False,
+                condition="When the sign-in failed at the identity provider",
+                example=["access_denied"]
+            ),
+            SwaggerArgumentResponse(
+                name="error_description",
+                description="The identity provider's description of that error",
+                arg_type=str,
+                required=False,
+                condition="When the sign-in failed at the identity provider",
+                example=["The user refused"]
             ),
             SwaggerArgumentResponse(
                 name="session_state",

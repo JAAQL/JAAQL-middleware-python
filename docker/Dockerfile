@@ -307,6 +307,9 @@ RUN rm -rf $INSTALL_PATH/jaaql/config/config.ini && \
     dos2unix $INSTALL_PATH/docker/nginx_access_log.sh && \
     dos2unix $INSTALL_PATH/docker/nginx_peer.sh && \
     dos2unix $INSTALL_PATH/docker/nginx_site.sh && \
+    mv $INSTALL_PATH/docker/identity-mode.sh /usr/local/bin/identity-mode && \
+    dos2unix /usr/local/bin/identity-mode && \
+    chmod 755 /usr/local/bin/identity-mode && \
     cd $INSTALL_PATH && \
     $PIP_PATH install -U setuptools wheel && \
     $PY_PATH setup.py sdist bdist_wheel && \
