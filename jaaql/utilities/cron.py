@@ -6,7 +6,7 @@ _FIELD_RANGES = [
     (0, 23),   # hour
     (1, 31),   # day of month
     (1, 12),   # month
-    (0, 6),    # day of week (0 = Sun)
+    (0, 7),    # day of week (0 and 7 = Sun)
 ]
 
 
@@ -51,6 +51,8 @@ def _parse_field(field: str, idx: int) -> tuple[set[int], bool]:
     allowed: set[int] = set()
     for token in field.split(","):
         allowed |= _expand_token(token.strip(), lo, hi)
+    if idx == 4:
+        allowed = {day % 7 for day in allowed}
 
     restricted = field not in ("*", "?")
     return allowed, restricted
@@ -77,7 +79,7 @@ def check_if_should_fire_cron(cron_expr: str, *, now: datetime | None = None) ->
         now.hour,
         now.day,
         now.month,
-        now.weekday(),
+        now.isoweekday() % 7,  # Sunday 0, as cron counts, where weekday() has Monday 0
     )
 
     fields = [
