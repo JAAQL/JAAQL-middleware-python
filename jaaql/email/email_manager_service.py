@@ -1,4 +1,5 @@
 import hmac
+import html
 import os
 import traceback
 import uuid
@@ -109,13 +110,13 @@ TIMEOUT__pdf_generation = 60
 
 # The chromedriver the image installs for its Chrome (docker/Dockerfile)
 PATH__image_chromedriver = "/usr/local/bin/chromedriver"
-
 # The image's user chromedriver and Chrome run as (docker/Dockerfile). Their control ports, on the loopback (on a box the host's), ask nobody for
 # a key: whoever reaches one drives a browser that can read no more than this user, where as root, until 5.3.43, it could read every file
 USER__chrome = "jaaql-chrome"
 # What those two are given of the service's environment, which holds the vault's password
 ENVIRON__chrome = ("PATH", "LANG", "LANGUAGE", "LC_ALL", "TZ", "DISPLAY", "http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY",
                    "NO_PROXY")
+
 REGEX__html_tags = r'<(\/[a-zA-Z]+|(!?[a-zA-Z]+((\s)*((\"?[^(\">)]*\"?)|[a-zA-Z]*\s*=\s*\"[^\"]*\"))*))>'
 
 # What JAAQL itself puts on the address of the page it renders, and so takes off a caller's parameters: the document's id, by which BATON's
@@ -225,12 +226,12 @@ class DrivenChrome:
                 except OSError:
                     pass
 
-    def initialize_chrome_driver(self):
     @staticmethod
     def chrome_environment() -> dict:
         given = {name: os.environ[name] for name in ENVIRON__chrome if name in os.environ}
         return {**given, "HOME": os.path.expanduser("~" + USER__chrome)}
 
+    def initialize_chrome_driver(self):
         """Initialize Chrome driver with all settings"""
         options = Options()
         options.add_argument("--window-size=1920,1080")
@@ -1040,7 +1041,7 @@ class EmailManagerService:
         message = MIMEMultipart("alternative")
 
         if email.is_html:
-            message.attach(MIMEText(re.sub(REGEX__html_tags, "", send_body).strip()))
+            message.attach(MIMEText(html.unescape(re.sub(REGEX__html_tags, "", send_body)).strip()))
             message.attach(MIMEText(send_body, 'html'))
         else:
             message.attach(MIMEText(send_body, 'plain'))
