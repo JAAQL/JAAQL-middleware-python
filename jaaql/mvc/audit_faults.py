@@ -4,16 +4,20 @@ promise that error reports go after 180 days and the audit trail after 24 months
 /internal/deep-health answers 503 with its causes, and a box nobody asks for its deep health tells Sentinel once a day: until 5.3.43 nothing
 read the purge's result, and one that had stopped on 23 November 2026 was found by chance on 14 December
 """
+import threading
+
 from jaaql.constants import KEY__database, ROLE__dba
 from jaaql.db.db_utils import execute_supplied_statement
 from jaaql.interpreter.interpret_jaaql import KEY_query
 from jaaql.mvc.jaaql_database_rights import report_to_sentinel
 from jaaql.utilities import slow_queries
 
-# Not one a removed application left behind
-QUERY__databases = "SELECT DISTINCT S.database FROM application_schema S INNER JOIN pg_database D ON D.datname = S.database ORDER BY S.database"
+# Not one a removed application left behind, nor one that takes no connections, which the purge leaves out too
+QUERY__databases = ("SELECT DISTINCT S.database FROM application_schema S INNER JOIN pg_database D ON D.datname = S.database AND D.datallowconn "
+                    "ORDER BY S.database")
 QUERY__has_faults = "SELECT to_regclass('audit.fault') IS NOT NULL AS has_faults"
 QUERY__faults = "SELECT cause FROM audit.fault"
+FAULT__unreadable = "audit.fault could not be read"
 SENTINEL__source = "jaaql-audit-purge@"
 LINE__where = "The purge's lines are in log/audit_purge.log, its last errors in audit.setting of the application's database"
 # After the night's run at 03:17
@@ -33,15 +37,18 @@ def audit_faults(model) -> list:
 
 def report_audit_faults(model, now):
     """
-    Called by the container's cron once a minute: at HOUR__daily_report whatever is wrong goes to Sentinel. Never raises, as the cron jobs of
-    the applications start in the same request
+    Called by the container's cron once a minute: at HOUR__daily_report whatever is wrong goes to Sentinel. In a thread of its own, as cron
+    asks again when the answer takes too long or is an error, which would start the applications' cron jobs of that minute a second time
     """
-    if (now.hour, now.minute) != (HOUR__daily_report, 0):
-        return
+    if (now.hour, now.minute) == (HOUR__daily_report, 0):
+        threading.Thread(target=tell_sentinel, args=(model,), daemon=True).start()
+
+
+def tell_sentinel(model):
     try:
-        causes = audit_faults(model)
-        if causes:
-            print("Audit trail: " + "; ".join(causes))
-            report_to_sentinel(SENTINEL__source, "Audit trail: " + "; ".join(causes), [LINE__where])
+        condensed, lines = "; ".join(audit_faults(model)), []
     except Exception as ex:
-        print("Audit trail: audit.fault could not be read (%s)" % slow_queries.loggable(ex))
+        condensed, lines = FAULT__unreadable, [slow_queries.loggable(ex)]
+    if condensed:
+        print("Audit trail: " + "; ".join([condensed] + lines))
+        report_to_sentinel(SENTINEL__source, "Audit trail: " + condensed, lines + [LINE__where])

@@ -10,6 +10,7 @@ Needs only the package's requirements: the databases are stood in
 import contextlib
 import io
 import os
+import threading
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
@@ -100,8 +101,11 @@ class TestTheDailyReport(unittest.TestCase):
         databases = Databases(causes)
         printed = io.StringIO()
         with databases.patched(), mock.patch.object(audit_faults, "report_to_sentinel") as sent, contextlib.redirect_stdout(printed):
+            before = set(threading.enumerate())
             audit_faults.report_audit_faults(SimpleNamespace(jaaql_lookup_connection=None, submit=databases.submit),
                                              datetime(2026, 12, 22, hour, minute))
+            for thread in set(threading.enumerate()) - before:
+                thread.join()
         return [call.args for call in sent.call_args_list], printed.getvalue(), databases.asked
 
     def test_once_a_day_what_is_wrong_goes_to_sentinel(self):
@@ -113,9 +117,26 @@ class TestTheDailyReport(unittest.TestCase):
             with self.subTest(hour=hour, minute=minute):
                 self.assertEqual(([], "", []), self.report({"database": [STOPPED]}, hour, minute))
 
-    def test_a_database_that_cannot_be_asked_never_stops_the_cron_jobs(self):
+    def test_a_database_that_cannot_be_asked_is_reported_too(self):
+        # As deep-health answers 503 for it: otherwise the alarm of a box nobody asks would itself have stopped without a word
         sent, printed, _ = self.report({"database": RuntimeError("the database is starting up")})
-        self.assertEqual(([], "Audit trail: audit.fault could not be read (the database is starting up)\n"), (sent, printed))
+        self.assertEqual([("jaaql-audit-purge@", "Audit trail: audit.fault could not be read",
+                           ["the database is starting up", audit_faults.LINE__where])], sent)
+        self.assertEqual("Audit trail: audit.fault could not be read; the database is starting up\n", printed)
+
+    def test_cron_never_waits_for_it(self):
+        # cron asks again after 20 s or a 500, and every job of that minute would start twice
+        asked, answer = threading.Event(), threading.Event()
+
+        def slow(model):
+            asked.set()
+            answer.wait(30)
+            return []
+
+        with mock.patch.object(audit_faults, "audit_faults", side_effect=slow):
+            audit_faults.report_audit_faults(None, datetime(2026, 12, 22, 9, 0))
+            self.assertTrue(asked.wait(10))
+            answer.set()
 
 
 if __name__ == "__main__":

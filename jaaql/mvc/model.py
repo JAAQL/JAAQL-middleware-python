@@ -2949,13 +2949,13 @@ WHERE
         except Exception as ex:
             raise health_check_failed(ex, ERR__deep_health_jaaql_failed, DEEP_HEALTH__jaaql_failed, self.has_installed) from ex
 
-        # Then the nightly purge of old records in every application's database, and then,
-        # when JAAQL_DEEP_HEALTH_APPLICATION names one, that application's own verdict: each row of its view deep_health.fault
-        # names a cause, and any row answers 503 naming them, a view that cannot be read 503 saying the check is unavailable. Never a
-        # server error of JAAQL's (client_fault): it is the application's answer, Pingdom pages on the 503, and a report for every poll
-        # would fill Sentinel's error table for as long as the cause lasts. The body is public (nginx passes the route on with no login, as
-        # Pingdom polls it), so why the view could not be read, a database error that can name the database's internals, is printed for
-        # the server's log instead, at most once a minute (DeepHealthUnavailable); the causes are the view's own, generic by design
+        # Then the nightly purge of old records in every application's database (view audit.fault) and, when JAAQL_DEEP_HEALTH_APPLICATION
+        # names one, that application's own verdict (view deep_health.fault): each row of a view names a cause, and any row answers 503
+        # naming them, a view that cannot be read 503 saying the check is unavailable. Never a server error of JAAQL's (client_fault): it is
+        # the application's answer, Pingdom pages on the 503, and a report for every poll would fill Sentinel's error table for as long as
+        # the cause lasts. The body is public (nginx passes the route on with no login, as Pingdom polls it), so why the view could not be
+        # read, a database error that can name the database's internals, is printed for the server's log instead, at most once a minute
+        # (HealthCheckReason); the causes are the view's own, generic by design
         try:
             causes = audit_faults(self)
         except Exception as ex:
