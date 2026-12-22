@@ -11,13 +11,18 @@ name and value encoded, and the document's id (BS_document_id), never a paramete
 
     python -m unittest jaaql.test.test_chrome_driver
 
+In the image chromedriver and Chrome run as a user of their own, jaaql-chrome, without the service's environment: their control ports ask for
+no key, and up to 5.3.43 they ran as root, with the vault's password in their environment.
+
 The unit tests stand in for Chrome and need only the package's requirements. TestChromeInTheImage starts the real Chrome as the email
 service does and prints a page to PDF, and renders a page from a local HTTP server as a document is rendered; it runs only where the
-image's chromedriver and Chrome are installed
+image's chromedriver, its Chrome and their user are
 """
 import json
 import os
 import shutil
+import subprocess
+import tempfile
 import threading
 import unittest
 import urllib.parse
@@ -25,13 +30,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock
 from unittest import mock
 
+from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.common import driver_finder
 
 from jaaql.email import email_manager_service
-from jaaql.email.email_manager_service import DrivenChrome, PATH__image_chromedriver, ATTR__finished_request_success, TIMEOUT__attachment_render
+from jaaql.email.email_manager_service import DrivenChrome, PATH__image_chromedriver, ATTR__finished_request_success, TIMEOUT__attachment_render, \
+    USER__chrome
 
 DOCUMENT_ID = "b47dc954-d608-4e1b-8a8c-d8b754ee554b"
 TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJ0aGUiOiJyZXF1ZXN0ZXIncyBzZXNzaW9uIn0.c2lnbmVk"
+
+
+DOCKERFILE = os.path.join(os.path.dirname(__file__), "..", "..", "docker", "Dockerfile")
 
 
 def driven_chrome():
@@ -215,10 +225,70 @@ class TestChromeDriverService(unittest.TestCase):
     def test_outside_the_image_selenium_manager_finds_the_driver(self):
         self.assertFalse(self.service_started_with(image_driver_exists=False).path)
 
+    def test_in_the_image_it_runs_as_its_own_user_without_the_service_s_environment(self):
+        with mock.patch.dict(os.environ, {"JAAQL_VAULT_PASSWORD": "the vault's", "TZ": "Europe/Amsterdam"}):
+            service = self.service_started_with(image_driver_exists=True)
+        self.assertEqual({"user": USER__chrome, "group": USER__chrome, "extra_groups": []}, service.popen_kw)
+        self.assertEqual(("Europe/Amsterdam", False), (service.env["TZ"], "JAAQL_VAULT_PASSWORD" in service.env))
+        # Outside it there is no such user
+        service = self.service_started_with(image_driver_exists=False)
+        self.assertEqual(({}, True), (service.popen_kw, service.env is os.environ))
 
-@unittest.skipUnless(os.path.exists(PATH__image_chromedriver) and shutil.which("google-chrome"),
-                     "runs where the image's chromedriver and Chrome are installed")
+    @unittest.skipUnless(os.path.isfile(DOCKERFILE), "needs docker/Dockerfile")
+    def test_the_image_makes_that_user(self):
+        with open(DOCKERFILE, encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"(?m)^RUN useradd --system [^\n]* " + USER__chrome + "$")
+
+
+def processes_under(pid):
+    # The process and everything it started, from /proc: {pid: its command's name}
+    parents = {}
+    for entry in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/stat" % entry) as f:
+                name, rest = f.read().split("(", 1)[1].rsplit(")", 1)
+        except OSError:
+            continue
+        parents[int(entry)] = (int(rest.split()[1]), name)
+    found = {pid: parents[pid][1]}
+    while True:
+        more = {child: name for child, (parent, name) in parents.items() if parent in found and child not in found}
+        if not more:
+            return found
+        found.update(more)
+
+
+@unittest.skipUnless(os.path.exists(PATH__image_chromedriver) and shutil.which("google-chrome") and os.path.isdir(os.path.expanduser("~" + USER__chrome)),
+                     "runs where the image's chromedriver, its Chrome and their user are")
 class TestChromeInTheImage(unittest.TestCase):
+    def test_chromedriver_and_chrome_are_no_root_processes_and_read_no_file_of_root_s(self):
+        import pwd
+        chrome = driven_chrome()
+        with mock.patch.dict(os.environ, {"JAAQL_VAULT_PASSWORD": "the vault's"}), tempfile.NamedTemporaryFile("w", suffix=".txt") as secret:
+            secret.write("root's own")
+            secret.flush()
+            chrome.initialize_chrome_driver()
+            try:
+                running = processes_under(chrome.driver.service.process.pid)
+                self.assertTrue({"chromedriver", "chrome"} <= set(running.values()), running)
+                uid = str(pwd.getpwnam(USER__chrome).pw_uid)
+                for pid, name in running.items():
+                    with self.subTest(name=name):
+                        with open("/proc/%d/status" % pid) as f:
+                            self.assertEqual([uid] * 4, next(line for line in f if line.startswith("Uid:")).split()[1:])
+                # A process's environment is its own user's to read, not root's in a container
+                environment = subprocess.run(["cat", "/proc/%d/environ" % chrome.driver.service.process.pid], user=USER__chrome,
+                                             group=USER__chrome, capture_output=True, check=True).stdout
+                self.assertIn(b"HOME=/var/lib/jaaql-chrome", environment)
+                self.assertNotIn(b"JAAQL_VAULT_PASSWORD", environment)
+                try:
+                    chrome.driver.get("file://" + secret.name)
+                except WebDriverException:
+                    pass
+                self.assertNotIn("root's own", chrome.driver.page_source)
+            finally:
+                chrome.driver.quit()
+
     def test_chrome_starts_without_selenium_manager_and_prints_a_pdf(self):
         chrome = driven_chrome()
         with mock.patch.object(driver_finder.SeleniumManager, "binary_paths", side_effect=AssertionError("Selenium Manager ran")):

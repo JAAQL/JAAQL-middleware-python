@@ -282,6 +282,9 @@ RUN sed -i 's/\[binary\]/[c]/g' $INSTALL_PATH/requirements.txt && \
 
 COPY . $INSTALL_PATH
 
+# The user the email service's chromedriver and Chrome run as (jaaql/email/email_manager_service.py, USER__chrome)
+RUN useradd --system --user-group --create-home --home-dir /var/lib/jaaql-chrome --shell /usr/sbin/nologin jaaql-chrome
+
 RUN rm -rf $INSTALL_PATH/jaaql/config/config.ini && \
     mv $INSTALL_PATH/jaaql/config/config-docker.ini $INSTALL_PATH/jaaql/config/config.ini && \
     mkdir -p $INSTALL_PATH/www && \
