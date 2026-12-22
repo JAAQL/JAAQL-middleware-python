@@ -126,16 +126,18 @@ class TestTheDailyReport(unittest.TestCase):
 
     def test_cron_never_waits_for_it(self):
         # cron asks again after 20 s or a 500, and every job of that minute would start twice
-        asked, answer = threading.Event(), threading.Event()
+        asked, answer, answered = threading.Event(), threading.Event(), threading.Event()
 
         def slow(model):
             asked.set()
-            answer.wait(30)
+            answer.wait(5)
+            answered.set()
             return []
 
         with mock.patch.object(audit_faults, "audit_faults", side_effect=slow):
             audit_faults.report_audit_faults(None, datetime(2026, 12, 22, 9, 0))
-            self.assertTrue(asked.wait(10))
+            self.assertFalse(answered.is_set())
+            self.assertTrue(asked.wait(4))
             answer.set()
 
 
