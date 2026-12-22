@@ -322,14 +322,15 @@ class TestTheBound(LinesCase):
     def test_past_the_waiting_calls_a_call_waits_for_the_first_verdict_of_those_under_way(self):
         # A burst's first seconds: every place taken and no room to wait for one, and nothing has come back yet from the calls under way. A
         # sign-out must not send the browser to an identity server that hangs, nor tell it one that is only slow could not be reached: the call
-        # waits for the first answer (answering) or failure (not)
-        for server, answering, seconds in [(Hanging(), False, 1.0), (Answering(seconds=1.0), True, 1.0)]:
+        # waits for the first answer (answering) or failure (not), either after 1 s here: the calls' own limit, or the answer, whose calls
+        # may take far longer, so that a busy machine does not make it a failure
+        for server, answering, limit in [(Hanging(), False, 1.0), (Answering(seconds=1.0), True, 10.0)]:
             self.addCleanup(server.close)
             outcomes = []
 
             def under_way():
                 try:
-                    identity_provider.sent(requests.get, server.url + "/realms/r/.well-known/openid-configuration", timeout=(1, seconds))
+                    identity_provider.sent(requests.get, server.url + "/realms/r/.well-known/openid-configuration", timeout=(1, limit))
                     outcomes.append("answered")
                 except identity_provider.Unreachable as ex:
                     outcomes.append(ex.kind)
@@ -338,20 +339,19 @@ class TestTheBound(LinesCase):
                     mock.patch.object(identity_provider, "_last_answer", [time.monotonic() - 10]), \
                     mock.patch.object(identity_provider, "_last_failure", [float("-inf")]):
                 calls = [threading.Thread(target=under_way) for _ in range(2)]
+                started = time.monotonic()
                 for thread in calls:
                     thread.start()
-                deadline = time.monotonic() + 2
-                while len(identity_provider._flying) < 2 and time.monotonic() < deadline:
+                while len(identity_provider._flying) < 2 and time.monotonic() < started + 2:
                     time.sleep(0.01)
-                started = time.monotonic()
                 with self.assertRaises(identity_provider.Busy) as raised:
                     identity_provider.sent(requests.post, server.url + "/realms/r/protocol/openid-connect/logout")
                 took = time.monotonic() - started
                 for thread in calls:
                     thread.join(5)
             self.assertEqual(answering, raised.exception.answering)
-            self.assertGreater(took, 0.5)
-            self.assertLess(took, seconds + 0.8)
+            self.assertGreater(took, 0.9)
+            self.assertLess(took, identity_provider.SECONDS__verdict / 2)
 
     def test_a_slow_identity_server_that_answers_gets_every_call_of_a_burst(self):
         # Each answer takes 0.4 s, longer than this worker's places (2 here) can take them all at once: every call of a burst of 12 waits its
