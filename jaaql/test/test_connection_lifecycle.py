@@ -224,6 +224,21 @@ class TestEndingTheTransaction(unittest.TestCase):
 DEEP_JSON = "[" * 100000
 
 
+class TestAdministratorsOnly(unittest.TestCase):
+    # Up to 5.3.43 check_dba looked at the row, which is always there, instead of at the answer in it, and let everyone pass
+
+    def test_only_a_member_of_the_database_s_owner_passes(self):
+        interface = DBPGInterface(CONFIG, "localhost", 5432, "db", "jaaql_test_check_dba", password=None)
+        self.addCleanup(DBPGInterface.HOST_POOLS.pop, "jaaql_test_check_dba", None)
+        self.addCleanup(DBPGInterface.HOST_POOLS_QUEUES.pop, "jaaql_test_check_dba", None)
+        with mock.patch.object(interface, "execute_query", return_value=(["pg_has_role"], [16], [(True,)])):
+            interface.check_dba(None)
+        with mock.patch.object(interface, "execute_query", return_value=(["pg_has_role"], [16], [(False,)])):
+            with self.assertRaises(HttpStatusException) as raised:
+                interface.check_dba(None)
+        self.assertEqual(db_pg_interface.ERR__must_use_canned_query, raised.exception.message)
+
+
 class DeepJQ000(psycopg.Error):
     # A JQ000 raise whose JSON payload is nested too deeply for json.loads, which then raises RecursionError, not ValueError
     @property
@@ -679,6 +694,21 @@ class TestConnectionLifecycleAgainstPostgres(unittest.TestCase):
         self.assertEqual([], self.audit())
         self.assertNothingLeaked()
         self.assertEqual({"cur": OTHER_ROLE, "ses": OTHER_ROLE}, self.identity())
+
+    def test_check_dba_asks_postgres_whether_the_role_owns_the_database(self):
+        for account, passes in [(self.pool_user, True), (TEST_ROLE, False)]:
+            with self.subTest(account=account):
+                interface = create_interface_for_db(self.vault, CONFIG, account, TEST_DATABASE)
+                conn = interface.get_conn()
+                try:
+                    if passes:
+                        interface.check_dba(conn)
+                    else:
+                        self.assertRaises(HttpStatusException, interface.check_dba, conn)
+                finally:
+                    interface.rollback(conn)
+                    interface.put_conn(conn)
+        self.assertNothingLeaked()
 
     def test_a_request_leaves_nothing_on_its_session_for_the_next(self):
         # A session advisory lock, a LISTEN and a WITH HOLD cursor outlive the request's transaction on its pooled connection. Up to 5.3.40

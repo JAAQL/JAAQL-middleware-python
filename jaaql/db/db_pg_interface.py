@@ -506,7 +506,7 @@ class DBPGInterface(DBInterface):
 
     def check_dba(self, conn, wait_hook: queue.Queue = None):
         columns, _, rows = self.execute_query(conn, QUERY__dba_query, parameters={KEY__database: self.db_name}, wait_hook=wait_hook, prepare=True)
-        if not rows[0]:
+        if not rows[0][0]:
             raise HttpStatusException(ERR__must_use_canned_query)
 
     def _translate_session_auth_error(self, ex):
