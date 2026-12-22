@@ -1919,7 +1919,9 @@ WHERE
             # Re-run the federation procedure for already-known accounts so the app-side
             # person<->account linkage self-heals when the app user was created after the
             # account was first federated. Best-effort: a federation procedure failure (e.g. the
-            # app user does not exist yet) must not break an otherwise valid login.
+            # app user does not exist yet) must not break an otherwise valid login, unless the
+            # application says that its procedure decides who may sign in: then its refusal
+            # (JQ000) ends the login, as it does a new account's, and only a failure does not.
             try:
                 self._run_federation_procedure(database_user_registry, application, schema,
                                                account[KG__account__id], provider, tenant,
@@ -1928,6 +1930,9 @@ WHERE
                 print("Federation procedure (existing-account re-link) skipped: " + slow_queries.loggable(e))
 
         except HttpSingletonStatusException:
+                if isinstance(e, HandledProcedureError) and \
+                        application__select(self.jaaql_lookup_connection, application).get(KG__application__federation_refusal_ends_sign_in):
+                    raise
             # User does not exist, federate it
             print("federating user")
             email = id_payload.get('email')

@@ -93,6 +93,7 @@ create table application (
 	unlock_key_validity_period validity_period not null default 1209600,
 	unlock_code_validity_period short_validity_period not null default 900,
 	is_live bool not null default FALSE,
+	federation_refusal_ends_sign_in bool not null default FALSE,
 	primary key (name),
 	check (unlock_key_validity_period between 15 and 9999999),
 	check (unlock_code_validity_period between 15 and 86400) );

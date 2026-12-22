@@ -14,6 +14,7 @@ KG__application__default_schema = "default_schema"
 KG__application__unlock_key_validity_period = "unlock_key_validity_period"
 KG__application__unlock_code_validity_period = "unlock_code_validity_period"
 KG__application__is_live = "is_live"
+KG__application__federation_refusal_ends_sign_in = "federation_refusal_ends_sign_in"
 
 # Generated queries for table 'application'
 QG__application_delete = "DELETE FROM application WHERE name = :name"
@@ -22,7 +23,8 @@ QG__application_insert = """
         default_schema)
     VALUES (:name, :base_url, :templates_source,
         :default_schema)
-    RETURNING unlock_key_validity_period, unlock_code_validity_period, is_live
+    RETURNING unlock_key_validity_period, unlock_code_validity_period, is_live,
+        federation_refusal_ends_sign_in
 """
 QG__application_select_all = "SELECT * FROM application"
 QG__application_select = "SELECT * FROM application WHERE name = :name"
@@ -35,7 +37,8 @@ QG__application_update = """
         default_schema = COALESCE(:default_schema, default_schema),
         unlock_key_validity_period = COALESCE(:unlock_key_validity_period, unlock_key_validity_period),
         unlock_code_validity_period = COALESCE(:unlock_code_validity_period, unlock_code_validity_period),
-        is_live = COALESCE(:is_live, is_live)
+        is_live = COALESCE(:is_live, is_live),
+        federation_refusal_ends_sign_in = COALESCE(:federation_refusal_ends_sign_in, federation_refusal_ends_sign_in)
     WHERE
         name = :name
 """
@@ -59,7 +62,8 @@ def application__update(
     connection: DBInterface,
     name,
     base_url=None, templates_source=None, default_schema=None,
-    unlock_key_validity_period=None, unlock_code_validity_period=None, is_live=None
+    unlock_key_validity_period=None, unlock_code_validity_period=None, is_live=None,
+    federation_refusal_ends_sign_in=None
 ):
     execute_supplied_statement(
         connection, QG__application_update,
@@ -73,7 +77,8 @@ def application__update(
             KG__application__default_schema: default_schema,
             KG__application__unlock_key_validity_period: unlock_key_validity_period,
             KG__application__unlock_code_validity_period: unlock_code_validity_period,
-            KG__application__is_live: is_live
+            KG__application__is_live: is_live,
+            KG__application__federation_refusal_ends_sign_in: federation_refusal_ends_sign_in
         }
     )
 

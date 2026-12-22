@@ -55,6 +55,7 @@ CLIENT_ID = "client"
 PROVIDER = "Relay Systems"
 TENANT = "default"
 PROCEDURE = "_system.federate"
+REFUSAL = '[{"table_name": "site_user", "index": 0, "message": "This login has been disabled.", "column_name": "email"}]'
 NEW_ACCOUNT = "4c8e2a6f-1b3d-4f5a-8c7e-9d1b3f5a7c9e"
 KNOWN_ACCOUNT = "7e9a1c3e-5f7b-4d9f-a1c3-e5f7b9d1f3a5"
 REALM_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -130,6 +131,14 @@ def refusing(make):
     return interface
 
 
+class Refusal(psycopg.Error):
+    # As a FIESTA procedure refuses a person: _status.errors, raised as JQ000
+    diag = SimpleNamespace(sqlstate="JQ000", message_primary=REFUSAL, message_detail=None)
+
+    def __init__(self):
+        super().__init__(REFUSAL)
+
+
 class SignInLogCase(ServerErrorCase):
 
     def make_model(self):
@@ -145,10 +154,11 @@ class SignInLogCase(ServerErrorCase):
         logging.getLogger().addHandler(handler)
         self.addCleanup(logging.getLogger().removeHandler, handler)
 
-    def sign_in(self, interface, known=True, token=None, fetch_parameters=None, procedure=PROCEDURE):
+    def sign_in(self, interface, known=True, token=None, fetch_parameters=None, procedure=PROCEDURE, application=None):
         """
         One sign-in through the code exchange route, the person's account known to JAAQL already or not, the application's federation
-        procedure running on interface. Returns the answer's status, its Location and the cookies it sets
+        procedure running on interface. application: what its row has beside its name. Returns the answer's status, its Location and the
+        cookies it sets
         """
         self.model.idp_session = SimpleNamespace(post=lambda *args, **kwargs: SimpleNamespace(
             json=lambda: {"id_token": token or id_token(), "access_token": "an-access-token"}))
@@ -171,7 +181,8 @@ class SignInLogCase(ServerErrorCase):
                 mock.patch.object(model.crypt_utils, "jwt_encode", return_value="a.session.jwt"), \
                 mock.patch.object(model, "jaaql__decrypt", side_effect=lambda value, key: value), \
                 mock.patch.object(model, "jaaql__encrypt", side_effect=lambda value, *args: "encrypted"), \
-                mock.patch.object(model, "application__select", return_value={"default_schema": "default", "base_url": PUBLIC_URL}), \
+                mock.patch.object(model, "application__select", return_value={"default_schema": "default", "base_url": PUBLIC_URL,
+                                                                                     **(application or {})}), \
                 mock.patch.object(model, "user_registry__select", return_value={"discovery_url": ISSUER}), \
                 mock.patch.object(model, "database_user_registry__select", return_value=registry), \
                 mock.patch.object(model, "fetch_parameters_for_federation_procedure",
@@ -242,6 +253,21 @@ class TestTheSignInLog(SignInLogCase):
                 self.assertIn("Federation procedure (existing-account re-link) skipped: ", logged)
                 self.assertIn(said, logged)
                 self.assertNotIn("Federated user", logged.splitlines())
+
+    def test_a_refusal_ends_a_known_account_s_sign_in_only_where_the_application_says_so(self):
+        # As a FIESTA procedure refuses a person (_status.errors), and as one fails: only the refusal is the application's decision
+        deciding = {model.KG__application__federation_refusal_ends_sign_in: True}
+        for known, application, make, signed_in in [
+            (True, {}, Refusal, True), (True, {model.KG__application__federation_refusal_ends_sign_in: False}, Refusal, True),
+            (True, deciding, Refusal, False), (False, {}, Refusal, False), (False, deciding, Refusal, False),
+            (True, deciding, lambda: pg.UndefinedFunction("function _system.federate does not exist"), True),
+            (True, deciding, lambda: pg.QueryCanceled("canceling statement due to statement timeout"), True),
+        ]:
+            with self.subTest(known=known, application=application, refused=make is Refusal):
+                answer = self.sign_in(refusing(make), known=known, application=application)
+                (self.assertSignedIn if signed_in else self.assertNotSignedIn)(answer)
+        self.assertSignedIn(self.sign_in(Federating(), known=True, application=deciding))
+        self.assertNothingPersonal(self.logged())
 
     def test_a_federation_procedure_failing_on_a_new_account(self):
         # Not best-effort for a new account: the sign-in is refused with its redirect, the failure printed and reported without the values
@@ -381,6 +407,10 @@ class TestTheSignInLogAgainstPostgres(SignInLogCase):
                 BEGIN
                     RAISE EXCEPTION 'No person with the e-mail address % (%), subject %', email, name, sub;
                 END $f$;
+                CREATE FUNCTION "sil.refuses" """ + signature + """ RETURNS TABLE (linked int) LANGUAGE plpgsql AS $f$
+                BEGIN
+                    RAISE EXCEPTION USING ERRCODE = 'JQ000', MESSAGE = '""" + REFUSAL + """';
+                END $f$;
                 CREATE FUNCTION "sil.slow" """ + signature + """ RETURNS TABLE (linked int) LANGUAGE plpgsql AS $f$
                 BEGIN
                     PERFORM pg_sleep(0.6);
@@ -402,8 +432,14 @@ class TestTheSignInLogAgainstPostgres(SignInLogCase):
         # Logging as a box logs: the database errors JAAQL logs and the query exceptions it prints
         return create_interface(LOGGED_CONFIG, self.address, self.port, TEST_DATABASE, self.pool_user, self.password)
 
-    def sign_in_with(self, procedure, known=True):
-        return self.sign_in(self.application_database(), known=known, procedure=procedure)
+    def sign_in_with(self, procedure, known=True, application=None):
+        return self.sign_in(self.application_database(), known=known, procedure=procedure, application=application)
+
+    def test_a_refusal_ends_a_known_account_s_sign_in_only_where_the_application_says_so(self):
+        deciding = {model.KG__application__federation_refusal_ends_sign_in: True}
+        self.assertSignedIn(self.sign_in_with("sil.refuses"))
+        self.assertNotSignedIn(self.sign_in_with("sil.refuses", application=deciding))
+        self.assertSignedIn(self.sign_in_with("sil.gone", application=deciding))
 
     def test_the_procedure_links_the_person_and_the_log_shows_none_of_it(self):
         with psycopg.connect(self.test_uri, autocommit=True) as conn:
