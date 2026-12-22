@@ -4,17 +4,21 @@ and ::1 and PostgreSQL listened on every address: on a box, which runs the conta
 was let in as postgres without a password, and port 5432 took password log-ins on the host's public addresses. Now only the Unix socket in
 the container is trusted, every TCP connection gives a password, pg_hba.conf is written again at every start (it is on the data volume, so a
 data directory an older image made keeps its own until then), and PostgreSQL listens on the loopback only, except on a developer's box
-(JAAQL_DEV_UNSAFE_POSTGRES=TRUE) or when POSTGRES_LISTEN_ADDRESSES says otherwise.
+(JAAQL_DEV_UNSAFE_POSTGRES=TRUE) or when POSTGRES_LISTEN_ADDRESSES says otherwise. The socket itself is for root and postgres: up to 5.3.43
+every user in the container, nginx's workers among them, was let in through it as postgres.
 
     python -m unittest jaaql.test.test_postgres_access
 
-Needs sh and docker/entrypoint.sh (or the image's /entrypoint.sh); the real server's answers are checked on a booted box
+Needs sh and docker/entrypoint.sh (or the image's /entrypoint.sh); TestTheSocket starts a PostgreSQL of its own for a moment and runs as root
+in the image. The real server's answers are checked on a booted box
 """
+import glob
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ENTRYPOINT = next((p for p in (os.path.join(os.path.dirname(__file__), "..", "..", "docker", "entrypoint.sh"), "/entrypoint.sh")
@@ -86,6 +90,43 @@ class TestPostgresTrustsTheSocketOnly(unittest.TestCase):
             with self.subTest(environ=environ):
                 self.assertEqual(expected + "\n", self.run_sh(script, **environ))
         self.assertIn('docker-entrypoint.sh postgres -c "listen_addresses=$PG_LISTEN_ADDRESSES" ', self.text)
+
+
+POSTGRES = next(iter(sorted(glob.glob("/usr/lib/postgresql/*/bin/postgres"), reverse=True)), None)
+
+
+@unittest.skipUnless(ENTRYPOINT and POSTGRES and hasattr(os, "geteuid") and os.geteuid() == 0, "needs the image's PostgreSQL, as root")
+class TestTheSocket(unittest.TestCase):
+
+    def test_only_root_and_postgres_connect_through_it(self):
+        with open(ENTRYPOINT, encoding="utf-8") as f:
+            permissions = re.search(r"(?m)^docker-entrypoint.sh postgres .* -c (unix_socket_permissions=\S+) ", f.read()).group(1)
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        shutil.chown(directory, "postgres")
+        # The directory is everyone's to enter, as /var/run/postgresql is
+        os.chmod(directory, 0o755)
+        data = os.path.join(directory, "data")
+        as_postgres = {"user": "postgres", "group": "postgres", "extra_groups": [], "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        subprocess.run([os.path.join(os.path.dirname(POSTGRES), "initdb"), "--no-sync", "-A", "trust", "-U", "postgres", data], check=True,
+                       cwd="/", **as_postgres)
+        server = subprocess.Popen([POSTGRES, "-D", data, "-k", directory, "-p", "5499", "-c", "listen_addresses=", "-c", permissions], cwd="/",
+                                  **as_postgres)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.terminate)
+
+        def connects_as(user):
+            return subprocess.run(["psql", "-X", "-h", directory, "-p", "5499", "-U", "postgres", "-Atc", "SELECT 1"], user=user, extra_groups=[],
+                                  capture_output=True, text=True, cwd="/")
+
+        deadline = time.monotonic() + 30
+        while connects_as("root").returncode != 0 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual("1\n", connects_as("root").stdout)
+        self.assertEqual("1\n", connects_as("postgres").stdout)
+        refused = connects_as("nginx")
+        self.assertNotEqual(0, refused.returncode)
+        self.assertIn("Permission denied", refused.stderr)
 
 
 if __name__ == "__main__":

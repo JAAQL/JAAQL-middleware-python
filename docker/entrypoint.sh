@@ -38,8 +38,10 @@ PY
 
 # Who PostgreSQL lets in without a password: the Unix socket only, which is in the container's own filesystem, where JAAQL, its services,
 # the entrypoint's and cron's scripts and docker exec reach it (JAAQL's own connections drop localhost and 127.0.0.1 for the socket, in
-# jaaql/db/db_pg_interface.py). Every TCP connection gives a password, the loopback's too: a box runs the container with --net=host, where
-# that loopback is the host's, and up to 5.3.40 any process on the host, of any user, was let in as postgres without one
+# jaaql/db/db_pg_interface.py), all as root or postgres. The socket is theirs alone (unix_socket_permissions, below), so that nginx's workers
+# and the document renderer's Chrome are no superuser of the database. Every TCP connection gives a password, the loopback's too: a box runs
+# the container with --net=host, where that loopback is the host's, and up to 5.3.40 any process on the host, of any user, was let in as
+# postgres without one
 PG_HBA__lines='local   all             all                                     trust
 local   replication     all                                     trust
 host    all             all             all                     scram-sha-256'
@@ -607,12 +609,13 @@ fi
 # still gets every field of the error, and JAAQL's own log names the constraint, table and column and where in a procedure it
 # failed (jaaql/utilities/logged_errors.py). log_lock_waits=on: a statement that waits for a lock longer than
 # deadlock_timeout (1 s) is logged with its STATEMENT, so the other statement of a deadlock is named again whenever it had
-# waited that long. Given on the command line, which no setting in postgresql.conf or postgresql.auto.conf outranks, so they
+# waited that long. unix_socket_permissions=0700: the socket, which asks no password, takes connections from root and postgres
+# only. Given on the command line, which no setting in postgresql.conf or postgresql.auto.conf outranks, so they
 # hold on a data directory an older image made as on a new one: the image never rewrites those files. log_line_prefix adds
 # each line's SQLSTATE, by which sed takes out of a data exception's ERROR line (class 22) the input PostgreSQL quotes in it
 # (invalid input syntax for type integer: "...", value "..." is out of range): PostgreSQL has no setting that leaves it out.
 # Its lines stay on the container's stderr
-docker-entrypoint.sh postgres -c "listen_addresses=$PG_LISTEN_ADDRESSES" -c max_connections=300 -c log_error_verbosity=terse -c log_lock_waits=on -c "log_line_prefix=%m [%p] %e " $(sh /pg_dev_settings.sh) 2>&1 | sed -u -E 's/^([^[]*\[[0-9]+\] 22[0-9A-Z]{3} ERROR:  [^"]*)".*"/\1"<redacted>"/' >&2 &
+docker-entrypoint.sh postgres -c "listen_addresses=$PG_LISTEN_ADDRESSES" -c unix_socket_permissions=0700 -c max_connections=300 -c log_error_verbosity=terse -c log_lock_waits=on -c "log_line_prefix=%m [%p] %e " $(sh /pg_dev_settings.sh) 2>&1 | sed -u -E 's/^([^[]*\[[0-9]+\] 22[0-9A-Z]{3} ERROR:  [^"]*)".*"/\1"<redacted>"/' >&2 &
 
 # PID 1 is this shell, so the kernel discards any signal whose disposition is still the default:
 # a `docker stop` therefore waited out the full grace period and SIGKILLed the container, taking
