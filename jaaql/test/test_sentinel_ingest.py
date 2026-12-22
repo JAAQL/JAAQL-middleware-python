@@ -1,8 +1,10 @@
 """
 Sentinel's ingest route (POST /sentinel/reporting/error) stores every report a browser or cloud reporter can send, whatever BATON it runs:
 a body the route accepted before is stored exactly as before, anything else is made to fit Sentinel's error table with each change noted
-after the stacktrace (a body over the former 2 MB cap keeps the start and end of its stacktrace), and only a body holding no JSON object or
-an object with none of the report keys (400) or one over the route's 16 MiB (413) is refused. Never 500.
+after the stacktrace, and only a body holding no JSON object or an object with none of the report keys (400) or one over the route's 16 MiB
+(413) is refused. Never 500. No report is stored larger than a reporter makes one: a stacktrace over 128 KB keeps its start and end, a user
+agent its first 2,048 characters, and once a day's reports hold 100 MB the next are stored without either (up to 5.3.43 a body just under
+2 MB was stored whole, and nothing bounded a day, so that a visitor could fill the box's disk within the hour).
 
     python -m unittest jaaql.test.test_sentinel_ingest
 
@@ -179,7 +181,7 @@ ACCEPTED_BEFORE = {
                          for key, value in BASE.items()},
     "other control characters": variant(stacktrace="a\u0001\u0008\u001b\u007f\u0085\u2028 b"),
     "NUL in the user agent (ASCII)": variant(user_agent="Mozilla/5.0 a\u0000b"),
-    "a long stacktrace": variant(stacktrace="s" * 1000000),
+    "a long stacktrace": variant(stacktrace="s" * sentinel_ingest.LIMIT__stacktrace),
 }
 
 
@@ -223,7 +225,7 @@ class TestReadReport(unittest.TestCase):
 
     def notes(self, report):
         heading = "\n" + sentinel_ingest.NOTES__heading + "\n"
-        return report["stacktrace"].split(heading, 1)[1].split("\n") if heading in "\n" + report["stacktrace"] else []
+        return ("\n" + report["stacktrace"]).split(heading, 1)[1].split("\n") if heading in "\n" + report["stacktrace"] else []
 
     def test_a_body_accepted_before_is_read_exactly_as_before(self):
         for name, body in ACCEPTED_BEFORE.items():
@@ -410,7 +412,7 @@ class TestReadReport(unittest.TestCase):
         self.assertEqual("x", self.read({"error_condensed": "x"})["error_condensed"])
         self.assertEqual("https://a.test/", self.read({}, args={"location": "https://a.test/"})["location"])
 
-    def test_a_long_user_agent_the_route_did_not_take_before_is_cut_before_it_is_escaped(self):
+    def test_a_long_user_agent_is_cut_before_it_is_escaped(self):
         agent = "Mozilla/5.0 " + "\u00e9" * (1024 * 1024)
         raw = json.dumps(variant(user_agent=agent), ensure_ascii=False).encode("utf-8")
         started = time.perf_counter()
@@ -426,9 +428,10 @@ class TestReadReport(unittest.TestCase):
         report = self.read(variant(user_agent=["x" * 3000]))
         self.assertEqual(('["' + "x" * 2046, ["\t- user_agent: a list, stored as its JSON text", "\t- user_agent: 3004 characters, cut to the first 2048"]),
                          (report["user_agent"], self.notes(report)))
-        # An ASCII agent was taken before, whatever its length, and still is, as it was
-        self.assertEqual(("a" * 1500000, []), (self.read(variant(user_agent="a" * 1500000))["user_agent"],
-                                              self.notes(self.read(variant(user_agent="a" * 1500000)))))
+        report = self.read(variant(user_agent="a" * 1500000))
+        self.assertEqual(("a" * 2048, ["\t- user_agent: 1500000 characters, cut to the first 2048"]), (report["user_agent"], self.notes(report)))
+        self.assertEqual(("a" * 2048, []), (self.read(variant(user_agent="a" * 2048))["user_agent"],
+                                            self.notes(self.read(variant(user_agent="a" * 2048)))))
 
     def test_a_personal_value_under_another_key_is_not_quoted(self):
         report = self.read(dict(BASE, userAgent="Mozilla/5.0 agent-x", ipAddress="198.51.100.7", ua="UA-1", IP="198.51.100.8",
@@ -439,10 +442,9 @@ class TestReadReport(unittest.TestCase):
                           for key in ["userAgent", "ipAddress", "ua", "IP", "remote_addr", "user_agent_full"]], self.notes(report))
         self.assertEqual(["\t- unknown key \"display\" ignored: \"wide\""], self.notes(self.read(dict(BASE, display="wide"))))
 
-    def test_a_body_over_the_former_cap_keeps_the_start_and_end_of_its_stacktrace(self):
+    def test_a_long_stacktrace_keeps_its_start_and_end(self):
         raw = encoded(dict(OLD_OBJECT_ERROR, user_agent="Mozilla/5.0 " + "a" * 3000))
-        self.assertGreater(len(raw), FORMER_CAP)
-        report = sentinel_ingest.read_report(raw, CT, None, FORMER_CAP)
+        report = self.read(raw)
         stack, notes = report["stacktrace"].split("\n\nIngest adjustments:\n")
         sent = OLD_OBJECT_ERROR["stacktrace"]
         start = sentinel_ingest.LIMIT__stacktrace - sentinel_ingest.LIMIT__stacktrace_end - len("\n\n[... %d characters cut ...]\n\n" % (
@@ -452,18 +454,42 @@ class TestReadReport(unittest.TestCase):
                          sent[-sentinel_ingest.LIMIT__stacktrace_end:], stack)
         for section in ["Failing query:", "Parameters supplied:", "Error code: 1004", "Originating call:", "Throw site:"]:
             self.assertIn(section, stack)
-        self.assertEqual(["\t- the body is %d bytes, over the %d the route took before" % (len(raw), FORMER_CAP),
-                          "\t- user_agent: 3012 characters, cut to the first 2048",
-                          "\t- stacktrace: %d characters in a body over the former size cap, cut to its first %d and last 65536" % (len(sent), start)],
+        self.assertEqual(["\t- user_agent: 3012 characters, cut to the first 2048",
+                          "\t- stacktrace: %d characters, cut to its first %d and last 65536" % (len(sent), start)],
                          notes.split("\n"))
         self.assertEqual("Mozilla/5.0 " + "a" * 2036, report["user_agent"])
         self.assertEqual({key: OLD_OBJECT_ERROR[key] for key in NINE - {"stacktrace", "user_agent"}},
                          {key: report[key] for key in NINE - {"stacktrace", "user_agent"}})
-        # Without a stack, the text made for one is cut the same way; under the cap nothing is cut
-        report = sentinel_ingest.read_report(encoded(variant(stacktrace=None, error_condensed="m" * 2200000)), CT, None, FORMER_CAP)
+        # Without a stack, the text made for one is cut the same way
+        report = self.read(variant(stacktrace=None, error_condensed="m" * 2200000))
         self.assertEqual(sentinel_ingest.LIMIT__stacktrace, len(report["stacktrace"].split("\n\nIngest adjustments:\n")[0]))
-        self.assertEqual(former_inputs(variant(stacktrace="s" * 2000000)), sentinel_ingest.read_report(
-            encoded(variant(stacktrace="s" * 2000000)), CT, None, FORMER_CAP))
+
+    def test_once_a_day_s_reports_hold_the_limit_the_next_are_stored_without_stacktrace_and_user_agent(self):
+        size = len(BASE["stacktrace"]) + len(BASE["user_agent"])
+        with mock.patch.object(sentinel_ingest, "STORED_TODAY", sentinel_ingest.DayTotal()), \
+                mock.patch.object(sentinel_ingest, "LIMIT__day", 2 * size + 1), \
+                mock.patch.object(sentinel_ingest.time, "time", return_value=20809 * 86400.0) as now:
+            self.assertEqual([former_inputs(dict(BASE))] * 2, [self.read(BASE), self.read(BASE)])
+            report = self.read(BASE)
+            self.assertEqual(["\t- stacktrace (%d characters) and user_agent not stored: this day's reports already hold 0 MB" %
+                              len(BASE["stacktrace"])], self.notes(report))
+            self.assertIsNone(report["user_agent"])
+            self.assertEqual({key: BASE[key] for key in NINE - {"stacktrace", "user_agent"}},
+                             {key: report[key] for key in NINE - {"stacktrace", "user_agent"}})
+            # A smaller one still fits, and the next day begins again
+            self.assertEqual("s", self.read(variant(stacktrace="s", user_agent=KeyError))["stacktrace"])
+            now.return_value += 86400
+            self.assertEqual(former_inputs(dict(BASE)), self.read(BASE))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork, as gunicorn's workers")
+    def test_the_day_s_total_is_shared_by_the_workers(self):
+        total = sentinel_ingest.DayTotal()
+        worker = os.fork()
+        if worker == 0:
+            total.takes(sentinel_ingest.LIMIT__day)
+            os._exit(0)
+        os.waitpid(worker, 0)
+        self.assertFalse(total.takes(1))
 
     def test_a_fault_in_reading_falls_back_to_the_string_fields(self):
         with mock.patch.object(sentinel_ingest, "position", side_effect=ZeroDivisionError("bug")):
@@ -558,7 +584,8 @@ class TestTheRoute(RouteCase):
 
     def test_a_body_over_the_former_size_limit_is_stored_cut_and_one_over_the_routes_is_413(self):
         self.assertEqual(200, self.post(variant(stacktrace="s" * 1900000)).status_code)
-        self.assertEqual("s" * 1900000, self.inserted[-1]["stacktrace"])
+        self.assertLess(len(self.inserted[-1]["stacktrace"]), sentinel_ingest.LIMIT__stacktrace + 200)
+        self.assertGreater(len(encoded(OLD_OBJECT_ERROR)), FORMER_CAP)
         res = self.post(OLD_OBJECT_ERROR)
         self.assertEqual(200, res.status_code, res.data)
         stack = self.inserted[-1]["stacktrace"].split("\n\nIngest adjustments:\n")[0]
@@ -822,7 +849,7 @@ class TestIngestAgainstPostgres(RouteCase):
         self.assertEqual(sentinel_ingest.LIMIT__stacktrace, len(stack))
         self.assertTrue(stack.endswith("Throw site:\n\tObjectError: value too long\n\t    at XMLHttpRequest.onload (https://app.example.test/libs/"
                                        "BATON/BATON.jaaql.5c1e2a.js:743:19)"))
-        self.assertEqual(self.expected(sentinel_ingest.read_report(encoded(OLD_OBJECT_ERROR), CT, None, FORMER_CAP)), row)
+        self.assertEqual(self.expected(sentinel_ingest.read_report(encoded(OLD_OBJECT_ERROR), CT)), row)
 
     def test_a_report_is_stored_once_though_its_alert_fails(self):
         self.admin("REVOKE EXECUTE ON FUNCTION \"error.process_alert\"(uuid, text) FROM PUBLIC, " + TEST_ROLE)

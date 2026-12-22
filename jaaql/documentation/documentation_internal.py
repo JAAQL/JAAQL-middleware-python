@@ -792,7 +792,8 @@ DOCUMENTATION__report_sentinel_error = SwaggerDocumentation(
                     "Any JSON object holding a report key is stored, whatever its Content-Type. A value that does not fit "
                     "Sentinel's error table is adapted (cut, NULL for a line or column out of range, defaults for missing keys, "
                     "unknown keys ignored), with each adaptation listed under 'Ingest adjustments:' in the stored stacktrace; a "
-                    "body over 2 MB keeps the start and end of its stacktrace. Refused are only a body holding no JSON object "
+                    "stacktrace over 128 KB keeps its start and end, and once a day's reports hold 100 MB the next are stored "
+                    "without stacktrace and user agent. Refused are only a body holding no JSON object "
                     "(400), an object with none of the report keys (400) and a body over 16 MiB (413). A stored report is "
                     "answered 200 even if its alert processing fails.",
         method=REST__POST,

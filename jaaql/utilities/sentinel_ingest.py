@@ -3,20 +3,25 @@ What Sentinel's ingest route (POST /sentinel/reporting/error) stores for a repor
 JSON object a reporter sends. The route is public and its callers cannot be updated (a browser tab keeps the BATON runtime it loaded, and
 deployed apps keep theirs until they are redeployed), so a report is never refused for its shape:
 
-- A body the route's former validation accepted is stored exactly as before: strings stripped, a digit string for a line or column read
-  as an int, a missing line, column or user agent stored as NULL.
+- A body the route's former validation accepted is stored exactly as before, but for its size (below): strings stripped, a digit string
+  for a line or column read as an int, a missing line, column or user agent stored as NULL.
 - Anything else is made to fit Sentinel's unchanged error table and domains (lengths, line 0..999999, column 1..999999, system_name
   [a-z0-9-], text without NUL or half a surrogate pair, a user agent its encryption can take), and every change is listed in an
   "Ingest adjustments:" section appended to the stored stacktrace, so the alert's head is unchanged and nothing is changed silently.
-- A body over Flask's MAX_CONTENT_LENGTH (2 MB), which the route answered 413, is stored too, up to the route's own LIMIT__body: its
-  stacktrace keeps its start and its end, so an older reporter's whole parameter values cannot push out the stack sections after them.
+- A body is taken up to the route's own LIMIT__body, over Flask's MAX_CONTENT_LENGTH (2 MB), but stored no larger than a reporter of today
+  makes one (BATON 64 KB, JAAQL 16 KB) with room to spare: a stacktrace over LIMIT__stacktrace keeps its start and its end, so an older
+  reporter's whole parameter values cannot push out the stack sections after them, and a user agent its first LIMIT__user_agent.
+- Anyone can send reports, and each is kept 180 days: once a day's hold LIMIT__day, the next are stored without stacktrace and user agent.
 - Refused (400) are only a body holding no JSON object Python can parse (none at all, or one nested deeper than its parser goes, which no
   reporter sends) and an object holding none of the nine report keys, which no reporter sends either; and a body over LIMIT__body (413).
 
 Nothing here touches the database; the route runs the INSERT with what read_report returns
 """
 import json
+import mmap
 import re
+import struct
+import time
 from http import HTTPStatus
 
 from flask import json as flask_json
@@ -44,13 +49,15 @@ LIMIT__source_system = 63
 RANGE__line = (0, 999999)
 RANGE__column = (1, 999999)
 LIMIT__digits = 20
-# A user agent the route did not take before (not ASCII, not a string, or in a body over the former cap) is cut to this before it is escaped
 LIMIT__user_agent = 2048
-# The route's own body cap, above Flask's MAX_CONTENT_LENGTH; a body between the two keeps at most LIMIT__stacktrace characters of its
-# stacktrace, the last LIMIT__stacktrace_end of them its end
+# The route's own body cap, above Flask's MAX_CONTENT_LENGTH, and the characters kept of a stacktrace, the last LIMIT__stacktrace_end of them
+# its end
 LIMIT__body = 16 * 1024 * 1024
-LIMIT__stacktrace = 1024 * 1024
+LIMIT__stacktrace = 128 * 1024
 LIMIT__stacktrace_end = 64 * 1024
+# The bytes of stacktrace and user agent a day's reports (UTC) are stored with: some 20,000 reports of an ordinary size
+LIMIT__day = 100 * 1024 * 1024
+SECONDS__day = 24 * 60 * 60
 
 DEFAULT__error_condensed = "Unknown error"
 DEFAULT__source_system = "baton-generator"
@@ -209,7 +216,7 @@ def start_and_end(key: str, value: str, limit: int, end: int, notes: list) -> st
         return value
     marker = "\n\n[... %d characters cut ...]\n\n" % (len(value) - limit)
     start = limit - end - len(marker)
-    notes.append("%s: %d characters in a body over the former size cap, cut to its first %d and last %d" % (key, len(value), start, end))
+    notes.append("%s: %d characters, cut to its first %d and last %d" % (key, len(value), start, end))
     return value[:start] + marker + value[len(value) - end:]
 
 
@@ -270,23 +277,19 @@ def ascii_escaped(text: str) -> (str, int):
     return "".join(escaped), count
 
 
-def user_agent_value(data: dict, notes: list, over_cap: bool = False):
+def user_agent_value(data: dict, notes: list):
     """
     The user agent is encrypted at rest, and the encryption takes ASCII only, so other characters become escapes and the stored agent is
-    readable after decryption. One the route did not take before is first cut to LIMIT__user_agent, so escaping it costs next to nothing
-    and stores a few KB, however long it was sent. Its value is never quoted in a note
+    readable after decryption. It is first cut to LIMIT__user_agent, so escaping it costs next to nothing and stores a few KB, however long
+    it was sent. Its value is never quoted in a note
     """
     value = data.get(KEY__user_agent, _MISSING)
     if value is _MISSING or value is None:
         return None
-    adapted = over_cap
     if not isinstance(value, str):
         notes.append("user_agent: %s, stored as its JSON text" % type_name(value))
         value = json_text(value)
-        adapted = True
     value = value.strip()
-    if value.isascii() and not adapted:
-        return value
     if len(value) > LIMIT__user_agent:
         notes.append("user_agent: %d characters, cut to the first %d" % (len(value), LIMIT__user_agent))
         value = value[:LIMIT__user_agent]
@@ -314,10 +317,9 @@ def text_or(data: dict, key: str, default: str, limit: int = None) -> str:
     return value[:limit] if limit else value
 
 
-def normalise(data: dict, args: dict = None, content_type=None, notes: list = None, over_cap: bool = False) -> dict:
+def normalise(data: dict, args: dict = None, content_type=None, notes: list = None) -> dict:
     """
-    The nine values to store for a parsed report body; the query string's values take the place of keys the body lacks, as before.
-    over_cap: the body is over the size cap the route had before, so its stacktrace and user agent are cut to a size the route took then
+    The nine values to store for a parsed report body; the query string's values take the place of keys the body lacks, as before
     """
     notes = [] if notes is None else notes
     if not content_type_accepted_before(content_type):
@@ -355,15 +357,14 @@ def normalise(data: dict, args: dict = None, content_type=None, notes: list = No
     column = position(KEY__file_col_number, data, *RANGE__column, notes)
     version = at_most(KEY__version, text_value(KEY__version, data, "", notes), LIMIT__version, notes)
     source_system = source_system_value(data, notes)
-    user_agent = user_agent_value(data, notes, over_cap)
+    user_agent = user_agent_value(data, notes)
 
     # The text the browser reporters build for an error without a stack, so a report from a reporter that sent null (BATON before
     # 2026-07-13) reads as a newer one's would
     no_stack = "No stack available. " + (error_condensed or DEFAULT__error_condensed) + "\n\tat " + (source_file or "unknown file") + \
                ":" + js_text(data, KEY__file_line_number) + ":" + js_text(data, KEY__file_col_number)
     stacktrace = text_value(KEY__stacktrace, data, no_stack, notes, "the browser reporters' text for an error without a stack",
-                            (lambda text: start_and_end(KEY__stacktrace, text, LIMIT__stacktrace, LIMIT__stacktrace_end, notes))
-                            if over_cap else None)
+                            lambda text: start_and_end(KEY__stacktrace, text, LIMIT__stacktrace, LIMIT__stacktrace_end, notes))
 
     if notes:
         stacktrace = (stacktrace + "\n\n" if stacktrace else "") + NOTES__heading + "\n" + "\n".join("\t- " + note for note in notes)
@@ -390,11 +391,45 @@ def fallback(data: dict, ex: Exception) -> dict:
             KEY__stacktrace: (stacktrace + "\n\n" if stacktrace else "") + note, KEY__user_agent: None}
 
 
-def read_report(raw: bytes, content_type=None, args: dict = None, former_cap: int = None) -> dict:
+class DayTotal:
     """
-    The nine values to store for a request's raw body, its Content-Type and its query string. former_cap is the body size the route took
-    before (Flask's MAX_CONTENT_LENGTH); a larger body is stored with its stacktrace and user agent cut. Raises HttpStatusException 400 only
-    when the body holds no JSON object, or an object with none of the nine keys and a query string with none either
+    The bytes this day's reports (UTC) were stored with, in memory shared by every worker forked from the process that imports this (gunicorn's
+    master, preload_app). Without a lock: two workers adding at once can lose one report's size, which a total this rough can miss
+    """
+    _STATE = struct.Struct("<QQ")
+
+    def __init__(self):
+        self._memory = mmap.mmap(-1, self._STATE.size)
+
+    def takes(self, size: int) -> bool:
+        today = int(time.time() // SECONDS__day)
+        day, total = self._STATE.unpack_from(self._memory)
+        if day != today:
+            total = 0
+        if total + size > LIMIT__day:
+            return False
+        self._STATE.pack_into(self._memory, 0, today, total + size)
+        return True
+
+
+STORED_TODAY = DayTotal()
+
+
+def within_the_day(report: dict) -> dict:
+    """
+    The report, or, once this day's reports hold LIMIT__day, the report without its stacktrace and user agent
+    """
+    if STORED_TODAY.takes(len(report[KEY__stacktrace].encode("utf-8")) + len(report[KEY__user_agent] or "")):
+        return report
+    note = "stacktrace (%d characters) and user_agent not stored: this day's reports already hold %d MB" % (len(report[KEY__stacktrace]),
+                                                                                                         LIMIT__day // (1024 * 1024))
+    return {**report, KEY__stacktrace: NOTES__heading + "\n\t- " + note, KEY__user_agent: None}
+
+
+def read_report(raw: bytes, content_type=None, args: dict = None) -> dict:
+    """
+    The nine values to store for a request's raw body, its Content-Type and its query string. Raises HttpStatusException 400 only when the
+    body holds no JSON object, or an object with none of the nine keys and a query string with none either
     """
     notes = []
     data = parse_body(raw or b"", notes)
@@ -402,10 +437,8 @@ def read_report(raw: bytes, content_type=None, args: dict = None, former_cap: in
         raise HttpStatusException(ERR__not_an_object, HTTPStatus.BAD_REQUEST)
     if not any(key in data or key in (args or {}) for key in REPORT_KEYS):
         raise HttpStatusException(ERR__not_a_report, HTTPStatus.BAD_REQUEST)
-    over_cap = former_cap is not None and len(raw) > former_cap
-    if over_cap:
-        notes.append("the body is %d bytes, over the %d the route took before" % (len(raw), former_cap))
     try:
-        return normalise(data, args, content_type, notes, over_cap)
+        report = normalise(data, args, content_type, notes)
     except Exception as ex:
-        return fallback(data, ex)
+        report = fallback(data, ex)
+    return within_the_day(report)

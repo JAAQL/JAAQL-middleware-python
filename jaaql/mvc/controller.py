@@ -322,11 +322,10 @@ class JAAQLController(BaseJAAQLController):
             # read here rather than validated against the documentation: every report is stored, made to fit Sentinel's error table
             # where it does not (jaaql/utilities/sentinel_ingest.py). It is read under the route's own size cap, since an older reporter
             # sends whole parameter values: a body over MAX_CONTENT_LENGTH is stored with its stacktrace cut rather than answered 413
-            former_cap = request.max_content_length
             request.max_content_length = sentinel_ingest.LIMIT__body
             body = request.get_data()
             try:
-                http_inputs = sentinel_ingest.read_report(body, request.content_type, dict(request.args), former_cap)
+                http_inputs = sentinel_ingest.read_report(body, request.content_type, dict(request.args))
             except HttpStatusException:
                 raise
             except Exception as ex:
