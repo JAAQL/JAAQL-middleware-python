@@ -69,6 +69,7 @@ from jaaql.mvc.public_frames import PublicFrames, anonymous_refused, grant_publi
     ERR__anonymous_route_refused, ERR__anonymous_sql_refused, ERR__anonymous_procedure_refused, SECURITY_EVENT__anonymous_type
 from jaaql.mvc import ended_sessions
 from jaaql.mvc import jaaql_database_rights
+from jaaql.mvc.audit_faults import audit_faults, report_audit_faults
 from jaaql.mvc.application_functions import called_name, application_function_guard, refused_at_the_call, unknown_procedure
 from jaaql.mvc.jaaql_database_rights import keeps_every_right
 from jaaql.mvc.jaaql_database_rights import SecuringState, jaaql_database_guard, LOCK__secure_jaaql_database, SECURE__lock_timeout, \
@@ -93,6 +94,7 @@ ERR__deep_health_faults = "Deep health: %s"
 ERR__deep_health_faults_unavailable = "Deep health: application check unavailable"
 ERR__deep_health_jaaql_failed = "Deep health: JAAQL check failed"
 LINE__deep_health_unavailable = "Deep health %s answered 503: deep_health.fault could not be read (%s); %d more since the last line"
+LINE__deep_health_audit_unavailable = "Deep health answered 503: audit.fault could not be read (%s); %d more since the last line"
 LINE__deep_health_jaaql_failed = "Deep health answered 503: JAAQL's own check failed (%s); %d more since the last line"
 LINE__is_alive_failed = "Is alive answered 503: JAAQL's own check failed (%s); %d more since the last line"
 DEEP_HEALTH__print_seconds = 60
@@ -887,6 +889,7 @@ class HealthCheckReason:
 # An application's view deep_health.fault that could not be read, never reported to Sentinel (client_fault); JAAQL's own check failing in
 # deep-health and in is-alive, reported as the server error it is (server_errors.in_place_of)
 DEEP_HEALTH__unavailable = HealthCheckReason(LINE__deep_health_unavailable)
+DEEP_HEALTH__audit_unavailable = HealthCheckReason(LINE__deep_health_audit_unavailable)
 DEEP_HEALTH__jaaql_failed = HealthCheckReason(LINE__deep_health_jaaql_failed)
 IS_ALIVE__failed = HealthCheckReason(LINE__is_alive_failed)
 
@@ -1927,12 +1930,12 @@ WHERE
                                                account[KG__account__id], provider, tenant,
                                                id_payload.get('email'), sub, id_payload)
             except Exception as e:
-                print("Federation procedure (existing-account re-link) skipped: " + slow_queries.loggable(e))
-
-        except HttpSingletonStatusException:
                 if isinstance(e, HandledProcedureError) and \
                         application__select(self.jaaql_lookup_connection, application).get(KG__application__federation_refusal_ends_sign_in):
                     raise
+                print("Federation procedure (existing-account re-link) skipped: " + slow_queries.loggable(e))
+
+        except HttpSingletonStatusException:
             # User does not exist, federate it
             print("federating user")
             email = id_payload.get('email')
@@ -2946,22 +2949,27 @@ WHERE
         except Exception as ex:
             raise health_check_failed(ex, ERR__deep_health_jaaql_failed, DEEP_HEALTH__jaaql_failed, self.has_installed) from ex
 
-        # Then, when JAAQL_DEEP_HEALTH_APPLICATION names one, that application's own verdict: each row of its view deep_health.fault
+        # Then the nightly purge of old records in every application's database, and then,
+        # when JAAQL_DEEP_HEALTH_APPLICATION names one, that application's own verdict: each row of its view deep_health.fault
         # names a cause, and any row answers 503 naming them, a view that cannot be read 503 saying the check is unavailable. Never a
         # server error of JAAQL's (client_fault): it is the application's answer, Pingdom pages on the 503, and a report for every poll
         # would fill Sentinel's error table for as long as the cause lasts. The body is public (nginx passes the route on with no login, as
         # Pingdom polls it), so why the view could not be read, a database error that can name the database's internals, is printed for
         # the server's log instead, at most once a minute (DeepHealthUnavailable); the causes are the view's own, generic by design
-        application = os.environ.get(ENVIRON__deep_health_application)
-        if not application:
-            return
         try:
-            rows = self.submit({KEY_query: QUERY__deep_health_faults, KEY__application: application}, ROLE__dba, as_objects=True,
-                               server_authored_query=True)
-            causes = [str(row["cause"]) for row in rows]
+            causes = audit_faults(self)
         except Exception as ex:
-            DEEP_HEALTH__unavailable.note(ex, application)
+            DEEP_HEALTH__audit_unavailable.note(ex)
             raise client_fault(HttpStatusException(ERR__deep_health_faults_unavailable, HTTPStatus.SERVICE_UNAVAILABLE))
+        application = os.environ.get(ENVIRON__deep_health_application)
+        if application:
+            try:
+                rows = self.submit({KEY_query: QUERY__deep_health_faults, KEY__application: application}, ROLE__dba, as_objects=True,
+                                   server_authored_query=True)
+                causes = causes + [str(row["cause"]) for row in rows]
+            except Exception as ex:
+                DEEP_HEALTH__unavailable.note(ex, application)
+                raise client_fault(HttpStatusException(ERR__deep_health_faults_unavailable, HTTPStatus.SERVICE_UNAVAILABLE))
         if causes:
             raise client_fault(HttpStatusException(ERR__deep_health_faults % "; ".join(causes), HTTPStatus.SERVICE_UNAVAILABLE))
 
@@ -4437,6 +4445,7 @@ WHERE
                     text=True,
                     env=self.env_with_super_bypass_key()
                 )
+        report_audit_faults(self, datetime.now())
 
     def get_last_successful_build_time(self):
         if os.environ.get("JAAQL_DEBUGGING") == "TRUE":

@@ -77,7 +77,8 @@ class MethodCase(ServerErrorCase):
         stub_model.query_caches["queries"][QUERY_CACHE_KEY__health] = ["SELECT 1 AS health"]
         stub_model.jaaql_lookup_connection = TimedInterface()
         self.real = [mock.patch.object(stub_model, "deep_health", lambda: JAAQLModel.deep_health(stub_model), create=True),
-                     mock.patch.object(stub_model, "is_alive", lambda: JAAQLModel.is_alive(stub_model), create=True)]
+                     mock.patch.object(stub_model, "is_alive", lambda: JAAQLModel.is_alive(stub_model), create=True),
+                     mock.patch.object(model, "audit_faults", return_value=[])]
         for patch in self.real:
             patch.start()
         self.reset_reasons()

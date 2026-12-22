@@ -126,7 +126,9 @@ DOCUMENTATION__deep_health = SwaggerDocumentation(
         description="Resolves a query through the compiled query cache and runs it, so a stale, partial or "
                     "unloaded cache fails the check (unlike is-alive, which only pings the database), with the "
                     "generic 503 saying the JAAQL check failed, the reason going to the server's log and to Sentinel "
-                    "only. When the environment variable JAAQL_DEEP_HEALTH_APPLICATION names an application, it then "
+                    "only. It then answers 503 when the nightly purge of old records has not gone well for two nights in "
+                    "an application's database (view audit.fault) and, when the environment variable "
+                    "JAAQL_DEEP_HEALTH_APPLICATION names an application, "
                     "reads that application's view deep_health.fault and answers 503 naming every cause it returns, "
                     "or, when the view cannot be read, 503 saying the application check is unavailable, the reason "
                     "going to the server's log only, as the route needs no login",
@@ -134,8 +136,9 @@ DOCUMENTATION__deep_health = SwaggerDocumentation(
         response=[
             SwaggerFlatResponse(),
             SwaggerFlatResponse(
-                description="JAAQL's own check failed, the application named by JAAQL_DEEP_HEALTH_APPLICATION is not "
-                            "healthy, or its view deep_health.fault could not be read",
+                description="JAAQL's own check failed, the nightly purge has stopped or keeps failing, the application named "
+                            "by JAAQL_DEEP_HEALTH_APPLICATION is not healthy, or a view (audit.fault, deep_health.fault) could "
+                            "not be read",
                 code=HTTPStatus.SERVICE_UNAVAILABLE,
                 body="Deep health, then JAAQL check failed, application check unavailable or each cause, separated "
                      "by semicolons"

@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS audit.setting (
 ALTER TABLE audit.setting ADD COLUMN IF NOT EXISTS last_purge_at timestamptz;
 ALTER TABLE audit.setting ADD COLUMN IF NOT EXISTS last_purge_rows bigint;
 ALTER TABLE audit.setting ADD COLUMN IF NOT EXISTS last_purge_errors text;
+-- The last purge that failed at nothing; until there is one, when this database got the column
+ALTER TABLE audit.setting ADD COLUMN IF NOT EXISTS purged_at timestamptz NOT NULL DEFAULT now();
 INSERT INTO audit.setting DEFAULT VALUES ON CONFLICT DO NOTHING;
 
 -- Read by the triggers only: the salt of the hashed keys and of the actor pseudonyms
@@ -534,8 +536,17 @@ $body$;
 
 CREATE OR REPLACE FUNCTION audit.note_purge(total bigint, errors text) RETURNS void
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $body$
-    UPDATE audit.setting SET last_purge_at = now(), last_purge_rows = note_purge.total, last_purge_errors = note_purge.errors
+    UPDATE audit.setting SET last_purge_at = now(), last_purge_rows = note_purge.total, last_purge_errors = note_purge.errors,
+           purged_at = CASE WHEN note_purge.errors IS NULL THEN now() ELSE purged_at END
 $body$;
+
+-- What is wrong with the nightly purge, which deep-health answers and a daily report tells Sentinel (jaaql/mvc/audit_faults.py): no row while
+-- one of the last two nights went well, or the server was down. deep-health is public, so a cause says no more than its kind
+CREATE OR REPLACE VIEW audit.fault AS
+SELECT CASE WHEN S.last_purge_at > S.purged_at THEN 'nightly purge of old records: failing'
+            ELSE 'nightly purge of old records: not running' END AS cause
+  FROM audit.setting S
+ WHERE greatest(S.purged_at, pg_postmaster_start_time()) < now() - interval '52 hours';
 
 -- The nightly purge: the 24-month cut of the log, then each retention rule on its own (as an erasure), so that one failing
 -- rule is reported and never stops the others. It runs as the role that calls it (dba, the owner of the application tables),
@@ -652,7 +663,7 @@ DO $do$
 BEGIN
     IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'dba') THEN
         GRANT USAGE ON SCHEMA audit TO dba;
-        GRANT SELECT ON audit.record_change, audit.erasure, audit.setting, audit.coverage TO dba;
+        GRANT SELECT ON audit.record_change, audit.erasure, audit.setting, audit.coverage, audit.fault TO dba;
         GRANT SELECT, INSERT, UPDATE, DELETE ON audit.withheld_column, audit.excluded_table, audit.retention_rule TO dba;
         GRANT EXECUTE ON FUNCTION audit.attach(regclass), audit.attach_all(), audit.begin_erasure(text), audit.forget_record(text, jsonb),
                                   audit.forget_actor(text), audit.purge_expired(), audit.purge_log(), audit.note_purge(bigint, text),

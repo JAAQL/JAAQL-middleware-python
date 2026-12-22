@@ -58,6 +58,8 @@ class TestHealthChecksAnswerGenerically(ServerErrorCase):
         self.model.jaaql_lookup_connection = TimedInterface()
         self.real = [mock.patch.object(self.model, "deep_health", lambda: JAAQLModel.deep_health(self.model), create=True),
                      mock.patch.object(self.model, "is_alive", lambda: JAAQLModel.is_alive(self.model), create=True)]
+        # The nightly purge of old records runs (jaaql.test.test_audit_faults)
+        self.real.append(mock.patch.object(model, "audit_faults", return_value=[]))
         for patch in self.real:
             patch.start()
         self.reset_reasons()

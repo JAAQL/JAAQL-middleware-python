@@ -366,6 +366,33 @@ END $post$""")
         finally:
             self.conn.execute("DELETE FROM audit.retention_rule")
 
+    def faults(self):
+        # As audit.fault says it on a server started ten days ago, which this one was not
+        view = self.conn.execute("SELECT pg_get_viewdef('audit.fault'::regclass)").fetchone()[0]
+        self.assertIn("pg_postmaster_start_time()", view)
+        rows = self.as_role("dba", view.replace("pg_postmaster_start_time()", "(now() - interval '10 days')")).fetchall()
+        self.assertEqual([], self.as_role("dba", "SELECT cause FROM audit.fault").fetchall())
+        return [cause for cause, in rows]
+
+    def test_a_purge_that_stopped_or_keeps_failing_is_a_fault_after_two_nights(self):
+        try:
+            # A database that just got the audit trail has its first night before it
+            self.assertEqual([], self.faults())
+            self.as_role("dba", "SELECT audit.purge_expired()")
+            self.assertEqual([], self.faults())
+            # One night missed: 49 hours at the end of summer time
+            self.conn.execute("UPDATE audit.setting SET last_purge_at = now() - interval '49 hours', purged_at = now() - interval '49 hours'")
+            self.assertEqual([], self.faults())
+            self.conn.execute("UPDATE audit.setting SET last_purge_at = now() - interval '53 hours', purged_at = now() - interval '53 hours'")
+            self.assertEqual(["nightly purge of old records: not running"], self.faults())
+            # It ran, and a rule failed
+            self.conn.execute("SELECT audit.note_purge(0, 'public.error: no such table; ')")
+            self.assertEqual(["nightly purge of old records: failing"], self.faults())
+            self.as_role("dba", "SELECT audit.purge_expired()")
+            self.assertEqual([], self.faults())
+        finally:
+            self.conn.execute("UPDATE audit.setting SET last_purge_at = NULL, last_purge_errors = NULL, purged_at = now()")
+
     def test_retention_rules_are_checked(self):
         for values in ("('audit.record_change', 'changed_at', interval '1 day', 'x')", "('public.person', 'name', interval '1 day', 'x')",
                        "('public.nothing', 'created', interval '1 day', 'x')"):
@@ -480,9 +507,12 @@ END $post$""")
 
     def test_a_reinstall_adds_what_an_older_install_lacks(self):
         self.as_role(ALICE, "INSERT INTO person (name) VALUES ('P')")
-        self.conn.execute("ALTER TABLE audit.setting DROP COLUMN last_purge_errors")
+        self.conn.execute("DROP VIEW audit.fault")
+        self.conn.execute("ALTER TABLE audit.setting DROP COLUMN last_purge_errors, DROP COLUMN purged_at")
         self.install()
-        self.assertEqual(self.conn.execute("SELECT last_purge_errors FROM audit.setting").fetchone(), (None,))
+        self.assertEqual(self.conn.execute("SELECT last_purge_errors, purged_at > now() - interval '1 minute' FROM audit.setting").fetchone(),
+                         (None, True))
+        self.assertEqual(self.as_role("dba", "SELECT cause FROM audit.fault").fetchall(), [])
         self.assertEqual(len(self.changes()), 1)
 
     def test_every_erasure_reason_of_a_transaction_is_kept(self):

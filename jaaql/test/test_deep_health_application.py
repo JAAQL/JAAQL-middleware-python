@@ -56,6 +56,8 @@ class TestDeepHealthApplication(ServerErrorCase):
         self.model.jaaql_lookup_connection = TimedInterface()
         self.real = mock.patch.object(self.model, "deep_health", lambda: JAAQLModel.deep_health(self.model), create=True)
         self.real.start()
+        # The nightly purge of old records runs (jaaql.test.test_audit_faults)
+        self.enterContext(mock.patch.object(model, "audit_faults", return_value=[]))
         model.DEEP_HEALTH__unavailable.reset()
 
     def tearDown(self):
