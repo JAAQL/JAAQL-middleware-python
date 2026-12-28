@@ -318,7 +318,7 @@ ROLE__dba = "dba"
 
 PROTOCOL__postgres = "postgresql://"
 
-VERSION = "5.3.44"
+VERSION = "5.3.45"
 
 # How far the identity server's clock may be from this box's when its answers and tokens are checked: a token's iat is in whole seconds, and an
 # identity server a few milliseconds ahead gave an ID token of the next second, which was refused. FAPI 2.0 (Security Profile, 5.3.2.1) has
