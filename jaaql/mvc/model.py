@@ -1690,7 +1690,8 @@ WHERE
                     signing_key.key,
                     algorithms=allowed_algs,
                     audience=database_user_registry[KG__database_user_registry__client_id],
-                    issuer=expected_issuer
+                    issuer=expected_issuer,
+                    leeway=SECONDS__identity_clock_difference
                 )
             except Exception as jarms_ex:
                 # JARMS verification failed — likely an error response from Keycloak (e.g. authentication_expired)
@@ -1791,7 +1792,8 @@ WHERE
                 signing_key.key,
                 algorithms=allowed_algs,
                 audience=client_id,
-                issuer=expected_issuer
+                issuer=expected_issuer,
+                leeway=SECONDS__identity_clock_difference
             )
 
         if id_payload.get("nonce") != oidc_state["nonce"]:
@@ -1810,7 +1812,8 @@ WHERE
                 access_token,
                 access_signing_key.key,
                 algorithms=allowed_algs,
-                issuer=expected_issuer
+                issuer=expected_issuer,
+                leeway=SECONDS__identity_clock_difference
             )
 
             # 2. Extract and check the cnf claim.

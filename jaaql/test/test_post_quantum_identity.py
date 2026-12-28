@@ -353,6 +353,14 @@ class TestTheTokens(unittest.TestCase):
             with self.assertRaises(jwt.InvalidTokenError, msg=str(what)):
                 way.claims_of(self.token(**what), CLIENT, ISSUER, audience=CLIENT)
 
+    def test_a_clock_a_few_seconds_apart(self):
+        now = int(time.time())
+        for what in ({"iat": now + 5}, {"nbf": now + 5}, {"exp": now - 5}):
+            self.assertEqual("person", way.claims_of(self.token(**what), CLIENT, ISSUER, audience=CLIENT)["sub"], str(what))
+        for what in ({"iat": now + 30}, {"nbf": now + 30}, {"exp": now - 30}):
+            with self.assertRaises(jwt.InvalidTokenError, msg=str(what)):
+                way.claims_of(self.token(**what), CLIENT, ISSUER, audience=CLIENT)
+
     def test_what_is_no_token(self):
         for token in ("", "a.b.c", "x"):
             with self.assertRaises(jwt.InvalidTokenError):

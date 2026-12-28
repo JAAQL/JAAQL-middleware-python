@@ -36,6 +36,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from requests.adapters import HTTPAdapter
 
+from jaaql.constants import SECONDS__identity_clock_difference
+
 FOLDER = "/etc/letsencrypt/relay-identity"
 FILE__mode = "mode"
 FILE__client = "client.pem"
@@ -202,7 +204,7 @@ def claims_of(token: str, client_id: str, issuer: str, audience: str = None) -> 
     """
     if jwt.get_unverified_header(token).get("alg") != ALGORITHM:
         raise jwt.InvalidAlgorithmError("The token is not " + ALGORITHM)
-    claims = jwt.decode(token, issuer=issuer, audience=audience, options={
+    claims = jwt.decode(token, issuer=issuer, audience=audience, leeway=SECONDS__identity_clock_difference, options={
         "verify_signature": False, "verify_exp": True, "verify_nbf": True, "verify_iat": True, "verify_iss": True,
         "verify_aud": audience is not None, "require": ["exp", "iat", "iss", "sub"] + (["aud"] if audience is not None else [])
     })
