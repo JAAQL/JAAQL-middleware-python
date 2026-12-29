@@ -126,6 +126,9 @@ class Model:
     def keep_jaaql_database_secured(self):
         pass
 
+    def query_cache_is_stale(self):
+        return False
+
     def reload_cache(self):
         flushes.append(1)
         print("Received cache flush instruction")

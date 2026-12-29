@@ -394,7 +394,8 @@ class TestFailingClosed(OutputCase):
         calls = []
         booted = SimpleNamespace(install_on_bootup=lambda: calls.append("install"), secure_on_bootup=lambda: calls.append("secure"),
                                  set_jaaql_lookup_connection=lambda: calls.append("lookup"),
-                                 keep_jaaql_database_secured=lambda: calls.append("keep"), reload_cache=lambda: None)
+                                 keep_jaaql_database_secured=lambda: calls.append("keep"), reload_cache=lambda: None,
+                                 query_cache_is_stale=lambda: False)
         config.when_ready(SimpleNamespace(app=SimpleNamespace(wsgi=lambda: SimpleNamespace(model=booted))))
         self.assertEqual(["install", "secure"], calls)
         with mock.patch("gevent.signal_handler"):

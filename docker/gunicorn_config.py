@@ -96,6 +96,11 @@ def post_worker_init(worker):
     # bytecodes, also between print()'s text and its newline, where the lines reload_cache prints were joined to that line not yet complete
     gevent.signal_handler(signal.SIGUSR1, worker.wsgi.model.reload_cache)
 
+    # The queries the master loaded at its boot are this worker's: a flush since (a deploy writes queries.json after the boot) reached the
+    # workers of that moment only, never the master. Without notify: the flush has brought the anonymous account's rights up to date already
+    if worker.wsgi.model.query_cache_is_stale():
+        worker.wsgi.model.reload_cache(notify=False)
+
 
 def child_exit(server, worker):
     global has_checked_for_install
